@@ -5,6 +5,7 @@ use crate::model::LocalRepository;
 use crate::util;
 use std::path::Path;
 
+pub(crate) mod base_gate;
 pub mod commit;
 pub mod data_frames;
 pub mod files;

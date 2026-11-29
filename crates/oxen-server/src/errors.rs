@@ -403,6 +403,24 @@ impl error::ResponseError for OxenHttpError {
                             .insert_header(("Retry-After", "1"))
                             .json(error_json)
                     }
+                    OxenError::WorkspaceBaseMoved(workspace_id) => {
+                        tracing::warn!(
+                            oxen.workspace_id = %workspace_id,
+                            "Refused to stage a change a rebase overtook"
+                        );
+                        let error_json = json!({
+                            "error": {
+                                "type": "workspace_base_moved",
+                                "title": "Workspace rebased during the write",
+                                "detail": error.to_string(),
+                            },
+                            "status": STATUS_ERROR,
+                            "status_message": "too_many_requests",
+                        });
+                        HttpResponse::TooManyRequests()
+                            .insert_header(("Retry-After", "1"))
+                            .json(error_json)
+                    }
                     OxenError::BranchHeadMismatch {
                         branch,
                         expected,

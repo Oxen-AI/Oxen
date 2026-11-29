@@ -229,6 +229,12 @@ pub enum OxenError {
     #[error("A workspace with the name '{0}' already exists")]
     WorkspaceAlreadyExists(String),
 
+    /// A rebase moved the workspace's base commit after an operation read the base to decide
+    /// what to stage and before it staged it. Nothing was staged, and the operation succeeds when
+    /// run again. oxen-server maps this to HTTP 429 with `Retry-After`.
+    #[error("Workspace '{0}' was rebased while a change to it was being staged")]
+    WorkspaceBaseMoved(String),
+
     /// The operation needs an editable workspace, and this one holds a read-only index of the
     /// commit it was created on.
     #[error("Workspace '{0}' is not editable")]
@@ -961,6 +967,9 @@ impl OxenError {
             }
             BranchHeadMismatch { .. } => {
                 "Another write moved the branch while this commit was being written. Retry the commit."
+            }
+            WorkspaceBaseMoved(_) => {
+                "The workspace moved to its branch's head while the change was being staged. Retry the operation."
             }
             RevisionNotFound(_) => {
                 "Check available branches with `oxen branch --all` or commits with `oxen log`."

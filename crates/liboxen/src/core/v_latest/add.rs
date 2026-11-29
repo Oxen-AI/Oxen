@@ -1043,6 +1043,8 @@ pub fn add_file_node_to_staged_db(
 
 /// Stage `file` in `workspace`. A file whose content the workspace's commit already has at its path
 /// is not staged, and drops a staged removal or a staged edit of that path.
+/// Fails with `WorkspaceBaseMoved` when a rebase has moved the workspace's base commit since
+/// `file` was checked against it.
 pub(crate) async fn stage_version_file(
     workspace: &Workspace,
     file: VersionFileToStage,
@@ -1052,42 +1054,48 @@ pub(crate) async fn stage_version_file(
     let relative_path = path_relative_to_dir(file.dst_path(), &workspace.base_repo.path)?;
     let workspace = workspace.clone();
     let (staged_db_manager, seen_dirs) = (staged_db_manager.clone(), Arc::clone(seen_dirs));
+    let base = file.base().clone();
     tasks::spawn_blocking(move || {
-        let (file, status, previous_metadata) = match file {
-            VersionFileToStage::AlreadyCommitted { hash, .. } => {
-                return unstage_reverted(
-                    &workspace,
-                    &staged_db_manager,
-                    &relative_path,
-                    hash,
-                    &seen_dirs,
-                );
-            }
-            VersionFileToStage::Changed {
-                file,
-                committed: Some(file_node),
-            } => (file, StagedEntryStatus::Modified, file_node.metadata()),
-            VersionFileToStage::Changed {
-                file,
-                committed: None,
-            } => (file, StagedEntryStatus::Added, None),
-        };
-        let previous_metadata =
-            staged_file_metadata(&staged_db_manager, &relative_path)?.or(previous_metadata);
-        let file_node =
-            version_file_node(&workspace.workspace_repo, file, previous_metadata.as_ref())?;
-        // The upload replaces what a data frame's index holds, even when it holds the bytes of a
-        // file the index matched before, such as the one before a commit (a revert), so the index
-        // goes and a client builds it again from the upload. It goes only once nothing but the
-        // staged write is left to fail, so a failed upload keeps the edits staged on the index.
-        unindex_if_staged_table(&workspace, &relative_path)?;
-        add_file_node_and_parent_dir(
-            &file_node,
-            status,
-            &relative_path,
-            &staged_db_manager,
-            &seen_dirs,
-        )
+        base.stage(|| {
+            let (file, status, previous_metadata) = match file {
+                VersionFileToStage::AlreadyCommitted { hash, .. } => {
+                    return unstage_reverted(
+                        &workspace,
+                        &staged_db_manager,
+                        &relative_path,
+                        hash,
+                        &seen_dirs,
+                    );
+                }
+                VersionFileToStage::Changed {
+                    file,
+                    committed: Some(file_node),
+                    ..
+                } => (file, StagedEntryStatus::Modified, file_node.metadata()),
+                VersionFileToStage::Changed {
+                    file,
+                    committed: None,
+                    ..
+                } => (file, StagedEntryStatus::Added, None),
+            };
+            let previous_metadata =
+                staged_file_metadata(&staged_db_manager, &relative_path)?.or(previous_metadata);
+            let file_node =
+                version_file_node(&workspace.workspace_repo, file, previous_metadata.as_ref())?;
+            // The upload replaces what a data frame's index holds, even when it holds the bytes of
+            // a file the index matched before, such as the one before a commit (a revert), so the
+            // index goes and a client builds it again from the upload. It goes only once nothing
+            // but the staged write is left to fail, so a failed upload keeps the edits staged on
+            // the index.
+            unindex_if_staged_table(&workspace, &relative_path)?;
+            add_file_node_and_parent_dir(
+                &file_node,
+                status,
+                &relative_path,
+                &staged_db_manager,
+                &seen_dirs,
+            )
+        })
     })
     .await?
 }

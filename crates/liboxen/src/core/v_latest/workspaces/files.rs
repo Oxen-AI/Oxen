@@ -27,6 +27,9 @@ use crate::core::v_latest::add::{
     get_file_node, process_add_file_with_staged_db_manager, stage_version_file, version_file_node,
 };
 use crate::core::v_latest::index::CommitMerkleTree;
+use crate::core::v_latest::workspaces::base_gate::{
+    StagingBase, retry_if_base_moved, with_base_held,
+};
 use crate::core::v_latest::workspaces::data_frames::IndexReplacement;
 use crate::error::OxenError;
 use crate::model::file::TempFilePathNew;
@@ -63,18 +66,20 @@ pub async fn add(workspace: &Workspace, filepath: impl AsRef<Path>) -> Result<Pa
 }
 
 /// Stage each of `paths` for removal and return the ones that could not be staged. An error on one
-/// path stops the rest, leaving the paths before it staged.
+/// path stops the rest, leaving the paths before it staged. Takes the workspace's base gate.
 pub async fn rm(workspace: &Workspace, paths: &[PathBuf]) -> Result<Vec<ErrorFileInfo>, OxenError> {
     let workspace = workspace.clone();
     let paths = paths.to_vec();
     // Staging a removal reads the committed tree (a directory's whole subtree) and writes the
     // staged db, all synchronously, so every path goes through one blocking hop off the worker.
     tasks::spawn_blocking(move || {
-        let mut err_files = vec![];
-        for path in &paths {
-            err_files.extend(p_rm(&workspace, path)?);
-        }
-        Ok(err_files)
+        with_base_held(&workspace, |workspace| {
+            let mut err_files = vec![];
+            for path in &paths {
+                err_files.extend(p_rm(workspace, path)?);
+            }
+            Ok(err_files)
+        })
     })
     .await?
 }
@@ -102,18 +107,26 @@ pub(crate) async fn add_stored_version_file(
     size: u64,
     lines: Option<LineCounts>,
 ) -> Result<PathBuf, OxenError> {
-    let inspect = |dst_path| inspect_stored_version(workspace, dst_path, file_hash, size, lines);
-    let committed = CommittedFiles::load(workspace).await?;
-    let file =
-        VersionFileToStage::prepare_stored(&committed, dst_path.to_path_buf(), file_hash, inspect)
-            .await?;
-    let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-    stage_version_file(
-        workspace,
-        file,
-        &staged_db_manager,
-        &Arc::new(Mutex::new(HashSet::new())),
-    )
+    retry_if_base_moved(|| async {
+        let inspect =
+            |dst_path| inspect_stored_version(workspace, dst_path, file_hash, size, lines);
+        let committed = CommittedFiles::load(workspace).await?;
+        let file = VersionFileToStage::prepare_stored(
+            &committed,
+            dst_path.to_path_buf(),
+            file_hash,
+            inspect,
+        )
+        .await?;
+        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+        stage_version_file(
+            workspace,
+            file,
+            &staged_db_manager,
+            &Arc::new(Mutex::new(HashSet::new())),
+        )
+        .await
+    })
     .await?;
 
     Ok(dst_path.to_path_buf())
@@ -159,15 +172,24 @@ async fn inspect_stored_version(
 pub struct CommittedFiles {
     repo: LocalRepository,
     dir_hashes: HashMap<PathBuf, MerkleHash>,
+    /// The base commit the files were read from, which staging a file checked against them
+    /// requires the workspace to still be on.
+    base: StagingBase,
 }
 
 impl CommittedFiles {
-    /// Read the directories of `workspace`'s commit.
+    /// Read the directories of the commit `workspace` is on now. Takes the workspace's base gate.
     pub async fn load(workspace: &Workspace) -> Result<Arc<Self>, OxenError> {
-        let (repo, commit) = (workspace.base_repo.clone(), workspace.commit.clone());
+        let workspace = workspace.clone();
         tasks::spawn_blocking(move || {
-            let dir_hashes = CommitMerkleTree::dir_hashes(&repo, &commit)?;
-            Ok(Arc::new(Self { repo, dir_hashes }))
+            let base = StagingBase::read(&workspace)?;
+            let repo = workspace.base_repo;
+            let dir_hashes = CommitMerkleTree::dir_hashes(&repo, &base.workspace().commit)?;
+            Ok(Arc::new(Self {
+                repo,
+                dir_hashes,
+                base,
+            }))
         })
         .await?
     }
@@ -191,11 +213,16 @@ impl CommittedFiles {
 /// commit has there.
 pub enum VersionFileToStage {
     /// The commit has this content at the path.
-    AlreadyCommitted { dst_path: PathBuf, hash: MerkleHash },
+    AlreadyCommitted {
+        dst_path: PathBuf,
+        hash: MerkleHash,
+        base: StagingBase,
+    },
     /// Content the commit does not have at the path, with `committed`, the file it has there.
     Changed {
         file: InspectedVersionFile,
         committed: Option<Box<FileNode>>,
+        base: StagingBase,
     },
 }
 
@@ -223,11 +250,16 @@ impl VersionFileToStage {
             {
                 store_and_inspect(dst_path.clone()).await?;
             }
-            return Ok(Self::AlreadyCommitted { dst_path, hash });
+            return Ok(Self::AlreadyCommitted {
+                dst_path,
+                hash,
+                base: committed.base.clone(),
+            });
         }
         Ok(Self::Changed {
             file: store_and_inspect(dst_path).await?,
             committed: node.map(Box::new),
+            base: committed.base.clone(),
         })
     }
 
@@ -245,11 +277,16 @@ impl VersionFileToStage {
     {
         let node = CommittedFiles::get(committed, &dst_path).await?;
         if node.as_ref().is_some_and(|node| *node.hash() == hash) {
-            return Ok(Self::AlreadyCommitted { dst_path, hash });
+            return Ok(Self::AlreadyCommitted {
+                dst_path,
+                hash,
+                base: committed.base.clone(),
+            });
         }
         Ok(Self::Changed {
             file: inspect(dst_path).await?,
             committed: node.map(Box::new),
+            base: committed.base.clone(),
         })
     }
 
@@ -258,6 +295,13 @@ impl VersionFileToStage {
         match self {
             Self::AlreadyCommitted { dst_path, .. } => dst_path,
             Self::Changed { file, .. } => &file.dst_path,
+        }
+    }
+
+    /// The base commit it was checked against.
+    pub(crate) fn base(&self) -> &StagingBase {
+        match self {
+            Self::AlreadyCommitted { base, .. } | Self::Changed { base, .. } => base,
         }
     }
 
@@ -342,7 +386,8 @@ impl InspectedVersionFile {
 }
 
 /// Stage a batch of version files into the workspace. The version store must already hold every
-/// file.
+/// file. A file fails to stage when a rebase has moved the workspace's base commit since the file
+/// was checked against it.
 ///
 /// Returns the destination paths that staged, plus a per-file error for each that did not. Each
 /// error's message leaves out the cause, which is logged.
@@ -412,14 +457,18 @@ pub async fn remove_files_from_staged_db(
 }
 
 /// Discard the workspace's staged changes for `path`, including the staged edits held in a data
-/// frame's DuckDB index. Editing the path again re-indexes it from the committed file.
+/// frame's DuckDB index. Editing the path again re-indexes it from the committed file. Takes the
+/// workspace's base gate.
 pub fn unstage(workspace: &Workspace, path: impl AsRef<Path>) -> Result<(), OxenError> {
-    let workspace_repo = &workspace.workspace_repo;
-    let path = util::fs::path_relative_to_dir(path.as_ref(), &workspace_repo.path)?;
-    // Drop the index first: a failure here leaves the path staged and indexed, which is coherent,
-    // where dropping the entry first would leave the discarded edits waiting to be re-staged.
-    unindex_if_staged_table(workspace, &path)?;
-    get_staged_db_manager(workspace_repo)?.delete_entry(&path)
+    with_base_held(workspace, |workspace| {
+        let workspace_repo = &workspace.workspace_repo;
+        let path = util::fs::path_relative_to_dir(path.as_ref(), &workspace_repo.path)?;
+        // Drop the index first: a failure here leaves the path staged and indexed, which is
+        // coherent, where dropping the entry first would leave the discarded edits waiting to be
+        // re-staged.
+        unindex_if_staged_table(workspace, &path)?;
+        get_staged_db_manager(workspace_repo)?.delete_entry(&path)
+    })
 }
 
 pub fn exists(workspace: &Workspace, path: impl AsRef<Path>) -> Result<bool, OxenError> {
@@ -1087,7 +1136,18 @@ fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
     Ok(files)
 }
 
+/// Stages the file at `path` against the commit the workspace is on now, starting over when a
+/// rebase moves the base before the file is staged.
 async fn p_add_file(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
+    retry_if_base_moved(|| add_file_on_base(workspace, path)).await
+}
+
+async fn add_file_on_base(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
+    let base = {
+        let workspace = workspace.clone();
+        tasks::spawn_blocking(move || StagingBase::read(&workspace)).await??
+    };
+    let workspace = base.workspace();
     let (base_repo, workspace_repo) = (&workspace.base_repo, &workspace.workspace_repo);
     let version_store = base_repo.version_store();
     let relative_path = util::fs::path_relative_to_dir(path, &workspace_repo.path)?;
@@ -1140,15 +1200,17 @@ async fn p_add_file(workspace: &Workspace, path: &Path) -> Result<(), OxenError>
         file_status.previous_metadata = Some(metadata);
     }
 
-    let (workspace, path) = (workspace.clone(), path.to_path_buf());
+    let (base, path) = (base.clone(), path.to_path_buf());
     tasks::spawn_blocking(move || {
-        process_add_file_with_staged_db_manager(
-            &workspace,
-            &file_status,
-            &path,
-            &seen_dirs,
-            &conflicts,
-        )
+        base.stage(|| {
+            process_add_file_with_staged_db_manager(
+                base.workspace(),
+                &file_status,
+                &path,
+                &seen_dirs,
+                &conflicts,
+            )
+        })
     })
     .await?
 }
@@ -1370,12 +1432,15 @@ fn has_dir_node(
 /// Each moved file's old path is staged as "Removed" (or unstaged, if it exists only in the
 /// workspace) and its new path as "Added", and a data frame's index moves with it. A directory
 /// moves every live file under it. Refuses either path if it leaves the workspace or is empty, and a
-/// destination the commit already has or the workspace stages.
+/// destination the commit already has or the workspace stages. Takes the workspace's base gate.
 pub async fn mv(workspace: &Workspace, path: &Path, new_path: &Path) -> Result<(), OxenError> {
     let workspace = workspace.clone();
     let path = util::fs::validate_and_normalize_path(path)?;
     let new_path = util::fs::validate_and_normalize_path(new_path)?;
-    tasks::spawn_blocking(move || mv_sync(&workspace, &path, &new_path)).await?
+    tasks::spawn_blocking(move || {
+        with_base_held(&workspace, |workspace| mv_sync(workspace, &path, &new_path))
+    })
+    .await?
 }
 
 /// The sync core of [`mv`]: Merkle reads and staged-db writes, all under one blocking hop.
@@ -1450,10 +1515,27 @@ pub async fn copy(
     new_path: &Path,
     if_exists: IfExists,
 ) -> Result<Copied, OxenError> {
-    let source = {
+    // A rebase that moves the base under the copy may have changed its source, so the copy starts
+    // over on the new base.
+    retry_if_base_moved(|| copy_on_base(workspace, path, new_path, if_exists)).await
+}
+
+async fn copy_on_base(
+    workspace: &Workspace,
+    path: &Path,
+    new_path: &Path,
+    if_exists: IfExists,
+) -> Result<Copied, OxenError> {
+    let (base, source) = {
         let (workspace, path) = (workspace.clone(), path.to_path_buf());
-        tasks::spawn_blocking(move || CopySource::find(&workspace, &path)).await??
+        tasks::spawn_blocking(move || {
+            let base = StagingBase::read(&workspace)?;
+            let source = CopySource::find(base.workspace(), &path)?;
+            Ok::<_, OxenError>((base, source))
+        })
+        .await??
     };
+    let workspace = base.workspace();
     // A data frame's staged edits live in its index, which the commit exports in place of the
     // staged file, so the copy takes the index along. An index of an unstaged file holds no edits.
     let (source, index_source) = match source {
@@ -1477,21 +1559,18 @@ pub async fn copy(
     } else {
         source
     };
-    let (workspace, path, new_path) = (
-        workspace.clone(),
-        path.to_path_buf(),
-        new_path.to_path_buf(),
-    );
+    let (base, path, new_path) = (base.clone(), path.to_path_buf(), new_path.to_path_buf());
     // Only a tabular copy is exported from an index.
     let index_source = index_source.filter(|_| *copy.data_type() == EntryDataType::Tabular);
     tasks::spawn_blocking(move || {
-        // Prepared before the staged-db lock is taken, so copying a large index doesn't hold up
-        // the workspace.
+        let workspace = base.workspace();
+        // Prepared before the base gate and the staged-db lock are taken, so copying a large
+        // index doesn't hold up the workspace.
         let index = match index_source.as_deref() {
-            Some(source) => IndexReplacement::prepare(&workspace, Some(source), &new_path)?,
+            Some(source) => IndexReplacement::prepare(workspace, Some(source), &new_path)?,
             None => None,
         };
-        stage_copy(&workspace, &path, &new_path, copy, if_exists, index)
+        base.stage(|| stage_copy(workspace, &path, &new_path, copy, if_exists, index))
     })
     .await?
 }

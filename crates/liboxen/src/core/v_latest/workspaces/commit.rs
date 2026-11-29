@@ -301,11 +301,9 @@ fn rebase_under_locks(workspace: &Workspace, branch_name: &str) -> Result<Worksp
         return Ok(workspace);
     }
 
-    // An edit to a data frame's staged table writes the table and then stages the data frame. With
-    // edits held, every edited table is at a path the read below finds staged, so the conflict
-    // check covers it, and an edit that starts once the base has moved meets the table as the move
-    // left it.
-    workspaces::data_frames::with_staged_table_edits_held(&workspace, || {
+    // With staging held, every change staged in the workspace is one the read below finds, so
+    // the conflict check covers it, and whatever stages next reads the base the rebase moved to.
+    workspaces::base_gate::with_staging_held(&workspace, |base_moves| {
         let (dir_entries, _) = get_staged_db_manager(&workspace.workspace_repo)?
             .read_staged_entries_for_commit(&ProgressBar::hidden())?;
         if !list_conflicts(&workspace, &dir_entries, &branch)?.is_empty() {
@@ -328,6 +326,7 @@ fn rebase_under_locks(workspace: &Workspace, branch_name: &str) -> Result<Worksp
         }
         repositories::workspaces::data_frames::retire_unsourced_indexes(&workspace, &staged_files)?;
 
+        *base_moves = true;
         repositories::workspaces::update_commit(&workspace, &branch.commit_id)
     })?;
     reload()
@@ -1335,13 +1334,15 @@ pub(super) mod tests {
         .await
     }
 
-    /// A row edit and a rebase of the same workspace take turns. An edit in flight when the rebase
-    /// starts is staged before the rebase reads the staged entries, so the rebase checks it for
-    /// conflicts and keeps its index. An edit that starts while the rebase is deciding waits for
-    /// the base to move, and is refused when its index is no longer the data frame's, rather than
-    /// landing in an index nothing commits.
+    /// An operation that stages a change and a rebase of the same workspace take turns. A row edit
+    /// or a move in flight when the rebase starts is staged before the rebase reads the staged
+    /// entries, so the rebase checks it for conflicts and keeps its index. One that starts while
+    /// the rebase is deciding waits for the base to move and works on the new base: the edit is
+    /// refused when its index is no longer the data frame's, rather than landing in an index
+    /// nothing commits, and the move takes the branch's file. An upload that read the base before
+    /// the rebase stages against the base the rebase moved to.
     #[tokio::test]
-    async fn test_row_edits_and_a_rebase_take_turns() -> Result<(), OxenError> {
+    async fn test_staging_and_a_rebase_take_turns() -> Result<(), OxenError> {
         // Skip duckdb if on windows
         if std::env::consts::OS == "windows" {
             return Ok(());
@@ -1414,7 +1415,7 @@ pub(super) mod tests {
                             .send(())
                             .expect("the other operation should be waiting to start");
                         let deadline = Instant::now() + Duration::from_secs(10);
-                        while workspaces::data_frames::edit_gate_handles(&workspace) < 3 {
+                        while workspaces::base_gate::gate_handles(&workspace) < 3 {
                             assert!(
                                 Instant::now() < deadline,
                                 "the other operation should be waiting on the edit gate"
@@ -1456,7 +1457,7 @@ pub(super) mod tests {
                 if !sourced {
                     forget_sources(&workspace)?;
                 }
-                let point = PausePoint::EditBeforeWrite;
+                let point = PausePoint::BaseHeld;
                 let (reached, resume) = pause_commit_at(point, &workspace.workspace_repo.path);
                 let (start_rebase, rebase_started) = oneshot::channel();
                 let edit = async {
@@ -1558,6 +1559,136 @@ pub(super) mod tests {
                 );
             }
 
+            // A move of the file the branch changed, in flight when a rebase starts: the rebase
+            // waits for it, then finds the moved file staged and refuses.
+            let branch = "changes-frame";
+            let moved = Path::new("annotations").join("moved.csv");
+            let move_file = |workspace: &Workspace| {
+                let (workspace, path, moved) = (workspace.clone(), path.clone(), moved.clone());
+                async move { repositories::workspaces::files::mv(&workspace, &path, &moved).await }
+            };
+            let workspace =
+                repositories::workspaces::create(&repo, &base, "turns-move-first", true)?;
+            let point = PausePoint::BaseHeld;
+            let (reached, resume) = pause_commit_at(point, &workspace.workspace_repo.path);
+            let (start_rebase, rebase_started) = oneshot::channel();
+            let moving = async {
+                let result = move_file(&workspace).await;
+                clear_pause(point, &workspace);
+                result
+            };
+            let rebased = async {
+                match rebase_started.await {
+                    Ok(()) => Some(rebase(&workspace, branch).await),
+                    Err(_) => None,
+                }
+            };
+            let (moving, rebased, ()) = tokio::join!(
+                moving,
+                rebased,
+                resume_once_other_waits(&workspace, reached, resume, start_rebase),
+            );
+            moving?;
+            let rebased = rebased.expect("the move should pause holding the base gate");
+            assert!(
+                matches!(rebased, Err(OxenError::WorkspaceBehind(_))),
+                "the rebase should check the move that was in flight for conflicts, got \
+                 {rebased:?}"
+            );
+            assert!(get_staged_db_manager(&workspace.workspace_repo)?.exists(&moved)?);
+
+            // A move that starts while a rebase is between its conflict check and moving the
+            // base, through the workspace as loaded before the rebase: it waits, then moves the
+            // branch head's file rather than the one the workspace was on.
+            let workspace =
+                repositories::workspaces::create(&repo, &base, "turns-rebase-then-move", true)?;
+            let point = PausePoint::RebaseAfterStagedRead;
+            let (reached, resume) = pause_commit_at(point, &workspace.workspace_repo.path);
+            let (start_move, move_started) = oneshot::channel();
+            let rebased = async {
+                let result = rebase(&workspace, branch).await;
+                clear_pause(point, &workspace);
+                result
+            };
+            let moving = async {
+                match move_started.await {
+                    Ok(()) => Some(move_file(&workspace).await),
+                    Err(_) => None,
+                }
+            };
+            let (rebased, moving, ()) = tokio::join!(
+                rebased,
+                moving,
+                resume_once_other_waits(&workspace, reached, resume, start_move),
+            );
+            let rebased = rebased?;
+            moving.expect("the rebase should pause before moving the base")?;
+            let head_file = repositories::tree::get_file_by_path(&repo, &rebased.commit, &path)?
+                .expect("the branch head should have the data frame");
+            let landed = commit(&rebased, &body("Move the data frame"), branch).await?;
+            assert!(repositories::tree::get_file_by_path(&repo, &landed, &path)?.is_none());
+            let moved_file = repositories::tree::get_file_by_path(&repo, &landed, &moved)?
+                .expect("the moved file should be in the commit");
+            assert_eq!(
+                moved_file.hash(),
+                head_file.hash(),
+                "a move that waited out the rebase should carry the branch's change"
+            );
+
+            // An upload reads the base to tell whether it changes the file, and waits on IO
+            // before it stages. A rebase that lands in between is not held up, and the upload
+            // then stages against the base the rebase moved to. Here it uploads the content the
+            // branch head has, which changes the file of the base it first read and not the file
+            // of the base it stages on, so nothing is staged.
+            let branch = "adds-file";
+            let workspace =
+                repositories::workspaces::create(&repo, &base, "turns-upload-overtaken", true)?;
+            let head = repositories::commits::get_by_id(
+                &repo,
+                &repositories::branches::get_by_name(&repo, branch)?.commit_id,
+            )?
+            .expect("the branch head should exist");
+            let head_file = repositories::tree::get_file_by_path(&repo, &head, &path)?
+                .expect("the branch head should have the data frame");
+            assert_ne!(
+                Some(*head_file.hash()),
+                repositories::tree::get_file_by_path(&repo, &base, &path)?.map(|file| *file.hash()),
+                "the branch should have changed the data frame, or this case uploads nothing new"
+            );
+            let upload = workspace.workspace_repo.path.join(&path);
+            repo.version_store()
+                .copy_version_to_path(
+                    &head_file.hash().to_string(),
+                    &upload,
+                    std::time::SystemTime::now(),
+                )
+                .await?;
+            let point = PausePoint::AfterBaseRead;
+            let (reached, resume) = pause_commit_at(point, &workspace.workspace_repo.path);
+            let uploading = async {
+                let result = repositories::workspaces::files::add(&workspace, &upload).await;
+                clear_pause(point, &workspace);
+                result
+            };
+            let rebased = async {
+                if reached.await.is_err() {
+                    return None;
+                }
+                let rebased = rebase(&workspace, branch).await;
+                resume
+                    .send(())
+                    .expect("the paused upload should be waiting to resume");
+                Some(rebased)
+            };
+            let (uploading, rebased) = tokio::join!(uploading, rebased);
+            uploading?;
+            let rebased = rebased.expect("the upload should pause once it has read the base")?;
+            assert_eq!(rebased.commit.id, head.id);
+            assert!(
+                !get_staged_db_manager(&rebased.workspace_repo)?.exists(&path)?,
+                "an upload of the content the new base has should stage nothing"
+            );
+
             Ok(())
         })
         .await
@@ -1578,7 +1709,7 @@ pub(super) mod tests {
         }
     }
 
-    /// Where a test can pause a commit, a rebase, or an edit to a staged table.
+    /// Where a test can pause a commit, a rebase, or an operation that stages a change.
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
     pub(in crate::core::v_latest::workspaces) enum PausePoint {
         /// Once the staged entries have been read.
@@ -1590,8 +1721,12 @@ pub(super) mod tests {
         /// Once a rebase has read the staged entries and found no conflict, before it moves the
         /// base commit.
         RebaseAfterStagedRead,
-        /// Once an edit to a staged table has found the table current, before it writes the table.
-        EditBeforeWrite,
+        /// Once an operation that stages a change shares the workspace's base gate, before it
+        /// reads the base or stages anything.
+        BaseHeld,
+        /// Once an operation that stages a change has read the base commit it stages against,
+        /// holding no gate.
+        AfterBaseRead,
     }
 
     type PauseHandles = (oneshot::Sender<()>, oneshot::Receiver<()>);

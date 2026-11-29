@@ -10,6 +10,7 @@ use crate::core::db::data_frames::df_db::{with_db_closed, with_df_db_manager};
 use crate::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
 use crate::core::staged::get_staged_db_manager;
 use crate::core::staged::staged_db_manager::StagedDBManager;
+use crate::core::v_latest::workspaces::base_gate::{StagingBase, with_base_held};
 use crate::core::v_latest::workspaces::files::{
     add, current_committed_file, refuse_destination, refuse_destination_under_file,
     track_modified_data_frame,
@@ -19,11 +20,11 @@ use crate::repositories::workspaces::{
     list_dirs as list_workspace_dirs, read_config as read_workspace_config,
 };
 use crate::tasks;
-use parking_lot::{Mutex, RwLock};
-use std::collections::{HashMap, HashSet};
+use parking_lot::Mutex;
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::ops::ControlFlow;
-use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tempfile::{NamedTempFile, TempPath};
 
@@ -40,60 +41,13 @@ use crate::{error::OxenError, util};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-#[cfg(test)]
-use crate::core::v_latest::workspaces::commit::tests as commit_tests;
-
 pub mod columns;
 pub mod rows;
 pub mod schemas;
 
-type EditGates = StdMutex<HashMap<PathBuf, Arc<RwLock<()>>>>;
-
-// Lets a rebase of a workspace wait out the edits to its staged tables that are in flight and
-// hold off new ones, so each edit and the staging of its data frame land wholly before the rebase
-// reads the staged entries or wholly after it has moved the base commit. Keyed by the workspace
-// repo path. In-process, and entries are dropped once nothing holds or waits on the gate.
-static EDIT_GATES: LazyLock<EditGates> = LazyLock::new(Default::default);
-
-/// Runs `operation` holding the edit gate of `workspace`, shared with other edits or alone.
-/// `operation` must not edit a staged table of the same workspace through
-/// [`edit_staged_table`], which would wait on the gate it holds.
-fn with_edit_gate<T>(workspace: &Workspace, alone: bool, operation: impl FnOnce() -> T) -> T {
-    let key = &workspace.workspace_repo.path;
-    // Poisoning only means a holder panicked; the map of Arc handles is still sound.
-    let registry = || EDIT_GATES.lock().unwrap_or_else(PoisonError::into_inner);
-    let gate = Arc::clone(registry().entry(key.clone()).or_default());
-    let result = if alone {
-        let _alone = gate.write();
-        operation()
-    } else {
-        let _shared = gate.read();
-        operation()
-    };
-    drop(gate);
-    let mut gates = registry();
-    // Only the registry's handle is left, so nothing holds or waits on the gate.
-    if gates
-        .get(key)
-        .is_some_and(|gate| Arc::strong_count(gate) == 1)
-    {
-        gates.remove(key);
-    }
-    result
-}
-
-/// Runs `operation` while no edit to a staged table of `workspace` is in flight: every edit
-/// either finished, staging its data frame, before `operation` starts, or starts after it
-/// returns. For an operation that moves the workspace's base commit without committing.
-pub(crate) fn with_staged_table_edits_held<T>(
-    workspace: &Workspace,
-    operation: impl FnOnce() -> T,
-) -> T {
-    with_edit_gate(workspace, true, operation)
-}
-
 /// Applies `edit` to the staged table of the data frame at `path` and stages the data frame as
-/// modified, as one step a rebase of the workspace never lands inside.
+/// modified, as one step a rebase of the workspace never lands inside. Takes the workspace's base
+/// gate.
 ///
 /// Fails with `WorkspaceStaleStagedIndex`, without running `edit`, unless the table is the
 /// table of the file the workspace has at `path` now. A table of another file, such as one a
@@ -103,24 +57,8 @@ fn edit_staged_table<T>(
     path: &Path,
     edit: impl FnOnce() -> Result<T, OxenError>,
 ) -> Result<T, OxenError> {
-    with_edit_gate(workspace, false, || {
-        // `workspace` may have been loaded before a commit or a rebase moved its base commit.
-        let commit_id = read_workspace_config(&workspace.dir())?
-            .ok_or_else(|| OxenError::WorkspaceNotFound(workspace.id.as_str().into()))?
-            .workspace_commit_id;
-        let moved;
-        let current = if commit_id == workspace.commit.id {
-            workspace
-        } else {
-            let commit = repositories::commits::get_by_id(&workspace.base_repo, &commit_id)?
-                .ok_or_else(|| OxenError::commit_id_does_not_exist(&commit_id))?;
-            moved = Workspace {
-                commit,
-                ..workspace.clone()
-            };
-            &moved
-        };
-        let status = repositories::workspaces::data_frames::index_status(current, path)?;
+    with_base_held(workspace, |workspace| {
+        let status = repositories::workspaces::data_frames::index_status(workspace, path)?;
         if status != IndexStatus::Current {
             return Err(OxenError::WorkspaceStaleStagedIndex(
                 format!(
@@ -130,32 +68,14 @@ fn edit_staged_table<T>(
                 .into(),
             ));
         }
-
-        #[cfg(test)]
-        commit_tests::pause_at(
-            commit_tests::PausePoint::EditBeforeWrite,
-            &workspace.workspace_repo.path,
-        );
-
         let value = edit()?;
         track_modified_data_frame(workspace, path)?;
         Ok(value)
     })
 }
 
-/// The number of handles on the edit gate of `workspace`: the registry's, and one for each
-/// operation holding or waiting on it.
-#[cfg(test)]
-pub(crate) fn edit_gate_handles(workspace: &Workspace) -> usize {
-    EDIT_GATES
-        .lock()
-        .expect("no test should panic while holding the edit gate registry")
-        .get(&workspace.workspace_repo.path)
-        .map_or(0, Arc::strong_count)
-}
-
 /// Stage an edit to a data frame's tabular schema, applying `mutate` to the
-/// schema on its staged file node. Returns the updated schema.
+/// schema on its staged file node. Returns the updated schema. Takes the workspace's base gate.
 pub(crate) fn stage_schema_metadata_update<F>(
     repo: &LocalRepository,
     workspace: &Workspace,
@@ -165,49 +85,51 @@ pub(crate) fn stage_schema_metadata_update<F>(
 where
     F: FnOnce(&mut Schema) -> Result<(), OxenError>,
 {
-    let path = util::fs::path_relative_to_dir(file_path, &workspace.workspace_repo.path)?;
-    // Read everything the edit needs before taking the staged-db write lock.
-    let committed_node = repositories::tree::get_file_by_path(repo, &workspace.commit, &path)?;
-    let table_schema = staged_table_schema(workspace, &path)?;
+    with_base_held(workspace, |workspace| {
+        let path = util::fs::path_relative_to_dir(file_path, &workspace.workspace_repo.path)?;
+        // Read everything the edit needs before taking the staged-db write lock.
+        let committed_node = repositories::tree::get_file_by_path(repo, &workspace.commit, &path)?;
+        let table_schema = staged_table_schema(workspace, &path)?;
 
-    let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-    let staged = staged_db_manager.edit_staged_node(&path, |staged| {
-        let (mut file_node, status) = match staged {
-            Some(staged) => (staged.node.file()?, staged.status),
-            None => (
-                current_committed_file(workspace, &path, committed_node)?
-                    .ok_or_else(|| OxenError::path_does_not_exist(&path))?,
-                StagedEntryStatus::Modified,
-            ),
+        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+        let staged = staged_db_manager.edit_staged_node(&path, |staged| {
+            let (mut file_node, status) = match staged {
+                Some(staged) => (staged.node.file()?, staged.status),
+                None => (
+                    current_committed_file(workspace, &path, committed_node)?
+                        .ok_or_else(|| OxenError::path_does_not_exist(&path))?,
+                    StagedEntryStatus::Modified,
+                ),
+            };
+
+            let Some(GenericMetadata::MetadataTabular(m)) = file_node.get_mut_metadata() else {
+                return Err(OxenError::NotADataFrame(path.clone().into()));
+            };
+            // The staged table is authoritative for columns a workspace edit
+            // added, removed, or retyped, and carries the metadata over by name.
+            if let Some(mut table_schema) = table_schema {
+                table_schema.update_metadata_from_schema(&m.tabular.schema);
+                m.tabular.schema = table_schema;
+            }
+            mutate(&mut m.tabular.schema)?;
+            m.tabular.width = m.tabular.schema.fields.len();
+            m.tabular.schema.recompute_hash();
+
+            file_node.set_name(path.to_string_lossy().as_ref());
+            file_node.recompute_metadata_hashes()?;
+            Ok(StagedMerkleTreeNode {
+                status,
+                node: MerkleTreeNode::from_file(file_node),
+            })
+        })?;
+
+        let Some(GenericMetadata::MetadataTabular(m)) = staged.node.file()?.metadata() else {
+            return Err(OxenError::InternalError(
+                format!("Staged node for {path:?} lost its tabular metadata").into(),
+            ));
         };
-
-        let Some(GenericMetadata::MetadataTabular(m)) = file_node.get_mut_metadata() else {
-            return Err(OxenError::NotADataFrame(path.clone().into()));
-        };
-        // The staged table is authoritative for columns a workspace edit
-        // added, removed, or retyped, and carries the metadata over by name.
-        if let Some(mut table_schema) = table_schema {
-            table_schema.update_metadata_from_schema(&m.tabular.schema);
-            m.tabular.schema = table_schema;
-        }
-        mutate(&mut m.tabular.schema)?;
-        m.tabular.width = m.tabular.schema.fields.len();
-        m.tabular.schema.recompute_hash();
-
-        file_node.set_name(path.to_string_lossy().as_ref());
-        file_node.recompute_metadata_hashes()?;
-        Ok(StagedMerkleTreeNode {
-            status,
-            node: MerkleTreeNode::from_file(file_node),
-        })
-    })?;
-
-    let Some(GenericMetadata::MetadataTabular(m)) = staged.node.file()?.metadata() else {
-        return Err(OxenError::InternalError(
-            format!("Staged node for {path:?} lost its tabular metadata").into(),
-        ));
-    };
-    Ok(m.tabular.schema)
+        Ok(m.tabular.schema)
+    })
 }
 
 /// Schema of the workspace's staged DuckDB table, or `None` if the data frame
@@ -640,53 +562,20 @@ pub async fn rename(
     let path = util::fs::validate_and_normalize_path(path)?;
     let new_path = util::fs::validate_and_normalize_path(new_path)?;
 
-    let progress = {
+    // The rename reads the base commit's file, exports it, and stages it at the new path, so both
+    // of its writes to the staged db are refused once a rebase has moved the base.
+    let base = {
         let workspace = workspace.clone();
+        tasks::spawn_blocking(move || StagingBase::read(&workspace)).await??
+    };
+    let workspace = base.workspace();
+
+    let progress = {
+        let base = base.clone();
         let path = path.clone();
         let new_path = new_path.clone();
         tasks::spawn_blocking(move || -> Result<ControlFlow<PathBuf, _>, OxenError> {
-            let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-            let staged_entry = staged_db_manager.read_from_staged_db(&path)?;
-            // Renaming it would restore content the workspace already deleted, as a file `mv`
-            // also refuses.
-            if staged_entry
-                .as_ref()
-                .is_some_and(|entry| entry.status == StagedEntryStatus::Removed)
-            {
-                return Err(OxenError::PathStagedForRemoval(path.into()));
-            }
-            refuse_destination_under_file(&workspace, &new_path, |p| {
-                staged_db_manager.read_from_staged_db(p)
-            })?;
-            refuse_destination(&workspace, &new_path, |p| staged_db_manager.exists(p))?;
-
-            move_index(&workspace, &path, &new_path)?;
-
-            if let Some(staged_entry) = staged_entry {
-                return move_staged_entry(
-                    &workspace,
-                    &staged_db_manager,
-                    staged_entry,
-                    &path,
-                    &new_path,
-                )
-                .map(ControlFlow::Break);
-            }
-
-            // The version to export to the new path, with the mtime its merkle record carries
-            let existing_version = repositories::tree::get_file_by_path(
-                &workspace.base_repo,
-                &workspace.commit,
-                &path,
-            )?
-            .map(|file_node| {
-                let mtime = SystemTime::UNIX_EPOCH
-                    + Duration::from_secs(file_node.last_modified_seconds() as u64)
-                    + Duration::from_nanos(file_node.last_modified_nanoseconds() as u64);
-                (file_node.hash().to_string(), mtime)
-            });
-
-            Ok(ControlFlow::Continue(existing_version))
+            base.stage(|| rename_staged(base.workspace(), &path, &new_path))
         })
         .await??
     };
@@ -707,25 +596,73 @@ pub async fn rename(
 
     add(workspace, &workspace_file_path).await?;
 
-    let workspace = workspace.clone();
     tasks::spawn_blocking(move || {
-        // Read the staged entry again after adding
-        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-        let staged_entry = staged_db_manager.read_from_staged_db(&new_path)?;
-        log::debug!("rename: staged_entry after add: {staged_entry:?}");
+        base.stage(|| {
+            let workspace = base.workspace();
+            // Read the staged entry again after adding
+            let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+            let staged_entry = staged_db_manager.read_from_staged_db(&new_path)?;
+            log::debug!("rename: staged_entry after add: {staged_entry:?}");
 
-        let staged_entry = staged_entry.ok_or_else(|| {
-            OxenError::basic_str(format!("rename: staged entry not found: {path:?}"))
-        })?;
-        move_staged_entry(
-            &workspace,
-            &staged_db_manager,
-            staged_entry,
-            &path,
-            &new_path,
-        )
+            let staged_entry = staged_entry.ok_or_else(|| {
+                OxenError::basic_str(format!("rename: staged entry not found: {path:?}"))
+            })?;
+            move_staged_entry(
+                workspace,
+                &staged_db_manager,
+                staged_entry,
+                &path,
+                &new_path,
+            )
+        })
     })
     .await?
+}
+
+/// The hash of a version file to export, with the mtime its merkle record carries.
+type ExistingVersion = Option<(String, SystemTime)>;
+
+/// The first step of [`rename`]: moves the data frame's index and, when the workspace stages the
+/// data frame, its staged entry, which ends the rename. Otherwise returns the base commit's
+/// version file to export to the new path.
+fn rename_staged(
+    workspace: &Workspace,
+    path: &Path,
+    new_path: &Path,
+) -> Result<ControlFlow<PathBuf, ExistingVersion>, OxenError> {
+    let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+    let staged_entry = staged_db_manager.read_from_staged_db(path)?;
+    // Renaming it would restore content the workspace already deleted, as a file `mv`
+    // also refuses.
+    if staged_entry
+        .as_ref()
+        .is_some_and(|entry| entry.status == StagedEntryStatus::Removed)
+    {
+        return Err(OxenError::PathStagedForRemoval(path.to_path_buf().into()));
+    }
+    refuse_destination_under_file(workspace, new_path, |p| {
+        staged_db_manager.read_from_staged_db(p)
+    })?;
+    refuse_destination(workspace, new_path, |p| staged_db_manager.exists(p))?;
+
+    move_index(workspace, path, new_path)?;
+
+    if let Some(staged_entry) = staged_entry {
+        return move_staged_entry(workspace, &staged_db_manager, staged_entry, path, new_path)
+            .map(ControlFlow::Break);
+    }
+
+    let existing_version =
+        repositories::tree::get_file_by_path(&workspace.base_repo, &workspace.commit, path)?.map(
+            |file_node| {
+                let mtime = SystemTime::UNIX_EPOCH
+                    + Duration::from_secs(file_node.last_modified_seconds() as u64)
+                    + Duration::from_nanos(file_node.last_modified_nanoseconds() as u64);
+                (file_node.hash().to_string(), mtime)
+            },
+        );
+
+    Ok(ControlFlow::Continue(existing_version))
 }
 
 /// Stages `staged_entry` as added at `new_path` in place of `path`, returning `new_path` relative

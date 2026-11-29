@@ -129,7 +129,7 @@ fn source_status(sources: &[MerkleHash], file_hash: Option<MerkleHash>) -> Index
 /// Stops the workspace's staged tables that record no source file from counting as current,
 /// except those at `staged_files`. Call before moving the workspace's base commit without
 /// committing, with `staged_files` read under
-/// `core::v_latest::workspaces::data_frames::with_staged_table_edits_held` and that hold kept
+/// `core::v_latest::workspaces::base_gate::with_staging_held` and that hold kept
 /// until the base has moved.
 ///
 /// A table built before sources were recorded counts as the table of whatever file the workspace
