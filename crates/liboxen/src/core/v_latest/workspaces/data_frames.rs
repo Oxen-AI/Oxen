@@ -89,7 +89,13 @@ where
         let path = util::fs::path_relative_to_dir(file_path, &workspace.workspace_repo.path)?;
         // Read everything the edit needs before taking the staged-db write lock.
         let committed_node = repositories::tree::get_file_by_path(repo, &workspace.commit, &path)?;
-        let table_schema = staged_table_schema(workspace, &path)?;
+        // Only the table of the file being edited speaks for its columns. A table of another
+        // file, such as one a rebase moved the workspace past, holds that file's columns.
+        let table_schema =
+            match repositories::workspaces::data_frames::index_status(workspace, &path)? {
+                IndexStatus::Current => staged_table_schema(workspace, &path)?,
+                _ => None,
+            };
 
         let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
         let staged = staged_db_manager.edit_staged_node(&path, |staged| {
@@ -585,38 +591,72 @@ pub async fn rename(
     };
 
     let workspace_file_path = workspace.workspace_repo.path.join(&new_path);
+    let staged = {
+        let (base, path, new_path) = (base.clone(), path.clone(), new_path.clone());
+        let workspace_file_path = &workspace_file_path;
+        async move {
+            if let Some((hash, mtime)) = &existing_version {
+                base.workspace()
+                    .base_repo
+                    .version_store()
+                    .copy_version_to_path(hash, workspace_file_path, *mtime)
+                    .await?;
+            }
 
-    if let Some((hash, mtime)) = &existing_version {
-        workspace
-            .base_repo
-            .version_store()
-            .copy_version_to_path(hash, &workspace_file_path, *mtime)
-            .await?;
+            add(base.workspace(), workspace_file_path).await?;
+
+            tasks::spawn_blocking(move || {
+                base.stage(|| {
+                    let workspace = base.workspace();
+                    // Read the staged entry again after adding
+                    let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+                    let staged_entry = staged_db_manager.read_from_staged_db(&new_path)?;
+                    log::debug!("rename: staged_entry after add: {staged_entry:?}");
+
+                    let staged_entry = staged_entry.ok_or_else(|| {
+                        OxenError::basic_str(format!("rename: staged entry not found: {path:?}"))
+                    })?;
+                    move_staged_entry(
+                        workspace,
+                        &staged_db_manager,
+                        staged_entry,
+                        &path,
+                        &new_path,
+                    )
+                })
+            })
+            .await?
+        }
     }
+    .await;
 
-    add(workspace, &workspace_file_path).await?;
-
-    tasks::spawn_blocking(move || {
-        base.stage(|| {
-            let workspace = base.workspace();
-            // Read the staged entry again after adding
-            let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-            let staged_entry = staged_db_manager.read_from_staged_db(&new_path)?;
-            log::debug!("rename: staged_entry after add: {staged_entry:?}");
-
-            let staged_entry = staged_entry.ok_or_else(|| {
-                OxenError::basic_str(format!("rename: staged entry not found: {path:?}"))
-            })?;
-            move_staged_entry(
-                workspace,
-                &staged_db_manager,
-                staged_entry,
-                &path,
-                &new_path,
-            )
+    // A rebase overtook the rename after it moved the index and staged the new path, and the
+    // caller is told to run it again, so both are put back for the next run to find the data
+    // frame where this one did.
+    if let Err(OxenError::WorkspaceBaseMoved(_)) = &staged {
+        let workspace = workspace.clone();
+        let workspace_file_path = workspace_file_path.clone();
+        let undone = tasks::spawn_blocking(move || {
+            with_base_held(&workspace, |workspace| {
+                move_index(workspace, &new_path, &path)?;
+                get_staged_db_manager(&workspace.workspace_repo)?
+                    .delete_entry_and_empty_ancestors(&new_path)?;
+                if workspace_file_path.exists() {
+                    util::fs::remove_file(&workspace_file_path)?;
+                }
+                Ok(())
+            })
         })
-    })
-    .await?
+        .await;
+        if let Ok(Err(err)) | Err(err) = undone.map_err(OxenError::from) {
+            tracing::error!(
+                oxen.workspace_id = %base.workspace().id,
+                exception.message = ?err,
+                "Could not undo a data frame rename that a rebase overtook"
+            );
+        }
+    }
+    staged
 }
 
 /// The hash of a version file to export, with the mtime its merkle record carries.

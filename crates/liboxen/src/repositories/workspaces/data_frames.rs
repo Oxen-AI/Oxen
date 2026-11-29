@@ -2061,6 +2061,30 @@ mod tests {
                 );
                 assert_eq!(count(&edited, &path)?, committed_rows + 1);
 
+                // A metadata edit after a rebase onto a branch that gave the data frame a column
+                // keeps the branch's columns: the workspace's index is of the file the branch
+                // replaced, so its columns do not stand in for the new file's.
+                branches::create(&repo, "rebase-df-schema", &commit.id)?;
+                let stale = workspaces::create(&repo, &commit, "rebase-df-schema-stale", true)?;
+                index(&repo, &stale, &path).await?;
+                let writer = workspaces::create(&repo, &commit, "rebase-df-schema-writer", true)?;
+                index(&repo, &writer, &path).await?;
+                let score = NewColumn {
+                    name: "score".to_string(),
+                    data_type: "str".to_string(),
+                };
+                columns::add(&repo, &writer, &path, &score)?;
+                workspaces::commit(&writer, &body("Add a column on the branch"), "rebase-df-schema")
+                    .await?;
+                let rebased = workspaces::rebase(&stale, "rebase-df-schema").await?;
+                assert_eq!(index_status(&rebased, &path)?, IndexStatus::OtherFile);
+                let settings = json!({"_oxen": {"view": {"columns": ["label", "score"]}}});
+                let schema = schemas::add_schema_metadata(&repo, &rebased, &path, &settings)?;
+                assert!(
+                    schema.fields.iter().any(|field| field.name == "score"),
+                    "the staged schema should keep the column the branch added, got {schema:?}"
+                );
+
                 // An unfinished table at a path the workspace has not staged holds the rows of the
                 // file the branch replaced, and the commit of its path would rebuild it from those
                 // rows and write them over the branch's file. The rebase drops it, so a metadata

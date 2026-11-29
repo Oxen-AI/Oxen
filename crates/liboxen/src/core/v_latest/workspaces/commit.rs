@@ -265,33 +265,46 @@ pub async fn rebase(workspace: &Workspace, branch_name: &str) -> Result<Workspac
     // caller that stops waiting, so the task owns a write of its own for an exclusive operation
     // on the repository to wait for.
     let write = repo_locks::begin_write(&workspace.base_repo)?;
-    let workspace_key = workspace.workspace_repo.path.clone();
-    let branch_key = (workspace.base_repo.path.clone(), branch_name.to_string());
-    let workspace_lock = lock_for(&COMMIT_LOCKS, &workspace_key);
-    let branch_lock = lock_for(&BRANCH_LOCKS, &branch_key);
-    let result = {
-        // The workspace lock before the branch lock, as every commit takes them. The blocking task
-        // owns the guard, so the locks outlive a caller that stops waiting.
-        let workspace_guard = Arc::clone(&workspace_lock).lock_owned().await;
-        let branch_guard = Arc::clone(&branch_lock).lock_owned().await;
-        let guard = CommitGuard {
-            _workspace: workspace_guard,
-            _branch: branch_guard,
-        };
-        let (workspace, branch_name) = (workspace.clone(), branch_name.to_string());
-        tasks::spawn_blocking(move || {
-            // Both are held until the rebase has finished writing, even when the caller stops
-            // waiting for it.
-            let (_write, _guard) = (write, guard);
-            rebase_under_locks(&workspace, &branch_name)
-        })
-        .await
+    // Declared before the guards, so it prunes the registries once they are released, whether the
+    // rebase finishes or its caller stops waiting first.
+    let prune = PruneRebaseLocks {
+        workspace_key: workspace.workspace_repo.path.clone(),
+        branch_key: (workspace.base_repo.path.clone(), branch_name.to_string()),
     };
-    drop(workspace_lock);
-    drop(branch_lock);
-    cleanup_lock(&COMMIT_LOCKS, &workspace_key);
-    cleanup_lock(&BRANCH_LOCKS, &branch_key);
-    result?
+    // The workspace lock before the branch lock, as every commit takes them.
+    let workspace_guard = lock_for(&COMMIT_LOCKS, &prune.workspace_key)
+        .lock_owned()
+        .await;
+    let branch_guard = lock_for(&BRANCH_LOCKS, &prune.branch_key)
+        .lock_owned()
+        .await;
+    let guard = CommitGuard {
+        _workspace: workspace_guard,
+        _branch: branch_guard,
+    };
+    let (workspace, branch_name) = (workspace.clone(), branch_name.to_string());
+    tasks::spawn_blocking(move || {
+        // The task owns the write, the locks, and the pruning of their registry entries, so all
+        // three last until the rebase has finished writing, even when the caller stops waiting.
+        let _prune = prune;
+        let (_write, _guard) = (write, guard);
+        rebase_under_locks(&workspace, &branch_name)
+    })
+    .await?
+}
+
+/// Drops a rebase's entries in the lock registries, unless another operation holds or waits on
+/// them, once the rebase has released its locks.
+struct PruneRebaseLocks {
+    workspace_key: PathBuf,
+    branch_key: (PathBuf, String),
+}
+
+impl Drop for PruneRebaseLocks {
+    fn drop(&mut self) {
+        cleanup_lock(&COMMIT_LOCKS, &self.workspace_key);
+        cleanup_lock(&BRANCH_LOCKS, &self.branch_key);
+    }
 }
 
 /// The body of [`rebase`], for a caller holding the workspace's lock and the branch's.
@@ -1650,6 +1663,9 @@ pub(super) mod tests {
             // then stages against the base the rebase moved to. Here it uploads the content the
             // branch head has, which changes the file of the base it first read and not the file
             // of the base it stages on, so nothing is staged.
+            // The cases above that rebased onto this branch committed row edits to it, so its
+            // head has changed the data frame as well as added a file, which the check below holds
+            // this case to.
             let branch = "adds-file";
             let workspace =
                 repositories::workspaces::create(&repo, &base, "turns-upload-overtaken", true)?;
@@ -1684,11 +1700,14 @@ pub(super) mod tests {
                 if reached.await.is_err() {
                     return None;
                 }
-                let rebased = rebase(&workspace, branch).await;
+                // Bounded, and the upload resumes either way, so a rebase that waits on the
+                // upload fails the test rather than hanging it.
+                let rebased =
+                    tokio::time::timeout(Duration::from_secs(10), rebase(&workspace, branch)).await;
                 resume
                     .send(())
                     .expect("the paused upload should be waiting to resume");
-                Some(rebased)
+                Some(rebased.expect("the rebase should not wait for the paused upload"))
             };
             let (uploading, rebased) = tokio::join!(uploading, rebased);
             uploading?;
@@ -1732,6 +1751,61 @@ pub(super) mod tests {
                 rebased.commit.id, head.id,
                 "the rebase should finish once resumed, before the exclusive operation runs"
             );
+            assert!(
+                !COMMIT_LOCKS
+                    .lock()
+                    .expect("no test should panic while holding the commit lock registry")
+                    .contains_key(&workspace.workspace_repo.path),
+                "a rebase whose caller stopped waiting should still drop its lock entry"
+            );
+
+            // A data frame rename that a rebase overtakes between staging the new path and
+            // finishing is refused, and leaves nothing staged, so running it again works.
+            let renamed = Path::new("annotations").join("renamed.csv");
+            let workspace =
+                repositories::workspaces::create(&repo, &base, "turns-rename-overtaken", true)?;
+            let point = PausePoint::AfterBaseRead;
+            let workspace_path = &workspace.workspace_repo.path;
+            let (first_read, resume_first) = pause_commit_at(point, workspace_path);
+            let renaming = async {
+                let result =
+                    repositories::workspaces::data_frames::rename(&workspace, &path, &renamed)
+                        .await;
+                clear_pause(point, &workspace);
+                result
+            };
+            let rebased = async {
+                // The rename reads the base twice: for itself, and again to stage the exported
+                // file. The second pause is installed before the first read resumes.
+                if first_read.await.is_err() {
+                    return None;
+                }
+                let (second_read, resume_second) = pause_commit_at(point, workspace_path);
+                resume_first
+                    .send(())
+                    .expect("the paused rename should be waiting to resume");
+                if second_read.await.is_err() {
+                    return None;
+                }
+                let rebased =
+                    tokio::time::timeout(Duration::from_secs(10), rebase(&workspace, branch)).await;
+                resume_second
+                    .send(())
+                    .expect("the paused rename should be waiting to resume");
+                Some(rebased.expect("the rebase should not wait for the paused rename"))
+            };
+            let (renaming, rebased) = tokio::join!(renaming, rebased);
+            let rebased = rebased.expect("the rename should read the base twice")?;
+            assert!(
+                matches!(renaming, Err(OxenError::WorkspaceBaseMoved(_))),
+                "a rename a rebase overtook should be refused, got {renaming:?}"
+            );
+            assert!(
+                !get_staged_db_manager(&rebased.workspace_repo)?.exists(&renamed)?,
+                "the refused rename should leave its destination unstaged"
+            );
+            repositories::workspaces::data_frames::rename(&rebased, &path, &renamed).await?;
+            assert!(get_staged_db_manager(&rebased.workspace_repo)?.exists(&renamed)?);
 
             Ok(())
         })

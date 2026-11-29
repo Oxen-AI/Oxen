@@ -56,10 +56,17 @@ impl GateHandle {
 
 impl Drop for GateHandle {
     fn drop(&mut self) {
+        let own = std::mem::take(&mut self.gate);
         let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
-        // Only the registry's handle and this one are left, so no operation holds or waits on the
-        // gate, and none is between reading the base and staging.
-        if Arc::strong_count(&self.gate) == 2 {
+        // Given up under the registry's lock, so of two handles dropped together the later one
+        // finds only the registry's left.
+        drop(own);
+        // Only the registry's handle is left, so no operation holds or waits on the gate, and
+        // none is between reading the base and staging.
+        if gates
+            .get(&self.key)
+            .is_some_and(|gate| Arc::strong_count(gate) == 1)
+        {
             gates.remove(&self.key);
         }
     }
