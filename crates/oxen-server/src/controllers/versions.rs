@@ -182,12 +182,12 @@ pub async fn download(
     {
         log::debug!("img_resize {img_resize:?}");
 
-        let (file_stream, content_length) =
+        let (file_stream, content_length, content_type) =
             previews::handle_image_resize(Arc::clone(&version_store), hash_str, &path, img_resize)
                 .await?;
 
         return Ok(
-            file_stream_response(mime_type, &last_commit_id, Some(content_length))
+            file_stream_response(content_type, &last_commit_id, Some(content_length))
                 .streaming(file_stream),
         );
     } else {
@@ -809,6 +809,10 @@ mod tests {
             0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
         ];
         AtomicFile::new(&image_file).write(&png_bytes)?;
+        // JPEG data under a PNG name, which is resized to a PNG.
+        let misnamed_path = "data/jpeg-named.png";
+        image::RgbImage::new(1, 1)
+            .save_with_format(repo.path.join(misnamed_path), image::ImageFormat::Jpeg)?;
         repositories::add(&repo, &repo.path.join("data")).await?;
         repositories::commit(&repo, "First commit")?;
 
@@ -874,6 +878,20 @@ mod tests {
             (resized.width(), resized.height()),
             (1, 1),
             "a size over the image's own gets the image at its own size"
+        );
+
+        // A resized image's Content-Type is the format it was encoded in, not the source's.
+        let uri =
+            format!("/oxen/{namespace}/{repo_name}/versions/main/{misnamed_path}?width=1&height=1");
+        let resp = actix_web::test::call_service(&app, get(uri)).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
+        let bytes = body::to_bytes(resp.into_body()).await.unwrap();
+        assert_eq!(
+            content_type.expect("a resized image should send its content type"),
+            image::guess_format(&bytes)
+                .expect("a resized image should be in a known format")
+                .to_mime_type()
         );
 
         // A size up to 2048 is accepted, and one of zero or over 2048 is refused.

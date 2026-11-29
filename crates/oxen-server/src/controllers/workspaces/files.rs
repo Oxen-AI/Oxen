@@ -69,7 +69,7 @@ pub struct WorkspaceFileQueryParams {
         ("thumbnail" = Option<bool>, Query, description = "Set to true to generate a video thumbnail instead of returning the full video", example = true)
     ),
     responses(
-        (status = 200, description = "File content returned as a stream. Content-Type varies: matches the file's MIME type for regular files and image resizes, or 'image/jpeg' for video thumbnails",
+        (status = 200, description = "File content returned as a stream. Content-Type varies: matches the file's MIME type for regular files, the format the path's extension names for image resizes, or 'image/jpeg' for video thumbnails",
             body = Vec<u8>,
             headers(
                 ("oxen-revision-id" = String, description = "The commit ID of the file version")
@@ -144,7 +144,7 @@ pub async fn get(
         };
         log::debug!("img_resize {img_resize:?}");
 
-        let (file_stream, content_length) = previews::handle_image_resize(
+        let (file_stream, content_length, content_type) = previews::handle_image_resize(
             Arc::clone(&version_store),
             hash_str.clone(),
             &PathBuf::from(&path),
@@ -153,7 +153,7 @@ pub async fn get(
         .await?;
 
         return Ok(
-            file_stream_response(mime_type, &last_commit_id, Some(content_length))
+            file_stream_response(content_type, &last_commit_id, Some(content_length))
                 .streaming(file_stream),
         );
     }
@@ -676,6 +676,9 @@ mod tests {
             r#"[{"id":1},{"id":2}]"#,
         )?;
         write_to_path(repo.path.join("frames/rows.csv"), rows)?;
+        // JPEG data under a PNG name, which is resized to a PNG.
+        image::RgbImage::new(1, 1)
+            .save_with_format(repo.path.join("jpeg-named.png"), image::ImageFormat::Jpeg)?;
         repositories::add(&repo, &repo.path).await?;
         let commit = repositories::commit(&repo, "First commit")?;
 
@@ -743,6 +746,22 @@ mod tests {
         // Drain the body to close the streamed file handle before cleanup; on NFS an
         // unlinked-but-still-open file lingers as .nfsXXXX and the rmdir fails with ENOTEMPTY.
         actix_http::body::to_bytes(resp.into_body()).await.unwrap();
+
+        // A resized image's Content-Type is the format it was encoded in, not the source's.
+        let uri = format!(
+            "/oxen/{namespace}/{repo_name}/workspaces/{workspace_id}/files/jpeg-named.png?width=1"
+        );
+        let req = actix_web::test::TestRequest::get().uri(&uri).to_request();
+        let resp = actix_web::test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
+        let bytes = actix_http::body::to_bytes(resp.into_body()).await.unwrap();
+        assert_eq!(
+            content_type.expect("a resized image should send its content type"),
+            image::guess_format(&bytes)
+                .expect("a resized image should be in a known format")
+                .to_mime_type()
+        );
 
         // Upload a raw (uncompressed) file via multipart; the server hashes the content, stores it
         // in the version store, and stages it. The form-data filename carries the destination path
