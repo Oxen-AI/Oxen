@@ -77,15 +77,22 @@ pub async fn get_repo_async(
     Ok(repo)
 }
 
-// Helper function for user creation
+/// What a request that has the server write a commit is told when it names no author or email.
+pub const MISSING_COMMIT_AUTHOR: &str = "Commits need an author name and email. Set them with \
+    `oxen config --name \"Your Name\" --email you@example.com` and try again.";
+
+/// The author of a commit the server writes for a request: its `name` and `email`, both present
+/// and not blank. A commit recorded without them can't be attributed to anyone, so the request is
+/// refused with a 400 that says how to set them, before it stages anything.
 pub fn create_user_from_options(
     name: Option<String>,
     email: Option<String>,
 ) -> actix_web::Result<User, OxenHttpError> {
-    Ok(User {
-        name: name.ok_or_else(|| OxenHttpError::BadRequest("Name is required".into()))?,
-        email: email.ok_or_else(|| OxenHttpError::BadRequest("Email is required".into()))?,
-    })
+    let given = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
+    match (given(name), given(email)) {
+        (Some(name), Some(email)) => Ok(User { name, email }),
+        _ => Err(OxenHttpError::BadRequest(MISSING_COMMIT_AUTHOR.into())),
+    }
 }
 
 pub fn expose_response_header(builder: &mut HttpResponseBuilder, header_name: header::HeaderName) {

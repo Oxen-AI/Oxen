@@ -308,8 +308,7 @@ pub async fn put(
         return handle_initial_put_empty_repo(&req, form, &repo).await;
     }
 
-    let name = form.name();
-    let email = form.email();
+    let user = create_user_from_options(form.name(), form.email())?;
     let message = form.message();
     let file_parts = form.file();
     let files_array_parts = form.files();
@@ -350,7 +349,6 @@ pub async fn put(
         }
     }
 
-    let user = create_user_from_options(name.clone(), email.clone())?;
     let files = build_files_from_upload_parts(
         &resource.path,
         upload_mode,
@@ -368,8 +366,8 @@ pub async fn put(
 
     // Commit workspace
     let commit_body = NewCommitBody {
-        author: name.unwrap_or_default(),
-        email: email.unwrap_or_default(),
+        author: user.name.clone(),
+        email: user.email.clone(),
         message: message
             .unwrap_or_else(|| format!("Auto-commit files to {}", resource.path.to_string_lossy())),
     };
@@ -427,8 +425,7 @@ pub async fn delete(
     let commit = resource.commit.clone().ok_or(OxenHttpError::NotFound)?;
     let path = resource.path;
 
-    let name = form.name();
-    let email = form.email();
+    let user = create_user_from_options(form.name(), form.email())?;
     let message = form.message();
 
     log::debug!("file::delete creating workspace for commit: {commit}");
@@ -440,8 +437,8 @@ pub async fn delete(
 
     // Commit workspace
     let commit_body = NewCommitBody {
-        author: name.clone().unwrap_or("".to_string()),
-        email: email.clone().unwrap_or("".to_string()),
+        author: user.name,
+        email: user.email,
         message: message
             .clone()
             .unwrap_or(format!("Remove {}", path.to_string_lossy())),
@@ -508,6 +505,7 @@ pub async fn mv(req: HttpRequest, body: String) -> actix_web::Result<HttpRespons
     let repo_name = path_param(&req, "repo_name")?.to_string();
     let body: FileMoveBody = serde_json::from_str(&body)?;
     let new_path = request_relative_path(Path::new(&body.new_path), false, "new_path")?;
+    let user = create_user_from_options(body.name.clone(), body.email.clone())?;
     let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
     let _write = repo_locks::begin_write(&repo)?;
 
@@ -539,8 +537,8 @@ pub async fn mv(req: HttpRequest, body: String) -> actix_web::Result<HttpRespons
 
     // Commit workspace
     let commit_body = NewCommitBody {
-        author: body.name.clone().unwrap_or_default(),
-        email: body.email.clone().unwrap_or_default(),
+        author: user.name,
+        email: user.email,
         message: body.message.clone().unwrap_or_else(|| {
             format!(
                 "Move {} to {}",
@@ -1183,6 +1181,70 @@ mod tests {
             assert_eq!(body["error"]["hash"], hash);
         }
 
+        test::cleanup_repo_and_sync_dir(repo, &sync_dir)?;
+        Ok(())
+    }
+
+    /// A client with only a name configured sends the email field empty, as the `oxen` CLI does.
+    /// The commit is refused with a message that says how to fix it, and the branch is left where
+    /// it was.
+    #[actix_web::test]
+    async fn test_controllers_file_put_refuses_a_commit_without_an_author() -> Result<(), OxenError>
+    {
+        liboxen::test::init_test_env();
+        let sync_dir = test::get_sync_dir()?;
+        let namespace = "Testing-Namespace";
+        let repo_name = "Testing-Put-No-Author";
+        let repo = test::create_local_repo(&sync_dir, namespace, repo_name)?;
+        let readme = repo.path.join("README.md");
+        util::fs::write_to_path(&readme, "Initial commit")?;
+        repositories::add(&repo, &readme).await?;
+        let head = repositories::commit(&repo, "First commit")?;
+
+        let app = actix_web::test::init_service(
+            App::new()
+                .app_data(OxenAppData::new(sync_dir.clone()))
+                .service(web::scope("/oxen/{namespace}/{repo_name}").service(services::file())),
+        )
+        .await;
+        let upload = repo.path.join("payload.txt");
+        util::fs::write_to_path(&upload, "payload")?;
+
+        for (name, email) in [("James", ""), ("", "james@example.com"), ("   ", "  ")] {
+            let mut form = MultiPartFormDataBuilder::new();
+            form.with_file(upload.clone(), "file", "text/plain", "sheet.md");
+            form.with_text("name", name);
+            form.with_text("email", email);
+            let (header, payload) = form.build();
+            let req = actix_web::test::TestRequest::put()
+                .uri(&format!(
+                    "/oxen/{namespace}/{repo_name}/file/main/shots/sheet.md"
+                ))
+                .insert_header(header)
+                .set_payload(payload)
+                .to_request();
+
+            let resp = actix_web::test::call_service(&app, req).await;
+
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "name {name:?} email {email:?}"
+            );
+            let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+            assert_eq!(
+                body["error"]["detail"],
+                crate::helpers::MISSING_COMMIT_AUTHOR
+            );
+        }
+
+        let branch = repositories::branches::get_by_name(&repo, "main")?;
+        assert_eq!(
+            branch.commit_id, head.id,
+            "no refused upload moved the branch"
+        );
+
+        drop(app);
         test::cleanup_repo_and_sync_dir(repo, &sync_dir)?;
         Ok(())
     }
