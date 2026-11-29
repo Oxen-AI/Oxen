@@ -145,6 +145,7 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::workspaces::delete,
         crate::controllers::workspaces::mergeability,
         crate::controllers::workspaces::commit,
+        crate::controllers::workspaces::rebase,
         // Workspaces - changes
         crate::controllers::workspaces::changes::list_root,
         crate::controllers::workspaces::changes::list,

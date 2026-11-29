@@ -227,6 +227,11 @@ pub enum OxenError {
     #[error("A workspace with the name '{0}' already exists")]
     WorkspaceAlreadyExists(String),
 
+    /// The operation needs an editable workspace, and this one holds a read-only index of the
+    /// commit it was created on.
+    #[error("Workspace '{0}' is not editable")]
+    WorkspaceNotEditable(String),
+
     /// An edit targeted a path the workspace has staged for removal. Removal is terminal until
     /// the path is unstaged, so the edit is refused rather than silently undoing the removal.
     #[error("Path is staged for removal: {0}")]
@@ -1156,6 +1161,7 @@ impl OxenError {
             OxenError::VersionsMissingOnServer { .. } => true,
             OxenError::TextDiffTooLarge(_) => true,
             OxenError::RemovalAlreadyStaged(_) => true,
+            OxenError::WorkspaceNotEditable(_) => true,
             OxenError::DestinationExists(_) => true,
             OxenError::RmWouldLoseChanges(_) => true,
             OxenError::RmWouldLoseStagedContent(_) => true,

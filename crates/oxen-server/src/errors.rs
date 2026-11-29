@@ -848,6 +848,12 @@ impl error::ResponseError for OxenHttpError {
                         });
                         HttpResponse::Conflict().json(error_json)
                     }
+                    OxenError::WorkspaceNotEditable(workspace_id) => {
+                        log::warn!("Workspace not editable: {workspace_id}");
+                        HttpResponse::BadRequest().json(StatusMessageDescription::bad_request(
+                            format!("Workspace '{workspace_id}' is not editable"),
+                        ))
+                    }
                     OxenError::InvalidSchema(schema) => {
                         log::warn!("Invalid schema: {schema}");
                         HttpResponse::BadRequest().json(StatusMessageDescription::bad_request(

@@ -245,6 +245,82 @@ async fn commit_inner(
     .await?
 }
 
+/// Moves `workspace`'s base commit to the head of the branch `branch_name` without committing,
+/// and returns the workspace as it stands afterwards. Everything staged stays staged, and a path
+/// the workspace has not staged reads as the branch head has it.
+///
+/// Fails with `WorkspaceBehind`, leaving the base commit and the staged entries as they were, when
+/// the branch changed a staged path since the base commit, as a commit to the branch would. Fails
+/// with `BranchNotFound` rather than creating a missing branch, and with `WorkspaceNotEditable`
+/// for a workspace that holds a read-only index of its commit.
+///
+/// Takes the locks [`commit`] takes, so it never interleaves with a commit of the same workspace
+/// or to the same branch.
+pub async fn rebase(workspace: &Workspace, branch_name: &str) -> Result<Workspace, OxenError> {
+    let workspace_key = workspace.workspace_repo.path.clone();
+    let branch_key = (workspace.base_repo.path.clone(), branch_name.to_string());
+    let workspace_lock = lock_for(&COMMIT_LOCKS, &workspace_key);
+    let branch_lock = lock_for(&BRANCH_LOCKS, &branch_key);
+    let result = {
+        // The workspace lock before the branch lock, as every commit takes them. The blocking task
+        // owns the guard, so the locks outlive a caller that stops waiting.
+        let workspace_guard = Arc::clone(&workspace_lock).lock_owned().await;
+        let branch_guard = Arc::clone(&branch_lock).lock_owned().await;
+        let guard = CommitGuard {
+            _workspace: workspace_guard,
+            _branch: branch_guard,
+        };
+        let (workspace, branch_name) = (workspace.clone(), branch_name.to_string());
+        tasks::spawn_blocking(move || {
+            let _guard = guard;
+            rebase_under_locks(&workspace, &branch_name)
+        })
+        .await
+    };
+    drop(workspace_lock);
+    drop(branch_lock);
+    cleanup_lock(&COMMIT_LOCKS, &workspace_key);
+    cleanup_lock(&BRANCH_LOCKS, &branch_key);
+    result?
+}
+
+/// The body of [`rebase`], for a caller holding the workspace's lock and the branch's.
+fn rebase_under_locks(workspace: &Workspace, branch_name: &str) -> Result<Workspace, OxenError> {
+    let reload = || {
+        repositories::workspaces::get_by_dir(&workspace.base_repo, &workspace.workspace_repo.path)?
+            .ok_or_else(|| OxenError::WorkspaceNotFound(workspace.id.as_str().into()))
+    };
+    // Reload under the lock: a commit that held it may have moved this workspace's base commit.
+    let workspace = reload()?;
+    // A read-only workspace is found by the commit it indexes, so it stays on that commit.
+    if !workspace.is_editable {
+        return Err(OxenError::WorkspaceNotEditable(workspace.id));
+    }
+    let branch = repositories::branches::get_by_name(&workspace.base_repo, branch_name)?;
+    if branch.commit_id == workspace.commit.id {
+        return Ok(workspace);
+    }
+
+    let (dir_entries, _) = get_staged_db_manager(&workspace.workspace_repo)?
+        .read_staged_entries_for_commit(&ProgressBar::hidden())?;
+    if !list_conflicts(&workspace, &dir_entries, &branch)?.is_empty() {
+        return Err(OxenError::WorkspaceBehind(Box::new(workspace)));
+    }
+
+    // Before the base moves, so a failure between the two leaves data frames to re-index rather
+    // than indexes that pass for the new base's files.
+    let mut staged_files = vec![];
+    for entry in dir_entries.values().flatten() {
+        if let EMerkleTreeNode::File(_) = &entry.node.node {
+            staged_files.push(entry.node.maybe_path()?);
+        }
+    }
+    repositories::workspaces::data_frames::retire_unsourced_indexes(&workspace, &staged_files)?;
+
+    repositories::workspaces::update_commit(&workspace, &branch.commit_id)?;
+    reload()
+}
+
 pub fn mergeability(
     workspace: &Workspace,
     branch_name: impl AsRef<str>,

@@ -84,6 +84,10 @@ pub fn workspace() -> Scope {
                     "/merge/{branch:.*}",
                     web::get().to(controllers::workspaces::mergeability),
                 )
+                .route(
+                    "/rebase/{branch:.*}",
+                    web::post().to(controllers::workspaces::rebase),
+                )
                 .service(data_frames::data_frames()),
         )
 }

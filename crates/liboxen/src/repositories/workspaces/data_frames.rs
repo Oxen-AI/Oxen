@@ -21,6 +21,7 @@ use crate::{repositories, util};
 
 use crate::core::db::data_frames::columns::polar_insert_column;
 use duckdb::arrow::array::RecordBatch;
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
@@ -49,7 +50,8 @@ pub(crate) enum IndexStatus {
     /// or a copy replaced after the table was built. Its rows and edits belong to that file.
     OtherFile,
     /// A complete table of the file at the path, which includes the file a workspace commit wrote out
-    /// from the table. A table built before sources were recorded counts as current.
+    /// from the table. A table built before sources were recorded counts as current, until
+    /// [`retire_unsourced_indexes`] stops it.
     Current,
 }
 
@@ -122,6 +124,58 @@ fn source_status(sources: &[MerkleHash], file_hash: Option<MerkleHash>) -> Index
     } else {
         IndexStatus::OtherFile
     }
+}
+
+/// Stops the workspace's staged tables that record no source file from counting as current,
+/// except those at `staged_files`. Call before moving the workspace's base commit without
+/// committing.
+///
+/// A table built before sources were recorded counts as the table of whatever file the workspace
+/// has at its path. At a path the workspace has not staged, that file is the base commit's, so
+/// once the base moves the table would pass for the new base's file while holding an older file's
+/// rows. Such a table holds no staged edits, so the data frame reads from its committed file until
+/// it is indexed again. A table at a staged path keeps counting as the staged file's.
+pub(crate) fn retire_unsourced_indexes(
+    workspace: &Workspace,
+    staged_files: &[PathBuf],
+) -> Result<(), OxenError> {
+    let indexes_dir = workspace
+        .dir()
+        .join(OXEN_HIDDEN_DIR)
+        .join(MODS_DIR)
+        .join("duckdb");
+    if !indexes_dir.exists() {
+        return Ok(());
+    }
+    let staged: HashSet<_> = staged_files
+        .iter()
+        .map(|path| duckdb_path(workspace, path))
+        .collect();
+    for index_dir in std::fs::read_dir(&indexes_dir)? {
+        let db_path = index_dir?.path().join("db");
+        if staged.contains(&db_path) || !db_path.exists() {
+            continue;
+        }
+        let retired = with_df_db_manager(&db_path, |manager| {
+            manager.with_conn_mut(|conn| {
+                if !df_db::table_is_fully_indexed(conn, TABLE_NAME)?
+                    || df_db::index_sources(conn)?.is_some()
+                {
+                    return Ok(false);
+                }
+                // No source at all, so the table is no file's until it is rebuilt.
+                Ok(df_db::record_index_sources_on_build(conn, None, &[])?)
+            })
+        })?;
+        if retired {
+            tracing::info!(
+                oxen.workspace_id = %workspace.id,
+                file.path = ?db_path,
+                "Retired a data frame index that records no source file"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// [`is_indexed`], off the async worker.
@@ -589,7 +643,9 @@ mod tests {
 
     use super::*;
     use crate::config::UserConfig;
-    use crate::constants::{DEFAULT_BRANCH_NAME, DIFF_STATUS_COL, INDEX_META_TABLE, OXEN_ID_COL};
+    use crate::constants::{
+        DEFAULT_BRANCH_NAME, DIFF_STATUS_COL, INDEX_META_TABLE, INDEX_SOURCE_TABLE, OXEN_ID_COL,
+    };
     use crate::core::df::tabular::{read_version_df, write_df_arrow};
     use crate::core::staged::get_staged_db_manager;
     use crate::error::OxenError;
@@ -1916,6 +1972,125 @@ mod tests {
                     committed_rows + 1,
                     "the edit stays with the index that was moved back"
                 );
+            }
+
+            {
+                // A rebase moves a workspace onto a branch head that changed an indexed data
+                // frame. An index holding the old file's rows stops counting as the data frame's,
+                // so reads show the branch's rows, and staged row edits refuse the rebase.
+                let forget_sources = |workspace: &Workspace| {
+                    with_df_db_manager(&duckdb_path(workspace, &path), |manager| {
+                        manager.with_conn(|conn| {
+                            conn.execute_batch(&format!("DROP TABLE \"{INDEX_SOURCE_TABLE}\""))?;
+                            Ok(())
+                        })
+                    })
+                };
+                let row = json!({"file": "images/rebase.jpg", "label": "dog", "min_x": 1.0, "min_y": 2.0, "width": 3, "height": 4});
+                let unedited = indexed_workspace(&repo, &commit, "rebase-df").await?;
+                let committed_rows = count(&unedited, &path)?;
+                // An index built before sources were recorded
+                let unsourced = workspaces::create(&repo, &commit, "rebase-df-unsourced", true)?;
+                index(&repo, &unsourced, &path).await?;
+                forget_sources(&unsourced)?;
+                let edited = workspaces::create(&repo, &commit, "rebase-df-edited", true)?;
+                index(&repo, &edited, &path).await?;
+                rows::add(&repo, &edited, &path, &row)?;
+
+                let writer = workspaces::create(&repo, &commit, "rebase-df-writer", true)?;
+                index(&repo, &writer, &path).await?;
+                rows::add(&repo, &writer, &path, &row)?;
+                rows::add(&repo, &writer, &path, &row)?;
+                let head = workspaces::commit(
+                    &writer,
+                    &body("Add two rows on the branch"),
+                    "rebase-df",
+                )
+                .await?;
+                let head_file = tree::get_file_by_path(&repo, &head, &path)?
+                    .expect("the data frame should be in the commit");
+
+                for workspace in [&unedited, &unsourced] {
+                    let rebased = workspaces::rebase(workspace, "rebase-df").await?;
+                    assert_eq!(rebased.commit.id, head.id);
+                    assert_eq!(
+                        index_status(&rebased, &path)?,
+                        IndexStatus::OtherFile,
+                        "{}: an index of the file the branch replaced is not the data frame's",
+                        rebased.id
+                    );
+                    let file = core::v_latest::workspaces::data_frames::workspace_file(
+                        &rebased, &path,
+                    )?
+                    .expect("the workspace should have the data frame");
+                    assert_eq!(file.hash(), head_file.hash());
+                    index(&repo, &rebased, &path).await?;
+                    assert_eq!(
+                        count(&rebased, &path)?,
+                        committed_rows + 2,
+                        "{}: indexing again reads the branch's rows",
+                        rebased.id
+                    );
+                }
+
+                assert!(matches!(
+                    workspaces::rebase(&edited, "rebase-df").await,
+                    Err(OxenError::WorkspaceBehind(_))
+                ));
+                assert!(
+                    is_indexed(&edited, &path)?,
+                    "a refused rebase leaves the data frame indexed"
+                );
+                assert_eq!(count(&edited, &path)?, committed_rows + 1);
+
+                // A branch that moved without changing the data frame leaves its index current,
+                // whether or not it has staged edits, and the edits commit after the rebase. An
+                // index that records no source counts as the staged file's.
+                branches::create(&repo, "rebase-df-unrelated", &commit.id)?;
+                let unedited =
+                    workspaces::create(&repo, &commit, "rebase-df-unrelated-unedited", true)?;
+                index(&repo, &unedited, &path).await?;
+                let edited =
+                    workspaces::create(&repo, &commit, "rebase-df-unrelated-edited", true)?;
+                index(&repo, &edited, &path).await?;
+                rows::add(&repo, &edited, &path, &row)?;
+                forget_sources(&edited)?;
+                let writer =
+                    workspaces::create(&repo, &commit, "rebase-df-unrelated-writer", true)?;
+                let note = writer.dir().join("rebase-df-note.txt");
+                write_to_path(&note, "A file beside the data frame")?;
+                files::add(&writer, &note).await?;
+                let head = workspaces::commit(
+                    &writer,
+                    &body("Add a file on the branch"),
+                    "rebase-df-unrelated",
+                )
+                .await?;
+                for (workspace, rows) in [(&unedited, committed_rows), (&edited, committed_rows + 1)]
+                {
+                    let rebased = workspaces::rebase(workspace, "rebase-df-unrelated").await?;
+                    assert_eq!(rebased.commit.id, head.id);
+                    assert!(
+                        is_indexed(&rebased, &path)?,
+                        "{}: the branch did not change the data frame",
+                        rebased.id
+                    );
+                    assert_eq!(count(&rebased, &path)?, rows);
+                }
+                let edited = workspaces::get(&repo, &edited.id)?
+                    .expect("a rebase keeps the workspace");
+                let landed = workspaces::commit(
+                    &edited,
+                    &body("Add a row after a rebase"),
+                    "rebase-df-unrelated",
+                )
+                .await?;
+                let landed_file = tree::get_file_by_path(&repo, &landed, &path)?
+                    .expect("the data frame should be in the commit");
+                let Some(GenericMetadata::MetadataTabular(m)) = landed_file.metadata() else {
+                    panic!("the data frame should have tabular metadata");
+                };
+                assert_eq!(m.tabular.height, committed_rows + 1);
             }
 
             {
