@@ -10,6 +10,7 @@ use crate::constants::STAGED_DIR;
 use crate::core;
 use crate::core::db::data_frames::df_db::{self, with_df_db_manager};
 use crate::core::refs::with_ref_manager;
+use crate::core::repo_locks;
 use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::core::v_latest::workspaces;
@@ -256,7 +257,14 @@ async fn commit_inner(
 ///
 /// Takes the locks [`commit`] takes, so it never interleaves with a commit of the same workspace
 /// or to the same branch.
+///
+/// Counts as a write on the repository until it has finished, and fails with `LockTimeout`
+/// while an exclusive operation holds the repository.
 pub async fn rebase(workspace: &Workspace, branch_name: &str) -> Result<Workspace, OxenError> {
+    // The rebase writes under the repository's directory on a blocking task that outlives a
+    // caller that stops waiting, so the task owns a write of its own for an exclusive operation
+    // on the repository to wait for.
+    let write = repo_locks::begin_write(&workspace.base_repo)?;
     let workspace_key = workspace.workspace_repo.path.clone();
     let branch_key = (workspace.base_repo.path.clone(), branch_name.to_string());
     let workspace_lock = lock_for(&COMMIT_LOCKS, &workspace_key);
@@ -272,7 +280,9 @@ pub async fn rebase(workspace: &Workspace, branch_name: &str) -> Result<Workspac
         };
         let (workspace, branch_name) = (workspace.clone(), branch_name.to_string());
         tasks::spawn_blocking(move || {
-            let _guard = guard;
+            // Both are held until the rebase has finished writing, even when the caller stops
+            // waiting for it.
+            let (_write, _guard) = (write, guard);
             rebase_under_locks(&workspace, &branch_name)
         })
         .await
@@ -1687,6 +1697,40 @@ pub(super) mod tests {
             assert!(
                 !get_staged_db_manager(&rebased.workspace_repo)?.exists(&path)?,
                 "an upload of the content the new base has should stage nothing"
+            );
+
+            // A rebase whose caller stops waiting keeps writing on its blocking task, and still
+            // counts as a write on the repository, so an exclusive operation waits for it.
+            let workspace =
+                repositories::workspaces::create(&repo, &base, "turns-caller-gone", true)?;
+            let point = PausePoint::RebaseAfterStagedRead;
+            let (reached, resume) = pause_commit_at(point, &workspace.workspace_repo.path);
+            tokio::select! {
+                result = rebase(&workspace, branch) => {
+                    clear_pause(point, &workspace);
+                    panic!("the rebase should pause before moving the base, got {result:?}");
+                }
+                reached = reached => reached.expect("the rebase should reach its pause"),
+            }
+            assert!(
+                matches!(
+                    repo_locks::begin_exclusive_with_timeout(&repo, Duration::from_millis(50))
+                        .await,
+                    Err(OxenError::LockTimeout(_))
+                ),
+                "an exclusive operation should wait for a rebase its caller stopped waiting for"
+            );
+            resume
+                .send(())
+                .expect("the paused rebase should be waiting to resume");
+            drop(
+                repo_locks::begin_exclusive_with_timeout(&repo, Duration::from_secs(10)).await?,
+            );
+            let rebased = repositories::workspaces::get(&repo, &workspace.id)?
+                .expect("a rebase keeps the workspace");
+            assert_eq!(
+                rebased.commit.id, head.id,
+                "the rebase should finish once resumed, before the exclusive operation runs"
             );
 
             Ok(())

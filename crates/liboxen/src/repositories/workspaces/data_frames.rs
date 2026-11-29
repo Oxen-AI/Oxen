@@ -126,19 +126,25 @@ fn source_status(sources: &[MerkleHash], file_hash: Option<MerkleHash>) -> Index
     }
 }
 
-/// Stops the workspace's staged tables that record no source file from counting as current,
-/// except those at `staged_files`. Call before moving the workspace's base commit without
-/// committing, with `staged_files` read under
+/// Stops the workspace's staged tables that record no source file from standing in for the file
+/// at their path, except those at `staged_files`. Call before moving the workspace's base commit
+/// without committing, with `staged_files` read under
 /// `core::v_latest::workspaces::base_gate::with_staging_held` and that hold kept
 /// until the base has moved.
 ///
-/// A table built before sources were recorded counts as the table of whatever file the workspace
-/// has at its path. At a path the workspace has not staged, that file is the base commit's, so
-/// once the base moves the table would pass for the new base's file while holding an older file's
-/// rows. The data frame then reads from its committed file until it is indexed again, and an edit
-/// to the table is refused. A table at a staged path keeps counting as the staged file's.
+/// Two kinds of table record no source, and at a path the workspace has not staged each would
+/// pass for the new base's file once the base moves, while holding an older file's rows:
 ///
-/// An edit stages its data frame before it returns, so with edits held a table at a path that
+/// - A complete table built before sources were recorded counts as the table of whatever file the
+///   workspace has at its path. It is marked as no file's, so the data frame reads from its
+///   committed file until it is indexed again, and an edit to the table is refused.
+/// - An unfinished table is rebuilt from its own rows by the commit of its path, whatever file is
+///   staged there. It is dropped, so a later commit of the path writes the staged file.
+///
+/// A table at a staged path is left alone: a complete one keeps counting as the staged file's, and
+/// an unfinished one keeps the staged edits a commit recovers.
+///
+/// An edit stages its data frame before it returns, so with staging held a table at a path that
 /// is not staged holds no edit a commit would carry, and none is lost here.
 pub(crate) fn retire_unsourced_indexes(
     workspace: &Workspace,
@@ -163,19 +169,26 @@ pub(crate) fn retire_unsourced_indexes(
         }
         let retired = with_df_db_manager(&db_path, |manager| {
             manager.with_conn_mut(|conn| {
-                if !df_db::table_is_fully_indexed(conn, TABLE_NAME)?
-                    || df_db::index_sources(conn)?.is_some()
-                {
-                    return Ok(false);
+                if !df_db::table_is_fully_indexed(conn, TABLE_NAME)? {
+                    if !df_db::table_exists(conn, TABLE_NAME)? {
+                        return Ok(None);
+                    }
+                    df_db::drop_table(conn, TABLE_NAME)?;
+                    return Ok(Some("unfinished"));
+                }
+                if df_db::index_sources(conn)?.is_some() {
+                    return Ok(None);
                 }
                 // No source at all, so the table is no file's until it is rebuilt.
-                Ok(df_db::record_index_sources_on_build(conn, None, &[])?)
+                let recorded = df_db::record_index_sources_on_build(conn, None, &[])?;
+                Ok(recorded.then_some("complete"))
             })
         })?;
-        if retired {
+        if let Some(kind) = retired {
             tracing::info!(
                 oxen.workspace_id = %workspace.id,
                 file.path = ?db_path,
+                oxen.index_kind = kind,
                 "Retired a data frame index that records no source file"
             );
         }
@@ -2048,6 +2061,56 @@ mod tests {
                 );
                 assert_eq!(count(&edited, &path)?, committed_rows + 1);
 
+                // An unfinished table at a path the workspace has not staged holds the rows of the
+                // file the branch replaced, and the commit of its path would rebuild it from those
+                // rows and write them over the branch's file. The rebase drops it, so a metadata
+                // edit after the rebase commits the branch's rows.
+                let unfinish = |workspace: &Workspace| {
+                    with_df_db_manager(&duckdb_path(workspace, &path), |manager| {
+                        manager.with_conn(|conn| {
+                            conn.execute_batch(&format!("DROP TABLE \"{INDEX_META_TABLE}\""))?;
+                            Ok(())
+                        })
+                    })
+                };
+                let unfinished = workspaces::create(&repo, &commit, "rebase-df-unfinished", true)?;
+                index(&repo, &unfinished, &path).await?;
+                unfinish(&unfinished)?;
+                assert_eq!(index_status(&unfinished, &path)?, IndexStatus::Unfinished);
+                let rebased = workspaces::rebase(&unfinished, "rebase-df").await?;
+                assert_eq!(
+                    index_status(&rebased, &path)?,
+                    IndexStatus::Missing,
+                    "the rebase drops an unfinished table at a path the workspace has not staged"
+                );
+                let settings = json!({"_oxen": {"view": {"columns": ["label", "file"]}}});
+                schemas::add_schema_metadata(&repo, &rebased, &path, &settings)?;
+                let viewed = workspaces::commit(
+                    &rebased,
+                    &body("Set the data frame's view after a rebase"),
+                    "rebase-df",
+                )
+                .await?;
+                let viewed_file = tree::get_file_by_path(&repo, &viewed, &path)?
+                    .expect("the data frame should be in the commit");
+                let Some(GenericMetadata::MetadataTabular(m)) = viewed_file.metadata() else {
+                    panic!("the data frame should have tabular metadata");
+                };
+                assert_eq!(
+                    (m.tabular.height, viewed_file.hash()),
+                    (committed_rows + 2, head_file.hash()),
+                    "the commit keeps the branch's rows, not the 6 of the file the table was \
+                     built from"
+                );
+
+                // An unfinished table at a staged path holds the staged edits a commit recovers,
+                // so the rebase keeps it.
+                let unfinished =
+                    workspaces::create(&repo, &commit, "rebase-df-unfinished-edited", true)?;
+                index(&repo, &unfinished, &path).await?;
+                rows::add(&repo, &unfinished, &path, &row)?;
+                unfinish(&unfinished)?;
+
                 // A branch that moved without changing the data frame leaves its index current,
                 // whether or not it has staged edits, and the edits commit after the rebase. An
                 // index that records no source counts as the staged file's.
@@ -2082,6 +2145,14 @@ mod tests {
                     );
                     assert_eq!(count(&rebased, &path)?, rows);
                 }
+                let rebased = workspaces::rebase(&unfinished, "rebase-df-unrelated").await?;
+                assert_eq!(rebased.commit.id, head.id);
+                assert_eq!(index_status(&rebased, &path)?, IndexStatus::Unfinished);
+                assert_eq!(
+                    count(&rebased, &path)?,
+                    committed_rows + 1,
+                    "the rebase keeps an unfinished table's staged row"
+                );
                 let edited = workspaces::get(&repo, &edited.id)?
                     .expect("a rebase keeps the workspace");
                 let landed = workspaces::commit(
