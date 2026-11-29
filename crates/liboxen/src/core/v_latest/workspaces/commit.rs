@@ -301,23 +301,35 @@ fn rebase_under_locks(workspace: &Workspace, branch_name: &str) -> Result<Worksp
         return Ok(workspace);
     }
 
-    let (dir_entries, _) = get_staged_db_manager(&workspace.workspace_repo)?
-        .read_staged_entries_for_commit(&ProgressBar::hidden())?;
-    if !list_conflicts(&workspace, &dir_entries, &branch)?.is_empty() {
-        return Err(OxenError::WorkspaceBehind(Box::new(workspace)));
-    }
-
-    // Before the base moves, so a failure between the two leaves data frames to re-index rather
-    // than indexes that pass for the new base's files.
-    let mut staged_files = vec![];
-    for entry in dir_entries.values().flatten() {
-        if let EMerkleTreeNode::File(_) = &entry.node.node {
-            staged_files.push(entry.node.maybe_path()?);
+    // An edit to a data frame's staged table writes the table and then stages the data frame. With
+    // edits held, every edited table is at a path the read below finds staged, so the conflict
+    // check covers it, and an edit that starts once the base has moved meets the table as the move
+    // left it.
+    workspaces::data_frames::with_staged_table_edits_held(&workspace, || {
+        let (dir_entries, _) = get_staged_db_manager(&workspace.workspace_repo)?
+            .read_staged_entries_for_commit(&ProgressBar::hidden())?;
+        if !list_conflicts(&workspace, &dir_entries, &branch)?.is_empty() {
+            return Err(OxenError::WorkspaceBehind(Box::new(workspace.clone())));
         }
-    }
-    repositories::workspaces::data_frames::retire_unsourced_indexes(&workspace, &staged_files)?;
 
-    repositories::workspaces::update_commit(&workspace, &branch.commit_id)?;
+        #[cfg(test)]
+        tests::pause_at(
+            tests::PausePoint::RebaseAfterStagedRead,
+            &workspace.workspace_repo.path,
+        );
+
+        // Before the base moves, so a failure between the two leaves data frames to re-index
+        // rather than indexes that pass for the new base's files.
+        let mut staged_files = vec![];
+        for entry in dir_entries.values().flatten() {
+            if let EMerkleTreeNode::File(_) = &entry.node.node {
+                staged_files.push(entry.node.maybe_path()?);
+            }
+        }
+        repositories::workspaces::data_frames::retire_unsourced_indexes(&workspace, &staged_files)?;
+
+        repositories::workspaces::update_commit(&workspace, &branch.commit_id)
+    })?;
     reload()
 }
 
@@ -750,7 +762,7 @@ async fn compute_staged_merkle_tree_node(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::core::v_latest::add::stage_version_file;
     use crate::core::v_latest::workspaces::files::{
@@ -1323,6 +1335,234 @@ mod tests {
         .await
     }
 
+    /// A row edit and a rebase of the same workspace take turns. An edit in flight when the rebase
+    /// starts is staged before the rebase reads the staged entries, so the rebase checks it for
+    /// conflicts and keeps its index. An edit that starts while the rebase is deciding waits for
+    /// the base to move, and is refused when its index is no longer the data frame's, rather than
+    /// landing in an index nothing commits.
+    #[tokio::test]
+    async fn test_row_edits_and_a_rebase_take_turns() -> Result<(), OxenError> {
+        // Skip duckdb if on windows
+        if std::env::consts::OS == "windows" {
+            return Ok(());
+        }
+
+        test::run_bounding_box_csv_repo_test_fully_committed_async(|repo| async move {
+            let base = repositories::commits::head_commit(&repo)?;
+            let path = test::test_bounding_box_csv();
+            let row = |file: &str| serde_json::json!({"file": file, "label": "dog", "min_x": 1.0, "min_y": 2.0, "width": 3, "height": 4});
+            let body = |message: &str| NewCommitBody {
+                author: "author".to_string(),
+                email: "email".to_string(),
+                message: message.to_string(),
+            };
+            let indexed = |name: &'static str| {
+                let (repo, base, path) = (&repo, &base, &path);
+                async move {
+                    let workspace = repositories::workspaces::create_with_name(
+                        repo,
+                        base,
+                        name,
+                        Some(name.to_string()),
+                        true,
+                    )
+                    .await?;
+                    repositories::workspaces::data_frames::index(repo, &workspace, path).await?;
+                    Ok::<_, OxenError>(workspace)
+                }
+            };
+            // An index built before sources were recorded, which a rebase stops counting as
+            // current unless its data frame is staged.
+            let forget_sources = |workspace: &Workspace| {
+                let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, &path);
+                with_df_db_manager(&db_path, |manager| {
+                    manager.with_conn(|conn| {
+                        conn.execute_batch(&format!(
+                            "DROP TABLE \"{}\"",
+                            crate::constants::INDEX_SOURCE_TABLE
+                        ))?;
+                        Ok(())
+                    })
+                })
+            };
+            let add_row = |workspace: &Workspace, file: &'static str| {
+                let (repo, workspace, path, row) =
+                    (repo.clone(), workspace.clone(), path.clone(), row(file));
+                async move {
+                    tasks::spawn_blocking(move || {
+                        repositories::workspaces::data_frames::rows::add(
+                            &repo, &workspace, &path, &row,
+                        )
+                    })
+                    .await?
+                }
+            };
+            // Resumes the operation paused at `point` once `reached` fires and a second operation
+            // waits on the workspace's edit gate: the registry's handle, the paused operation's,
+            // and the waiting one's.
+            let resume_once_other_waits =
+                |workspace: &Workspace,
+                 reached: oneshot::Receiver<()>,
+                 resume: oneshot::Sender<()>,
+                 start_other: oneshot::Sender<()>| {
+                    let workspace = workspace.clone();
+                    async move {
+                        if reached.await.is_err() {
+                            return;
+                        }
+                        start_other
+                            .send(())
+                            .expect("the other operation should be waiting to start");
+                        let deadline = Instant::now() + Duration::from_secs(10);
+                        while workspaces::data_frames::edit_gate_handles(&workspace) < 3 {
+                            assert!(
+                                Instant::now() < deadline,
+                                "the other operation should be waiting on the edit gate"
+                            );
+                            tokio::time::sleep(Duration::from_millis(2)).await;
+                        }
+                        resume
+                            .send(())
+                            .expect("the paused operation should be waiting to resume");
+                    }
+                };
+            let clear_pause = |point: PausePoint, workspace: &Workspace| {
+                PAUSES
+                    .lock()
+                    .expect("no test should panic while holding the pause registry")
+                    .remove(&(point, workspace.workspace_repo.path.clone()));
+            };
+
+            // Two branches move on from the workspaces' base commit: one changes the data frame,
+            // and the other adds a file beside it.
+            repositories::branches::create(&repo, "changes-frame", &base.id)?;
+            repositories::branches::create(&repo, "adds-file", &base.id)?;
+            let writer = indexed("turns-frame-writer").await?;
+            add_row(&writer, "images/branch.jpg").await?;
+            commit(&writer, &body("Add a row on the branch"), "changes-frame").await?;
+            let writer = repositories::workspaces::create(&repo, &base, "turns-file-writer", true)?;
+            let note = writer.workspace_repo.path.join("note.txt");
+            util::fs::write_to_path(&note, "A file beside the data frame")?;
+            repositories::workspaces::files::add(&writer, &note).await?;
+            let file_added = commit(&writer, &body("Add a file on the branch"), "adds-file").await?;
+
+            // An edit in flight when a rebase starts, per case: the workspace, whether its index
+            // records its source, and the branch.
+            for (name, sourced, branch) in [
+                ("turns-edit-first-conflict", true, "changes-frame"),
+                ("turns-edit-first-unsourced", false, "adds-file"),
+            ] {
+                let workspace = indexed(name).await?;
+                if !sourced {
+                    forget_sources(&workspace)?;
+                }
+                let point = PausePoint::EditBeforeWrite;
+                let (reached, resume) = pause_commit_at(point, &workspace.workspace_repo.path);
+                let (start_rebase, rebase_started) = oneshot::channel();
+                let edit = async {
+                    let result = add_row(&workspace, "images/in_flight.jpg").await;
+                    clear_pause(point, &workspace);
+                    result
+                };
+                let rebased = async {
+                    match rebase_started.await {
+                        Ok(()) => Some(rebase(&workspace, branch).await),
+                        Err(_) => None,
+                    }
+                };
+                let (edit, rebased, ()) = tokio::join!(
+                    edit,
+                    rebased,
+                    resume_once_other_waits(&workspace, reached, resume, start_rebase),
+                );
+                edit?;
+                let rebased = rebased.expect("the edit should pause before writing its row");
+                let workspace = repositories::workspaces::get(&repo, name)?
+                    .expect("a rebase keeps the workspace");
+                assert!(
+                    repositories::workspaces::data_frames::is_indexed(&workspace, &path)?,
+                    "{name}: the rebase should keep the index holding the edit"
+                );
+                assert_eq!(
+                    repositories::workspaces::data_frames::count(&workspace, &path)?,
+                    7,
+                    "{name}: the edit's row should read back on the fixture's 6"
+                );
+                if sourced {
+                    assert!(
+                        matches!(rebased, Err(OxenError::WorkspaceBehind(_))),
+                        "{name}: the rebase should check the edit that was in flight for \
+                         conflicts, got {rebased:?}"
+                    );
+                    assert_eq!(workspace.commit.id, base.id);
+                } else {
+                    rebased?;
+                    assert_eq!(workspace.commit.id, file_added.id);
+                    let landed = commit(&workspace, &body("Commit the edit"), branch).await?;
+                    assert_eq!(
+                        committed_rows(&repo, &landed, &path)?,
+                        7,
+                        "{name}: the commit after the rebase should carry the edit"
+                    );
+                }
+            }
+
+            // An edit that starts while a rebase is between its conflict check and moving the base
+            for (name, sourced, branch) in [
+                ("turns-rebase-first-changed", true, "changes-frame"),
+                ("turns-rebase-first-unsourced", false, "adds-file"),
+            ] {
+                let workspace = indexed(name).await?;
+                if !sourced {
+                    forget_sources(&workspace)?;
+                }
+                let point = PausePoint::RebaseAfterStagedRead;
+                let (reached, resume) = pause_commit_at(point, &workspace.workspace_repo.path);
+                let (start_edit, edit_started) = oneshot::channel();
+                let rebased = async {
+                    let result = rebase(&workspace, branch).await;
+                    clear_pause(point, &workspace);
+                    result
+                };
+                let edit = async {
+                    match edit_started.await {
+                        Ok(()) => Some(add_row(&workspace, "images/late.jpg").await),
+                        Err(_) => None,
+                    }
+                };
+                let (rebased, edit, ()) = tokio::join!(
+                    rebased,
+                    edit,
+                    resume_once_other_waits(&workspace, reached, resume, start_edit),
+                );
+                let rebased = rebased?;
+                let edit = edit.expect("the rebase should pause before moving the base");
+                assert!(
+                    matches!(edit, Err(OxenError::WorkspaceStaleStagedIndex(_))),
+                    "{name}: an edit to an index the rebase left behind should be refused, got \
+                     {edit:?}"
+                );
+                assert!(
+                    !get_staged_db_manager(&rebased.workspace_repo)?.exists(&path)?,
+                    "{name}: the refused edit should not stage the data frame"
+                );
+                // Indexed again, the data frame takes the edit on the branch head's rows.
+                repositories::workspaces::data_frames::index(&repo, &rebased, &path).await?;
+                let head_rows = repositories::workspaces::data_frames::count(&rebased, &path)?;
+                add_row(&rebased, "images/late.jpg").await?;
+                let landed = commit(&rebased, &body("Commit the late edit"), branch).await?;
+                assert_eq!(
+                    committed_rows(&repo, &landed, &path)?,
+                    head_rows + 1,
+                    "{name}: the commit should carry the edit on the branch head's rows"
+                );
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
     /// The number of rows `commit` records for the data frame at `path`.
     fn committed_rows(
         repo: &LocalRepository,
@@ -1338,15 +1578,20 @@ mod tests {
         }
     }
 
-    /// Where in `commit_inner` a test can pause a commit.
+    /// Where a test can pause a commit, a rebase, or an edit to a staged table.
     #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-    pub(super) enum PausePoint {
+    pub(in crate::core::v_latest::workspaces) enum PausePoint {
         /// Once the staged entries have been read.
         AfterStagedRead,
         /// Once the commit has been built on the branch head, before the branch moves to it.
         BeforeRefUpdate,
         /// Once a data frame has been written out, before its index records the file written.
         BeforeIndexSources,
+        /// Once a rebase has read the staged entries and found no conflict, before it moves the
+        /// base commit.
+        RebaseAfterStagedRead,
+        /// Once an edit to a staged table has found the table current, before it writes the table.
+        EditBeforeWrite,
     }
 
     type PauseHandles = (oneshot::Sender<()>, oneshot::Receiver<()>);
@@ -1356,10 +1601,13 @@ mod tests {
     static PAUSES: LazyLock<StdMutex<HashMap<(PausePoint, PathBuf), PauseHandles>>> =
         LazyLock::new(|| StdMutex::new(HashMap::new()));
 
-    /// Called by `commit_inner` at `point`, on a blocking thread. If a pause is installed there for
-    /// this workspace, signals that the commit reached it and blocks until resumed. One-shot: the
-    /// pause is removed when first reached.
-    pub(super) fn pause_at(point: PausePoint, workspace_path: &Path) {
+    /// Called at `point`, on a blocking thread. If a pause is installed there for this workspace,
+    /// signals that the operation reached it and blocks until resumed. One-shot: the pause is
+    /// removed when first reached.
+    pub(in crate::core::v_latest::workspaces) fn pause_at(
+        point: PausePoint,
+        workspace_path: &Path,
+    ) {
         let pause = PAUSES
             .lock()
             .expect("no test should panic while holding the pause registry")

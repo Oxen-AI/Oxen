@@ -114,8 +114,10 @@ pub enum OxenError {
     UpstreamMergeConflict(StringError),
 
     /// A workspace commit was attempted while a staged data frame is in a stale
-    /// format (indexed by an older version of oxen). The caller must re-index or
-    /// unstage it before committing — retrying as-is cannot succeed.
+    /// format (indexed by an older version of oxen), or an edit was attempted on a data
+    /// frame whose index holds another file's rows, such as one a rebase moved the
+    /// workspace past. The caller must re-index or unstage it first — retrying as-is
+    /// cannot succeed.
     #[error("{0}")]
     WorkspaceStaleStagedIndex(StringError),
 

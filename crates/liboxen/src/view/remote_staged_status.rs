@@ -29,24 +29,24 @@ pub struct RemoteStagedStatusResponse {
 }
 
 impl RemoteStagedStatus {
+    /// The page `page_num` of each of the added, modified, and removed files in `staged`, every
+    /// list ordered by path.
     pub fn from_staged(
         repo: &LocalRepository,
         staged: &StagedData,
         page_num: usize,
         page_size: usize,
     ) -> RemoteStagedStatus {
-        let added_entries = RemoteStagedStatus::iter_to_meta_entry(
-            repo,
-            staged.paths_with_status(StagedEntryStatus::Added),
-        );
-        let modified_entries = RemoteStagedStatus::iter_to_meta_entry(
-            repo,
-            staged.paths_with_status(StagedEntryStatus::Modified),
-        );
-        let removed_entries = RemoteStagedStatus::iter_to_meta_entry(
-            repo,
-            staged.paths_with_status(StagedEntryStatus::Removed),
-        );
+        // The staged files come out of a hash map in an order that differs from one call to the
+        // next, so each list is sorted by path for a page to mean the same files on every call.
+        let entries_with_status = |status| {
+            let mut paths: Vec<_> = staged.paths_with_status(status).collect();
+            paths.sort();
+            RemoteStagedStatus::iter_to_meta_entry(repo, paths.into_iter())
+        };
+        let added_entries = entries_with_status(StagedEntryStatus::Added);
+        let modified_entries = entries_with_status(StagedEntryStatus::Modified);
+        let removed_entries = entries_with_status(StagedEntryStatus::Removed);
 
         let added_paginated =
             RemoteStagedStatus::paginate_entries(added_entries, page_num, page_size);

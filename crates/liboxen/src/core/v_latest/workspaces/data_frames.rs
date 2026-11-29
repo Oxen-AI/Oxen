@@ -12,17 +12,18 @@ use crate::core::staged::get_staged_db_manager;
 use crate::core::staged::staged_db_manager::StagedDBManager;
 use crate::core::v_latest::workspaces::files::{
     add, current_committed_file, refuse_destination, refuse_destination_under_file,
+    track_modified_data_frame,
 };
-use crate::repositories::workspaces::data_frames::duckdb_path_in_dir;
+use crate::repositories::workspaces::data_frames::{IndexStatus, duckdb_path_in_dir};
 use crate::repositories::workspaces::{
     list_dirs as list_workspace_dirs, read_config as read_workspace_config,
 };
 use crate::tasks;
-use parking_lot::Mutex;
-use std::collections::HashSet;
+use parking_lot::{Mutex, RwLock};
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, SystemTime};
 use tempfile::{NamedTempFile, TempPath};
 
@@ -39,9 +40,119 @@ use crate::{error::OxenError, util};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+#[cfg(test)]
+use crate::core::v_latest::workspaces::commit::tests as commit_tests;
+
 pub mod columns;
 pub mod rows;
 pub mod schemas;
+
+type EditGates = StdMutex<HashMap<PathBuf, Arc<RwLock<()>>>>;
+
+// Lets a rebase of a workspace wait out the edits to its staged tables that are in flight and
+// hold off new ones, so each edit and the staging of its data frame land wholly before the rebase
+// reads the staged entries or wholly after it has moved the base commit. Keyed by the workspace
+// repo path. In-process, and entries are dropped once nothing holds or waits on the gate.
+static EDIT_GATES: LazyLock<EditGates> = LazyLock::new(Default::default);
+
+/// Runs `operation` holding the edit gate of `workspace`, shared with other edits or alone.
+/// `operation` must not edit a staged table of the same workspace through
+/// [`edit_staged_table`], which would wait on the gate it holds.
+fn with_edit_gate<T>(workspace: &Workspace, alone: bool, operation: impl FnOnce() -> T) -> T {
+    let key = &workspace.workspace_repo.path;
+    // Poisoning only means a holder panicked; the map of Arc handles is still sound.
+    let registry = || EDIT_GATES.lock().unwrap_or_else(PoisonError::into_inner);
+    let gate = Arc::clone(registry().entry(key.clone()).or_default());
+    let result = if alone {
+        let _alone = gate.write();
+        operation()
+    } else {
+        let _shared = gate.read();
+        operation()
+    };
+    drop(gate);
+    let mut gates = registry();
+    // Only the registry's handle is left, so nothing holds or waits on the gate.
+    if gates
+        .get(key)
+        .is_some_and(|gate| Arc::strong_count(gate) == 1)
+    {
+        gates.remove(key);
+    }
+    result
+}
+
+/// Runs `operation` while no edit to a staged table of `workspace` is in flight: every edit
+/// either finished, staging its data frame, before `operation` starts, or starts after it
+/// returns. For an operation that moves the workspace's base commit without committing.
+pub(crate) fn with_staged_table_edits_held<T>(
+    workspace: &Workspace,
+    operation: impl FnOnce() -> T,
+) -> T {
+    with_edit_gate(workspace, true, operation)
+}
+
+/// Applies `edit` to the staged table of the data frame at `path` and stages the data frame as
+/// modified, as one step a rebase of the workspace never lands inside.
+///
+/// Fails with `WorkspaceStaleStagedIndex`, without running `edit`, unless the table is the
+/// table of the file the workspace has at `path` now. A table of another file, such as one a
+/// rebase moved the workspace past, would take the edit and never commit it.
+fn edit_staged_table<T>(
+    workspace: &Workspace,
+    path: &Path,
+    edit: impl FnOnce() -> Result<T, OxenError>,
+) -> Result<T, OxenError> {
+    with_edit_gate(workspace, false, || {
+        // `workspace` may have been loaded before a commit or a rebase moved its base commit.
+        let commit_id = read_workspace_config(&workspace.dir())?
+            .ok_or_else(|| OxenError::WorkspaceNotFound(workspace.id.as_str().into()))?
+            .workspace_commit_id;
+        let moved;
+        let current = if commit_id == workspace.commit.id {
+            workspace
+        } else {
+            let commit = repositories::commits::get_by_id(&workspace.base_repo, &commit_id)?
+                .ok_or_else(|| OxenError::commit_id_does_not_exist(&commit_id))?;
+            moved = Workspace {
+                commit,
+                ..workspace.clone()
+            };
+            &moved
+        };
+        let status = repositories::workspaces::data_frames::index_status(current, path)?;
+        if status != IndexStatus::Current {
+            return Err(OxenError::WorkspaceStaleStagedIndex(
+                format!(
+                    "The data frame {path:?} is not indexed from the file the workspace has \
+                     there now. Index it again before editing it."
+                )
+                .into(),
+            ));
+        }
+
+        #[cfg(test)]
+        commit_tests::pause_at(
+            commit_tests::PausePoint::EditBeforeWrite,
+            &workspace.workspace_repo.path,
+        );
+
+        let value = edit()?;
+        track_modified_data_frame(workspace, path)?;
+        Ok(value)
+    })
+}
+
+/// The number of handles on the edit gate of `workspace`: the registry's, and one for each
+/// operation holding or waiting on it.
+#[cfg(test)]
+pub(crate) fn edit_gate_handles(workspace: &Workspace) -> usize {
+    EDIT_GATES
+        .lock()
+        .expect("no test should panic while holding the edit gate registry")
+        .get(&workspace.workspace_repo.path)
+        .map_or(0, Arc::strong_count)
+}
 
 /// Stage an edit to a data frame's tabular schema, applying `mutate` to the
 /// schema on its staged file node. Returns the updated schema.

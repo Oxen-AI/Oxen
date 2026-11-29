@@ -6,7 +6,7 @@ use crate::core::db::data_frames::DataFrameError;
 use crate::core::db::data_frames::df_db::with_df_db_manager;
 use crate::core::db::data_frames::rows;
 use crate::core::df::tabular;
-use crate::core::v_latest::workspaces;
+use crate::core::v_latest::workspaces::data_frames::edit_staged_table;
 use crate::error::OxenError;
 use crate::model::Workspace;
 use crate::model::data_frame::update_result::UpdateResult;
@@ -26,13 +26,11 @@ pub fn add(
     let df = tabular::parse_json_to_df(data)?;
     log::debug!("add() df: {df:?}");
 
-    let result = with_df_db_manager(&db_path, |manager| {
-        manager.with_conn(|conn| rows::append_row(conn, &df))
-    })?;
-
-    workspaces::files::track_modified_data_frame(workspace, path)?;
-
-    Ok(result)
+    edit_staged_table(workspace, path, || {
+        Ok(with_df_db_manager(&db_path, |manager| {
+            manager.with_conn(|conn| rows::append_row(conn, &df))
+        })?)
+    })
 }
 
 pub fn delete(
@@ -44,14 +42,13 @@ pub fn delete(
     let path = path.as_ref();
     let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
 
-    let deleted_row = with_df_db_manager(&db_path, |manager| {
-        manager.with_conn(|conn| rows::delete_row(conn, row_id))
-    })?;
-    log::debug!("delete() deleted_row: {deleted_row:?}");
-
-    workspaces::files::track_modified_data_frame(workspace, path)?;
-
-    Ok(deleted_row)
+    edit_staged_table(workspace, path, || {
+        let deleted_row = with_df_db_manager(&db_path, |manager| {
+            manager.with_conn(|conn| rows::delete_row(conn, row_id))
+        })?;
+        log::debug!("delete() deleted_row: {deleted_row:?}");
+        Ok(deleted_row)
+    })
 }
 
 pub fn update(
@@ -64,20 +61,18 @@ pub fn update(
     let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
 
     let mut df = tabular::parse_json_to_df(data)?;
-    let result = with_df_db_manager(&db_path, |manager| {
-        manager.with_conn(|conn| rows::modify_row(conn, &mut df, row_id))
-    });
-    let result = match result {
-        // The update matched no row.
-        Err(DataFrameError::MissingDataFrame(_)) => {
-            return Err(OxenError::resource_not_found("row not found"));
+    edit_staged_table(workspace, path, || {
+        let result = with_df_db_manager(&db_path, |manager| {
+            manager.with_conn(|conn| rows::modify_row(conn, &mut df, row_id))
+        });
+        match result {
+            // The update matched no row.
+            Err(DataFrameError::MissingDataFrame(_)) => {
+                Err(OxenError::resource_not_found("row not found"))
+            }
+            result => Ok(result?),
         }
-        result => result?,
-    };
-
-    workspaces::files::track_modified_data_frame(workspace, path)?;
-
-    Ok(result)
+    })
 }
 
 pub fn batch_update(
@@ -114,11 +109,11 @@ pub fn batch_update(
         })
         .collect::<Result<_, OxenError>>()?;
 
-    with_df_db_manager(&db_path, |manager| {
-        manager.with_conn(|conn| rows::modify_rows(conn, row_map))
+    edit_staged_table(workspace, path, || {
+        Ok(with_df_db_manager(&db_path, |manager| {
+            manager.with_conn(|conn| rows::modify_rows(conn, row_map))
+        })?)
     })?;
-
-    workspaces::files::track_modified_data_frame(workspace, path)?;
 
     let results: Vec<UpdateResult> = keys
         .iter()

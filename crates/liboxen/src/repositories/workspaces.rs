@@ -877,6 +877,7 @@ mod tests {
     };
     use crate::test;
     use crate::util;
+    use crate::view::RemoteStagedStatus;
     use time::Duration;
 
     // Each case works in a corner of the repository no other case touches, and a case that commits
@@ -896,6 +897,7 @@ mod tests {
             )
             .await?;
             case_rebase_onto_a_branch_that_moved(&repo).await?;
+            case_staged_changes_page_in_path_order(&repo).await?;
             #[cfg(not(windows))]
             case_temporary_workspace_cleanup(&repo).await?;
             case_commit_leaves_a_held_staged_db_handle_usable(&repo).await?;
@@ -932,6 +934,56 @@ mod tests {
             .collect();
         ids.sort();
         Ok(ids)
+    }
+
+    /// Paging through a workspace's staged changes returns every path once, in path order,
+    /// although each page is read by a separate call.
+    async fn case_staged_changes_page_in_path_order(
+        repo: &LocalRepository,
+    ) -> Result<(), OxenError> {
+        let head = repositories::commits::head_commit(repo)?;
+        let workspace = create(repo, &head, "paged-changes", true)?;
+        // Staged out of order, across two directories
+        let mut expected = vec![];
+        for i in [7, 2, 9, 0, 4, 10, 1, 8, 3, 6, 5] {
+            let dir = if i % 2 == 0 {
+                "paged/even"
+            } else {
+                "paged/odd"
+            };
+            let path = Path::new(dir).join(format!("file_{i:02}.txt"));
+            let full_path = workspace.dir().join(&path);
+            util::fs::write_to_path(&full_path, format!("file {i}"))?;
+            files::add(&workspace, full_path).await?;
+            expected.push(path);
+        }
+        expected.sort();
+
+        let page_size = 4;
+        let mut listed = vec![];
+        for page in 1..=3 {
+            let staged = status::status_from_dir_async(&workspace, Path::new(".")).await?;
+            let added = RemoteStagedStatus::from_staged(
+                &workspace.workspace_repo,
+                &staged,
+                page,
+                page_size,
+            )
+            .added_files;
+            assert_eq!((added.total_entries, added.total_pages), (11, 3));
+            for entry in added.entries {
+                let EMetadataEntry::MetadataEntry(entry) = entry else {
+                    panic!("a staged change should be listed as a metadata entry");
+                };
+                listed.push(PathBuf::from(entry.filename));
+            }
+        }
+        assert_eq!(
+            listed, expected,
+            "the pages together should list every staged path once, in path order"
+        );
+
+        Ok(())
     }
 
     /// Named workspaces a branch has moved past are rebased onto it: with nothing staged, with a

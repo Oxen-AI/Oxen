@@ -128,13 +128,18 @@ fn source_status(sources: &[MerkleHash], file_hash: Option<MerkleHash>) -> Index
 
 /// Stops the workspace's staged tables that record no source file from counting as current,
 /// except those at `staged_files`. Call before moving the workspace's base commit without
-/// committing.
+/// committing, with `staged_files` read under
+/// `core::v_latest::workspaces::data_frames::with_staged_table_edits_held` and that hold kept
+/// until the base has moved.
 ///
 /// A table built before sources were recorded counts as the table of whatever file the workspace
 /// has at its path. At a path the workspace has not staged, that file is the base commit's, so
 /// once the base moves the table would pass for the new base's file while holding an older file's
-/// rows. Such a table holds no staged edits, so the data frame reads from its committed file until
-/// it is indexed again. A table at a staged path keeps counting as the staged file's.
+/// rows. The data frame then reads from its committed file until it is indexed again, and an edit
+/// to the table is refused. A table at a staged path keeps counting as the staged file's.
+///
+/// An edit stages its data frame before it returns, so with edits held a table at a path that
+/// is not staged holds no edit a commit would carry, and none is lost here.
 pub(crate) fn retire_unsourced_indexes(
     workspace: &Workspace,
     staged_files: &[PathBuf],

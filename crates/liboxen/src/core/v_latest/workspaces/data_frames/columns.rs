@@ -5,7 +5,7 @@ use crate::core::db::data_frames::DataFrameError;
 use crate::core::db::data_frames::columns;
 use crate::core::db::data_frames::df_db::with_df_db_manager;
 use crate::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
-use crate::core::v_latest::workspaces;
+use crate::core::v_latest::workspaces::data_frames::edit_staged_table;
 use crate::error::OxenError;
 use crate::model::{LocalRepository, Schema, Workspace};
 
@@ -22,13 +22,11 @@ pub fn add(
     let file_path = file_path.as_ref();
     let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, file_path);
     log::debug!("add_column() got db_path: {db_path:?}");
-    let result = with_df_db_manager(&db_path, |manager| {
-        manager.with_conn(|conn| columns::add_column(conn, new_column))
-    })?;
-
-    workspaces::files::track_modified_data_frame(workspace, file_path)?;
-
-    Ok(result)
+    edit_staged_table(workspace, file_path, || {
+        Ok(with_df_db_manager(&db_path, |manager| {
+            manager.with_conn(|conn| columns::add_column(conn, new_column))
+        })?)
+    })
 }
 
 pub fn delete(
@@ -39,13 +37,11 @@ pub fn delete(
     let file_path = file_path.as_ref();
     let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, file_path);
     log::debug!("delete_column() got db_path: {db_path:?}");
-    let result = with_df_db_manager(&db_path, |manager| {
-        manager.with_conn(|conn| columns::delete_column(conn, column_to_delete))
-    })?;
-
-    workspaces::files::track_modified_data_frame(workspace, file_path)?;
-
-    Ok(result)
+    edit_staged_table(workspace, file_path, || {
+        Ok(with_df_db_manager(&db_path, |manager| {
+            manager.with_conn(|conn| columns::delete_column(conn, column_to_delete))
+        })?)
+    })
 }
 
 pub fn update(
@@ -56,28 +52,28 @@ pub fn update(
     let file_path = file_path.as_ref();
     let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, file_path);
     log::debug!("update_column() got db_path: {db_path:?}");
-    let result = with_df_db_manager(&db_path, |manager| {
-        manager.with_conn(|conn| {
-            let table_schema = schema_without_oxen_cols(conn, TABLE_NAME)?;
-            columns::update_column(conn, column_to_update, &table_schema)
-        })
-    })?;
+    edit_staged_table(workspace, file_path, || {
+        let result = with_df_db_manager(&db_path, |manager| {
+            manager.with_conn(|conn| {
+                let table_schema = schema_without_oxen_cols(conn, TABLE_NAME)?;
+                columns::update_column(conn, column_to_update, &table_schema)
+            })
+        })?;
 
-    let column_after_name = column_to_update
-        .new_name
-        .clone()
-        .unwrap_or(column_to_update.name.clone());
+        let column_after_name = column_to_update
+            .new_name
+            .clone()
+            .unwrap_or(column_to_update.name.clone());
 
-    repositories::workspaces::data_frames::schemas::update_schema(
-        workspace,
-        file_path,
-        &column_to_update.name,
-        &column_after_name,
-    )?;
+        repositories::workspaces::data_frames::schemas::update_schema(
+            workspace,
+            file_path,
+            &column_to_update.name,
+            &column_after_name,
+        )?;
 
-    workspaces::files::track_modified_data_frame(workspace, file_path)?;
-
-    Ok(result)
+        Ok(result)
+    })
 }
 
 pub fn add_column_metadata(
