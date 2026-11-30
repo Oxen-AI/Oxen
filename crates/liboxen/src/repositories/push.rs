@@ -50,6 +50,7 @@ mod tests {
     use crate::constants::{DEFAULT_BRANCH_NAME, DEFAULT_REMOTE_NAME, stream_segment_size};
     use crate::core::progress::observer::ProgressObserver;
     use crate::core::progress::push_progress::PushProgress;
+    use crate::core::v_latest::push::push_to_existing_branch;
     use crate::error::OxenError;
     use crate::model::merkle_tree::node::MerkleTreeNode;
     use crate::opts::RmOpts;
@@ -631,22 +632,65 @@ mod tests {
                     "Push should fail due to merge conflict"
                 );
 
-                // User C cannot push over a change the clone pushed after user C cloned, and a
-                // force push replaces the remote's history with user C's
+                // User C cannot push over a change the clone pushed after user C cloned, not even
+                // from a push that read the branch before the clone moved it, and a force push
+                // replaces the remote's history with user C's
                 let user_c_repo =
                     repositories::clone_url(&remote_repo.remote.url, &clones_dir.join("forces"))
                         .await?;
+                let read_by_user_c =
+                    api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
+                        .await?
+                        .expect("main is on the remote");
                 util::fs::write(&clone_file1_path, "Clone's second change")?;
                 repositories::add(&clone_repo, &clone_file1_path).await?;
-                repositories::commit(&clone_repo, "Modify file1.txt in clone again")?;
+                let clone_commit =
+                    repositories::commit(&clone_repo, "Modify file1.txt in clone again")?;
                 repositories::push(&clone_repo).await?;
                 let user_c_file1_path = user_c_repo.path.join("dir1").join("file1.txt");
                 util::fs::write(&user_c_file1_path, "User C's changes")?;
                 repositories::add(&user_c_repo, &user_c_file1_path).await?;
                 let user_c_commit = repositories::commit(&user_c_repo, "User C commit")?;
+                let main_opts = PushOpts {
+                    remote: DEFAULT_REMOTE_NAME.to_string(),
+                    branch: DEFAULT_BRANCH_NAME.to_string(),
+                    ..Default::default()
+                };
+                let overlapping = ProgressObserver::observe_while(None, |reporter| {
+                    push_to_existing_branch(
+                        &user_c_repo,
+                        &user_c_commit,
+                        &remote_repo,
+                        &read_by_user_c,
+                        &main_opts,
+                        reporter,
+                    )
+                })
+                .await;
                 assert!(
-                    repositories::push(&user_c_repo).await.is_err(),
-                    "the remote is ahead"
+                    matches!(
+                        &overlapping,
+                        Err(OxenError::RemoteBranchAhead { commit_id, .. })
+                            if *commit_id == clone_commit.id
+                    ),
+                    "a push whose branch moved after it was read is refused, got {overlapping:?}"
+                );
+                let remote_branch =
+                    api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
+                        .await?
+                        .expect("main is on the remote");
+                assert_eq!(
+                    remote_branch.commit_id, clone_commit.id,
+                    "the refused push leaves the clone's commit on main"
+                );
+                let behind = repositories::push(&user_c_repo).await;
+                assert!(
+                    matches!(
+                        &behind,
+                        Err(OxenError::RemoteBranchAhead { commit_id, .. })
+                            if *commit_id == clone_commit.id
+                    ),
+                    "a push that sees the remote ahead is refused before uploading, got {behind:?}"
                 );
                 let opts = PushOpts {
                     remote: DEFAULT_REMOTE_NAME.to_string(),

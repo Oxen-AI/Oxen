@@ -32,9 +32,13 @@ pub struct BranchNewFromCommitId {
     pub commit_id: String,
 }
 
-#[derive(Deserialize, Serialize, Debug, ToSchema)]
+#[derive(Deserialize, Serialize, Debug, Default, ToSchema)]
+#[serde(default)]
 pub struct BranchUpdate {
     pub commit_id: String,
+    /// The head the caller read before deciding to move the branch. When set, the server moves
+    /// the branch only if it is still there, and refuses with HTTP 409 otherwise.
+    pub expected_commit_id: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, Debug, ToSchema)]

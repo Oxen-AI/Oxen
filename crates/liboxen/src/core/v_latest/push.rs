@@ -1,4 +1,5 @@
 use futures::prelude::*;
+use reqwest::StatusCode;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -146,7 +147,7 @@ async fn push_to_new_branch(
     Ok(())
 }
 
-async fn push_to_existing_branch(
+pub(crate) async fn push_to_existing_branch(
     repo: &LocalRepository,
     commit: &Commit,
     remote_repo: &RemoteRepository,
@@ -185,7 +186,29 @@ async fn push_to_existing_branch(
                     reporter,
                 )
                 .await?;
-                api::client::branches::update(remote_repo, &remote_branch.name, commit).await?;
+                // The server refuses with a 409 if another push moved the branch since it was read
+                // above, which would otherwise drop that push's commits from the branch.
+                let updated = api::client::branches::update(
+                    remote_repo,
+                    &remote_branch.name,
+                    commit,
+                    Some(&remote_branch.commit_id),
+                )
+                .await;
+                if let Err(OxenError::HttpStatusError {
+                    status: StatusCode::CONFLICT,
+                    ..
+                }) = &updated
+                    && let Ok(Some(moved)) =
+                        api::client::branches::get_by_name(remote_repo, &remote_branch.name).await
+                    && moved.commit_id != remote_branch.commit_id
+                {
+                    return Err(OxenError::RemoteBranchAhead {
+                        branch: moved.name,
+                        commit_id: moved.commit_id,
+                    });
+                }
+                updated?;
             } else if opts.force {
                 // Force push: push the full history and update the branch pointer
                 log::info!(
@@ -214,14 +237,13 @@ async fn push_to_existing_branch(
                     reporter,
                 )
                 .await?;
-                api::client::branches::update(remote_repo, &remote_branch.name, commit).await?;
+                api::client::branches::update(remote_repo, &remote_branch.name, commit, None)
+                    .await?;
             } else {
-                // Behind and not forcing
-                let err_str = format!(
-                    "Branch {} is behind remote commit {}.\nRun `oxen pull` to update your local branch, or use `oxen push --force` to force push.",
-                    remote_branch.name, remote_branch.commit_id
-                );
-                return Err(OxenError::basic_str(err_str));
+                return Err(OxenError::RemoteBranchAhead {
+                    branch: remote_branch.name.clone(),
+                    commit_id: remote_branch.commit_id.clone(),
+                });
             }
         }
         Err(err) => {
