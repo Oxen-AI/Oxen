@@ -612,6 +612,7 @@ pub async fn rename(
                     OxenError::basic_str(format!("rename: staged entry not found: {path:?}"))
                 })?;
 
+            let export = workspace_file_path.clone();
             tasks::spawn_blocking(move || {
                 #[cfg(test)]
                 super::commit::tests::pause_at(
@@ -620,13 +621,19 @@ pub async fn rename(
                 );
                 base.stage(|| {
                     let workspace = base.workspace();
+                    // The first step again: since it ran, another operation may have staged the
+                    // destination, which refuses the rename, or the source, such as an edit of
+                    // its rows. A staged source is renamed as it stands, carrying the edit, and
+                    // the export of the committed file is dropped.
+                    if let ControlFlow::Break(relative_path) =
+                        rename_staged(workspace, &path, &new_path)?
+                    {
+                        if export.exists() {
+                            util::fs::remove_file(&export)?;
+                        }
+                        return Ok(relative_path);
+                    }
                     let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-                    // Checked again: another operation may have staged the destination since.
-                    refuse_destination_under_file(workspace, &new_path, |p| {
-                        staged_db_manager.read_from_staged_db(p)
-                    })?;
-                    refuse_destination(workspace, &new_path, |p| staged_db_manager.exists(p))?;
-
                     move_index(workspace, &path, &new_path)?;
                     prepared.stage(workspace)?;
                     let staged_entry = staged_db_manager

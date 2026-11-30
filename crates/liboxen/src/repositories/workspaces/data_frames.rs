@@ -12,6 +12,7 @@ use crate::core;
 use crate::core::db::data_frames::df_db::{with_df_db_manager, with_hardened_query_conn};
 use crate::core::db::data_frames::{DataFrameError, df_db};
 use crate::core::df::sql;
+use crate::core::v_latest::index::CommitMerkleTree;
 use crate::error::OxenError;
 use crate::model::{
     Branch, Commit, EntryDataType, LocalRepository, MerkleHash, NewCommitBody, Workspace,
@@ -21,7 +22,7 @@ use crate::{repositories, util};
 
 use crate::core::db::data_frames::columns::polar_insert_column;
 use duckdb::arrow::array::RecordBatch;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
@@ -51,7 +52,7 @@ pub(crate) enum IndexStatus {
     OtherFile,
     /// A complete table of the file at the path, which includes the file a workspace commit wrote out
     /// from the table. A table built before sources were recorded counts as current, until
-    /// [`retire_unsourced_indexes`] stops it.
+    /// [`retire_stale_indexes`] stops it.
     Current,
 }
 
@@ -126,15 +127,20 @@ fn source_status(sources: &[MerkleHash], file_hash: Option<MerkleHash>) -> Index
     }
 }
 
-/// Stops the workspace's staged tables that record no source file from standing in for the file
-/// at their path, except those at `staged_files`. Call before moving the workspace's base commit
-/// without committing, with `staged_files` read under
-/// `core::v_latest::workspaces::base_gate::with_staging_held` and that hold kept
-/// until the base has moved.
+/// Stops the workspace's staged tables at paths it has not staged from standing in for the file at
+/// their path on `new_base`, except those at `staged_files`. Call before moving the workspace's
+/// base commit to `new_base` without committing, with `staged_files` read under
+/// `core::v_latest::workspaces::base_gate::with_staging_held` and that hold kept until the base
+/// has moved.
 ///
-/// Two kinds of table record no source, and at a path the workspace has not staged each would
-/// pass for the new base's file once the base moves, while holding an older file's rows:
+/// Three kinds of table would pass for the new base's file once the base moves, while holding an
+/// older file's rows:
 ///
+/// - A table at a path whose file `new_base` changes. The sources a table records do not say it
+///   matches the new file: a workspace commit records both the file the table was built from and
+///   the file it wrote out, so a branch that reverts the file to the first would leave the table's
+///   later rows standing in for it. It is dropped, so the data frame reads from its committed file
+///   until it is indexed again.
 /// - A complete table built before sources were recorded counts as the table of whatever file the
 ///   workspace has at its path. It is marked as no file's, so the data frame reads from its
 ///   committed file until it is indexed again, and an edit to the table is refused.
@@ -146,9 +152,10 @@ fn source_status(sources: &[MerkleHash], file_hash: Option<MerkleHash>) -> Index
 ///
 /// An edit stages its data frame before it returns, so with staging held a table at a path that
 /// is not staged holds no edit a commit would carry, and none is lost here.
-pub(crate) fn retire_unsourced_indexes(
+pub(crate) fn retire_stale_indexes(
     workspace: &Workspace,
     staged_files: &[PathBuf],
+    new_base: &Commit,
 ) -> Result<(), OxenError> {
     let indexes_dir = workspace
         .dir()
@@ -162,17 +169,32 @@ pub(crate) fn retire_unsourced_indexes(
         .iter()
         .map(|path| duckdb_path(workspace, path))
         .collect();
+    let mut unstaged = vec![];
     for index_dir in std::fs::read_dir(&indexes_dir)? {
         let db_path = index_dir?.path().join("db");
-        if staged.contains(&db_path) || !db_path.exists() {
-            continue;
+        if !staged.contains(&db_path) && db_path.exists() {
+            unstaged.push(db_path);
         }
+    }
+    if unstaged.is_empty() {
+        return Ok(());
+    }
+    let changed: HashSet<_> = changed_files(&workspace.base_repo, &workspace.commit, new_base)?
+        .iter()
+        .map(|path| duckdb_path(workspace, path))
+        .collect();
+    for db_path in unstaged {
+        let file_changed = changed.contains(&db_path);
         let retired = with_df_db_manager(&db_path, |manager| {
             manager.with_conn_mut(|conn| {
+                if !df_db::table_exists(conn, TABLE_NAME)? {
+                    return Ok(None);
+                }
+                if file_changed {
+                    df_db::drop_table(conn, TABLE_NAME)?;
+                    return Ok(Some("file changed"));
+                }
                 if !df_db::table_is_fully_indexed(conn, TABLE_NAME)? {
-                    if !df_db::table_exists(conn, TABLE_NAME)? {
-                        return Ok(None);
-                    }
                     df_db::drop_table(conn, TABLE_NAME)?;
                     return Ok(Some("unfinished"));
                 }
@@ -189,11 +211,55 @@ pub(crate) fn retire_unsourced_indexes(
                 oxen.workspace_id = %workspace.id,
                 file.path = ?db_path,
                 oxen.index_kind = kind,
-                "Retired a data frame index that records no source file"
+                "Retired a data frame index that would not match the new base commit's file"
             );
         }
     }
     Ok(())
+}
+
+/// The paths of the files `head` adds, removes, or changes against `base`. Reads only the
+/// directories whose hashes differ between the two.
+fn changed_files(
+    repo: &LocalRepository,
+    base: &Commit,
+    head: &Commit,
+) -> Result<HashSet<PathBuf>, OxenError> {
+    let base_dirs = CommitMerkleTree::dir_hashes(repo, base)?;
+    let head_dirs = CommitMerkleTree::dir_hashes(repo, head)?;
+    let files_in = |commit: &Commit,
+                    dirs: &HashMap<PathBuf, MerkleHash>,
+                    dir: &Path|
+     -> Result<HashMap<PathBuf, MerkleHash>, OxenError> {
+        if !dirs.contains_key(dir) {
+            return Ok(HashMap::new());
+        }
+        let Some(node) = repositories::tree::get_dir_with_children(repo, commit, dir, Some(dirs))?
+        else {
+            return Ok(HashMap::new());
+        };
+        Ok(CommitMerkleTree::dir_entries(&node)?
+            .into_iter()
+            .map(|file| (dir.join(file.name()), *file.hash()))
+            .collect())
+    };
+    let differing: HashSet<&PathBuf> = base_dirs
+        .keys()
+        .chain(head_dirs.keys())
+        .filter(|dir| base_dirs.get(*dir) != head_dirs.get(*dir))
+        .collect();
+    let mut changed = HashSet::new();
+    for dir in differing {
+        let before = files_in(base, &base_dirs, dir)?;
+        let after = files_in(head, &head_dirs, dir)?;
+        for (path, hash) in &before {
+            if after.get(path) != Some(hash) {
+                changed.insert(path.clone());
+            }
+        }
+        changed.extend(after.into_keys().filter(|path| !before.contains_key(path)));
+    }
+    Ok(changed)
 }
 
 /// [`is_indexed`], off the async worker.
@@ -1994,8 +2060,8 @@ mod tests {
 
             {
                 // A rebase moves a workspace onto a branch head that changed an indexed data
-                // frame. An index holding the old file's rows stops counting as the data frame's,
-                // so reads show the branch's rows, and staged row edits refuse the rebase.
+                // frame. An index holding the old file's rows is dropped, so reads show the
+                // branch's rows, and staged row edits refuse the rebase.
                 let forget_sources = |workspace: &Workspace| {
                     with_df_db_manager(&duckdb_path(workspace, &path), |manager| {
                         manager.with_conn(|conn| {
@@ -2033,8 +2099,8 @@ mod tests {
                     assert_eq!(rebased.commit.id, head.id);
                     assert_eq!(
                         index_status(&rebased, &path)?,
-                        IndexStatus::OtherFile,
-                        "{}: an index of the file the branch replaced is not the data frame's",
+                        IndexStatus::Missing,
+                        "{}: the rebase drops the index of the file the branch replaced",
                         rebased.id
                     );
                     let file = core::v_latest::workspaces::data_frames::workspace_file(
@@ -2077,7 +2143,7 @@ mod tests {
                 workspaces::commit(&writer, &body("Add a column on the branch"), "rebase-df-schema")
                     .await?;
                 let rebased = workspaces::rebase(&stale, "rebase-df-schema").await?;
-                assert_eq!(index_status(&rebased, &path)?, IndexStatus::OtherFile);
+                assert_eq!(index_status(&rebased, &path)?, IndexStatus::Missing);
                 let settings = json!({"_oxen": {"view": {"columns": ["label", "score"]}}});
                 let schema = schemas::add_schema_metadata(&repo, &rebased, &path, &settings)?;
                 assert!(

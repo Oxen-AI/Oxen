@@ -350,7 +350,13 @@ fn rebase_under_locks(workspace: &Workspace, branch_name: &str) -> Result<Worksp
                 staged_files.push(entry.node.maybe_path()?);
             }
         }
-        repositories::workspaces::data_frames::retire_unsourced_indexes(&workspace, &staged_files)?;
+        let new_base = repositories::commits::get_by_id(&workspace.base_repo, &branch.commit_id)?
+            .ok_or_else(|| OxenError::commit_id_does_not_exist(&branch.commit_id))?;
+        repositories::workspaces::data_frames::retire_stale_indexes(
+            &workspace,
+            &staged_files,
+            &new_base,
+        )?;
 
         *base_moves = true;
         repositories::workspaces::update_commit(&workspace, &branch.commit_id)
@@ -1809,6 +1815,133 @@ pub(super) mod tests {
             );
             repositories::workspaces::data_frames::rename(&rebased, &path, &renamed).await?;
             assert!(get_staged_db_manager(&rebased.workspace_repo)?.exists(&renamed)?);
+
+            // A row edit that stages the data frame while a rename of it, not staged when the
+            // rename began, is exporting the committed file: the rename carries the edit to the
+            // new path instead of publishing the export over it.
+            let renamed = Path::new("annotations").join("renamed-with-edit.csv");
+            let workspace =
+                repositories::workspaces::create(&repo, &base, "turns-rename-edited", true)?;
+            repositories::workspaces::data_frames::index(&repo, &workspace, &path).await?;
+            let point = PausePoint::RenameBeforePublish;
+            let (prepared, resume) = pause_commit_at(point, &workspace.workspace_repo.path);
+            let renaming = async {
+                let result =
+                    repositories::workspaces::data_frames::rename(&workspace, &path, &renamed)
+                        .await;
+                clear_pause(point, &workspace);
+                result
+            };
+            let editing = async {
+                if prepared.await.is_err() {
+                    return None;
+                }
+                let added = add_row(&workspace, "edited-during-rename.jpg").await;
+                resume
+                    .send(())
+                    .expect("the paused rename should be waiting to resume");
+                Some(added)
+            };
+            let (renaming, edited) = tokio::join!(renaming, editing);
+            edited.expect("the rename should pause before publishing")?;
+            renaming?;
+            let staged_db = get_staged_db_manager(&workspace.workspace_repo)?;
+            assert!(
+                staged_db.read_from_staged_db(&path)?.is_none(),
+                "the rename should move the edited data frame off its old path"
+            );
+            assert!(
+                staged_db.read_from_staged_db(&renamed)?.is_some(),
+                "the rename should stage the new path"
+            );
+            let edited_rows = with_df_db_manager(
+                &repositories::workspaces::data_frames::duckdb_path(&workspace, &renamed),
+                |manager| {
+                    manager.with_conn(|conn| {
+                        if !df_db::table_exists(conn, crate::constants::TABLE_NAME)? {
+                            return Ok(0);
+                        }
+                        Ok(conn.query_row(
+                            &format!(
+                                "SELECT count(*) FROM \"{}\" WHERE file = 'edited-during-rename.jpg'",
+                                crate::constants::TABLE_NAME
+                            ),
+                            [],
+                            |row| row.get::<_, i64>(0),
+                        )?)
+                    })
+                },
+            )?;
+            assert_eq!(
+                edited_rows, 1,
+                "the new path's index should hold the row added during the rename"
+            );
+
+            // A named workspace whose commit wrote out its index keeps that index after the
+            // commit. When the branch then reverts the file, a rebase onto it must not leave the
+            // index standing in for the reverted file, though the index recorded that file as a
+            // source when it was built.
+            let head = repositories::commits::get_by_id(
+                &repo,
+                &repositories::branches::get_by_name(&repo, "main")?.commit_id,
+            )?
+            .expect("main should have a head");
+            let before_edit = repositories::tree::get_file_by_path(&repo, &head, &path)?
+                .expect("main should have the data frame");
+            let editor = repositories::workspaces::create_with_name(
+                &repo,
+                &head,
+                "turns-revert-editor",
+                Some("turns-revert-editor".to_string()),
+                true,
+            )
+            .await?;
+            repositories::workspaces::data_frames::index(&repo, &editor, &path).await?;
+            add_row(&editor, "reverted-later.jpg").await?;
+            let edited = commit(&editor, &body("Add a row"), "main").await?;
+            let reverter =
+                repositories::workspaces::create(&repo, &edited, "turns-reverter", true)?;
+            crate::core::v_latest::workspaces::files::add_version_file(
+                &reverter,
+                &path,
+                &before_edit.hash().to_string(),
+            )
+            .await?;
+            commit(&reverter, &body("Revert the row"), "main").await?;
+            let editor = repositories::workspaces::get_by_dir(&repo, &editor.workspace_repo.path)?
+                .expect("the named workspace should still exist");
+            let rebased = rebase(&editor, "main").await?;
+            assert_ne!(
+                repositories::workspaces::data_frames::index_status(&rebased, &path)?,
+                repositories::workspaces::data_frames::IndexStatus::Current,
+                "a rebase onto a branch that reverted the file should not keep the index of the \
+                 file it reverted"
+            );
+
+            // An index whose file the branch leaves alone is kept.
+            let main_head = repositories::commits::get_by_id(
+                &repo,
+                &repositories::branches::get_by_name(&repo, "main")?.commit_id,
+            )?
+            .expect("main should have a head");
+            let keeper = repositories::workspaces::create(&repo, &main_head, "turns-keeper", true)?;
+            repositories::workspaces::data_frames::index(&repo, &keeper, &path).await?;
+            let unrelated =
+                repositories::workspaces::create(&repo, &main_head, "turns-unrelated", true)?;
+            crate::core::v_latest::workspaces::files::add_version_file(
+                &unrelated,
+                Path::new("unrelated").join("copy.csv"),
+                &before_edit.hash().to_string(),
+            )
+            .await?;
+            commit(&unrelated, &body("Add an unrelated file"), "main").await?;
+            let rebased = rebase(&keeper, "main").await?;
+            assert_ne!(rebased.commit.id, main_head.id, "the rebase should move the base");
+            assert_eq!(
+                repositories::workspaces::data_frames::index_status(&rebased, &path)?,
+                repositories::workspaces::data_frames::IndexStatus::Current,
+                "a rebase onto a branch that left the file alone should keep its index"
+            );
 
             Ok(())
         })
