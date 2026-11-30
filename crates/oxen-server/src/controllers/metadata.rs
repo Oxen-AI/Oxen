@@ -1,8 +1,7 @@
 use crate::errors::OxenHttpError;
-use crate::helpers::{get_repo, get_repo_async};
-use crate::params::{app_data, parse_resource, parse_resource_async, path_param};
+use crate::helpers::get_repo_async;
+use crate::params::{app_data, parse_resource_async, path_param};
 
-use liboxen::core::repo_locks;
 use liboxen::view::StatusMessage;
 use liboxen::view::entries::EMetadataEntry;
 use liboxen::view::entry_metadata::EMetadataEntryResponseView;
@@ -94,38 +93,4 @@ pub async fn file(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpE
     };
 
     Ok(HttpResponse::Ok().json(meta))
-}
-
-/// Update file metadata
-#[utoipa::path(
-    put,
-    path = "/api/repos/{namespace}/{repo_name}/metadata/{resource}",
-    tag = "Metadata",
-    description = "Update metadata for a file version in the version store.",
-    params(
-        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
-        ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
-        ("resource" = String, Path, description = "Path to the file (including version to update)", example = "versions/files/b4/158b417c800c7322d711f1816f5c00e1215b4d7c001c9b6892556d11/data"),
-    ),
-    responses(
-        (status = 200, description = "Metadata updated", body = StatusMessage),
-        (status = 400, description = "Missing version in resource path"),
-        (status = 404, description = "Repository not found")
-    )
-)]
-pub async fn update_metadata(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpError> {
-    let app_data = app_data(&req)?;
-    let namespace = path_param(&req, "namespace")?.to_string();
-    let repo_name = path_param(&req, "repo_name")?.to_string();
-    let repo = get_repo(app_data, &namespace, &repo_name)?;
-    let _write = repo_locks::begin_write(&repo)?;
-    let resource = parse_resource(&req, &repo)?;
-
-    let version_str = resource
-        .version
-        .to_str()
-        .ok_or_else(|| OxenHttpError::BadRequest("Missing resource version".into()))?;
-
-    repositories::entries::update_metadata(&repo, version_str)?;
-    Ok(HttpResponse::Ok().json(StatusMessage::resource_updated()))
 }

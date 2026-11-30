@@ -211,7 +211,6 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::dir::get,
         // Metadata
         crate::controllers::metadata::file,
-        crate::controllers::metadata::update_metadata,
         // Versions
         crate::controllers::versions::metadata,
         crate::controllers::versions::download,
