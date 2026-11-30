@@ -153,10 +153,6 @@ pub async fn list_directory_w_workspace_depth_async(
     .await?
 }
 
-pub fn update_metadata(repo: &LocalRepository, revision: impl AsRef<str>) -> Result<(), OxenError> {
-    core::v_latest::entries::update_metadata(repo, revision)
-}
-
 /// Get the entry for a given path in a commit.
 /// Could be a file or a directory.
 pub fn get_meta_entry(
