@@ -12,6 +12,7 @@ use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectI
 use aws_sdk_s3::{Client, config::Region, primitives::ByteStream};
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use futures::stream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use log;
@@ -31,7 +32,9 @@ use tokio_util::task::AbortOnDropHandle;
 use tracing::{Instrument, Span};
 use url::Url;
 
-use super::version_store::{BoxedByteStream, VersionLocation, VersionStore, VersionUpload};
+use super::version_store::{
+    BoxedByteStream, VersionLocation, VersionStore, VersionStream, VersionUpload,
+};
 use crate::constants::VERSION_FILE_NAME;
 use crate::util::fs::AtomicFile;
 use crate::util::hasher;
@@ -723,7 +726,7 @@ impl VersionStore for S3VersionStore {
 
     /// A version file larger than one ranged part streams from several ranged GETs at once,
     /// holding at most `RANGE_READS_IN_FLIGHT` parts in memory.
-    async fn get_version_stream(&self, hash: &str) -> Result<BoxedByteStream, OxenError> {
+    async fn get_version_stream(&self, hash: &str) -> Result<VersionStream, OxenError> {
         let client = self.client().await;
         let key = self.generate_key(hash);
 
@@ -743,21 +746,34 @@ impl VersionStore for S3VersionStore {
                     .raw_response()
                     .is_some_and(|r| r.status().as_u16() == 416) =>
             {
-                return Ok(Box::new(stream::empty()));
+                return Ok(VersionStream::new(0, Box::new(stream::empty())));
             }
             Err(err) => return Err(object_read_error(hash, &key, err)),
         };
 
-        // `Content-Range` ends in the object's total size, as in `bytes 0-9/1234`.
-        let size = resp
-            .content_range()
-            .and_then(|range| range.rsplit_once('/'))
-            .and_then(|(_, total)| total.parse::<u64>().ok());
-        let Some(size) = size.filter(|&size| size > part_size) else {
-            // The entire file will be returned in the first call (either it's smaller than the part
-            // size or S3 ignored our range request and is returning the whole file)
-            return Ok(Box::new(ByteStreamAdapter { inner: resp.body }));
+        // `Content-Range` ends in the object's total size, as in `bytes 0-9/1234`. Without one, S3
+        // ignored the range and is sending the whole object.
+        let size = match resp.content_range() {
+            Some(range) => range
+                .rsplit_once('/')
+                .and_then(|(_, total)| total.parse::<u64>().ok())
+                .ok_or_else(|| {
+                    OxenError::internal_error(format!(
+                        "S3 sent an unreadable Content-Range for key {key}: {range}"
+                    ))
+                })?,
+            None => resp
+                .content_length()
+                .and_then(|len| u64::try_from(len).ok())
+                .ok_or_else(|| {
+                    OxenError::internal_error(format!("S3 sent no length for key {key}"))
+                })?,
         };
+        if size <= part_size || resp.content_range().is_none() {
+            // The first response holds the whole file.
+            let body = ByteStreamAdapter { inner: resp.body };
+            return Ok(VersionStream::new(size, Box::new(body)));
+        }
 
         // The first part is the response already open and the rest come from ranged GETs, all
         // yielded in order.
@@ -781,15 +797,20 @@ impl VersionStore for S3VersionStore {
             read_range(Arc::clone(&client), bucket.clone(), key.clone(), start, end).boxed()
         });
         // Each part downloads in a task of its own at S3's pace, and dropping the stream aborts
-        // the parts still running. The parts start while the stream is read, after the caller's
-        // span stops being current, so each task carries the span `get_version_stream` ran in.
+        // the parts still running. The first part's response is already open, so its task starts
+        // now: a caller that holds the stream before reading it would otherwise leave that
+        // response unread, and a connection left unread for minutes can be reset. The other parts
+        // start while the stream is read, after the caller's span stops being current, so each
+        // task carries the span `get_version_stream` ran in.
         let span = Span::current();
-        let spawned = iter::once(first_part).chain(other_parts).map(move |part| {
+        let spawn = move |part: BoxFuture<'static, io::Result<Bytes>>| {
             let task = AbortOnDropHandle::new(tasks::spawn(part.instrument(span.clone())));
-            async move { task.await.map_err(io::Error::other)? }
-        });
+            async move { task.await.map_err(io::Error::other)? }.boxed()
+        };
+        let first = spawn(first_part);
+        let spawned = iter::once(first).chain(other_parts.map(spawn));
         let parts = stream::iter(spawned).buffered(RANGE_READS_IN_FLIGHT);
-        Ok(Box::new(parts))
+        Ok(VersionStream::new(size, Box::new(parts)))
     }
 
     async fn get_version_derived_stream(
@@ -1758,13 +1779,9 @@ pub(crate) mod tests {
         let retrieved = store.get_version(&hash).await.unwrap();
         assert!(retrieved.is_empty());
 
-        let streamed: Vec<Bytes> = store
-            .get_version_stream(&hash)
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
+        let stream = store.get_version_stream(&hash).await.unwrap();
+        assert_eq!(stream.size(), 0, "an empty version file has no bytes");
+        let streamed: Vec<Bytes> = stream.try_collect().await.unwrap();
         assert!(
             streamed.concat().is_empty(),
             "an empty version file streams back empty, though S3 refuses any range of it"
@@ -1804,13 +1821,13 @@ pub(crate) mod tests {
             .store_version(&whole_parts_hash, Bytes::from_static(whole_parts))
             .await
             .unwrap();
-        let streamed: Vec<Bytes> = store
-            .get_version_stream(&whole_parts_hash)
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
+        let stream = store.get_version_stream(&whole_parts_hash).await.unwrap();
+        assert_eq!(
+            stream.size(),
+            whole_parts.len() as u64,
+            "a file of several parts gets its size from the first part's Content-Range"
+        );
+        let streamed: Vec<Bytes> = stream.try_collect().await.unwrap();
         assert_eq!(
             streamed.concat(),
             whole_parts,
@@ -1823,13 +1840,13 @@ pub(crate) mod tests {
             .store_version(&under_a_part_hash, Bytes::from_static(under_a_part))
             .await
             .unwrap();
-        let streamed: Vec<Bytes> = store
-            .get_version_stream(&under_a_part_hash)
-            .await
-            .unwrap()
-            .try_collect()
-            .await
-            .unwrap();
+        let stream = store.get_version_stream(&under_a_part_hash).await.unwrap();
+        assert_eq!(
+            stream.size(),
+            under_a_part.len() as u64,
+            "a file smaller than one part gets its size from the first ranged GET"
+        );
+        let streamed: Vec<Bytes> = stream.try_collect().await.unwrap();
         assert_eq!(
             streamed.concat(),
             under_a_part,
