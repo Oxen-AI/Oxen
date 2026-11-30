@@ -12,6 +12,7 @@ use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectI
 use aws_sdk_s3::{Client, config::Region, primitives::ByteStream};
 use aws_smithy_runtime_api::client::orchestrator::HttpResponse;
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use futures::stream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use log;
@@ -796,13 +797,18 @@ impl VersionStore for S3VersionStore {
             read_range(Arc::clone(&client), bucket.clone(), key.clone(), start, end).boxed()
         });
         // Each part downloads in a task of its own at S3's pace, and dropping the stream aborts
-        // the parts still running. The parts start while the stream is read, after the caller's
-        // span stops being current, so each task carries the span `get_version_stream` ran in.
+        // the parts still running. The first part's response is already open, so its task starts
+        // now: a caller that holds the stream before reading it would otherwise leave that
+        // response unread, and a connection left unread for minutes can be reset. The other parts
+        // start while the stream is read, after the caller's span stops being current, so each
+        // task carries the span `get_version_stream` ran in.
         let span = Span::current();
-        let spawned = iter::once(first_part).chain(other_parts).map(move |part| {
+        let spawn = move |part: BoxFuture<'static, io::Result<Bytes>>| {
             let task = AbortOnDropHandle::new(tasks::spawn(part.instrument(span.clone())));
-            async move { task.await.map_err(io::Error::other)? }
-        });
+            async move { task.await.map_err(io::Error::other)? }.boxed()
+        };
+        let first = spawn(first_part);
+        let spawned = iter::once(first).chain(other_parts.map(spawn));
         let parts = stream::iter(spawned).buffered(RANGE_READS_IN_FLIGHT);
         Ok(VersionStream::new(size, Box::new(parts)))
     }
