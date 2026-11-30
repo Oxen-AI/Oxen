@@ -4,9 +4,14 @@ use pyo3::prelude::*;
 
 pub struct PyOxenError(OxenError);
 
+/// The exception's message is the error's, then its hint on a line of its own when it has one.
 impl From<PyOxenError> for PyErr {
     fn from(error: PyOxenError) -> Self {
-        PyValueError::new_err(error.0.to_string())
+        let message = match error.0.hint() {
+            Some(hint) => format!("{}\n{hint}", error.0),
+            None => error.0.to_string(),
+        };
+        PyValueError::new_err(message)
     }
 }
 
