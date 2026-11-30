@@ -1,5 +1,7 @@
 use crate::errors::OxenHttpError;
-use crate::helpers::{create_user_from_options, file_stream_response, get_repo, get_repo_async};
+use crate::helpers::{
+    create_user_from_options, file_stream_response, get_repo, get_repo_async, stored_file_response,
+};
 use crate::params::{
     app_data, parse_resource, parse_resource_async, path_param, query_param, request_relative_path,
 };
@@ -8,12 +10,10 @@ use crate::tasks;
 use actix_multipart::form::text::Text;
 use actix_multipart::form::{FieldReader, Limits, MultipartForm};
 use actix_multipart::{Field, MultipartError};
-use actix_web::http::Method;
 use actix_web::{HttpRequest, HttpResponse, web};
 use bytes::Bytes;
 use futures_util::TryStreamExt as _;
 use futures_util::future::LocalBoxFuture;
-use futures_util::stream;
 use liboxen::core::repo_locks;
 use liboxen::core::staged::get_staged_db_manager;
 use liboxen::error::OxenError;
@@ -199,7 +199,6 @@ pub async fn get(
     let file_hash = entry.hash();
     let hash_str = file_hash.to_string();
     let mime_type = entry.mime_type();
-    let num_bytes = entry.num_bytes();
     let last_commit_id = entry.last_commit_id().to_string();
     let query_params = query.into_inner();
 
@@ -251,24 +250,7 @@ pub async fn get(
 
     log::debug!("did not hit the resize or thumbnail cache");
 
-    // HTTP/1 actix still polls a HEAD response's body to the end and discards it, so streaming
-    // the blob here would read the whole file (a full object download on S3) for nothing. Check
-    // the blob exists instead, so a missing one is the same error GET returns, and answer with
-    // GET's headers over an empty body.
-    if req.method() == Method::HEAD {
-        if !version_store.version_exists(&hash_str).await? {
-            return Err(OxenError::VersionStoreBlobMissing { hash: hash_str }.into());
-        }
-        return Ok(
-            file_stream_response(mime_type, &last_commit_id, Some(num_bytes))
-                .streaming(stream::empty::<Result<Bytes, std::io::Error>>()),
-        );
-    }
-
-    // Stream the file
-    let stream = version_store.get_version_stream(&hash_str).await?;
-
-    Ok(file_stream_response(mime_type, &last_commit_id, Some(num_bytes)).streaming(stream))
+    stored_file_response(&req, version_store.as_ref(), &entry).await
 }
 
 /// Upload files

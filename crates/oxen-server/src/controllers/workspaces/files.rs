@@ -1,5 +1,7 @@
 use crate::errors::OxenHttpError;
-use crate::helpers::{file_stream_response, get_repo, get_repo_async, receive_part_bytes};
+use crate::helpers::{
+    file_stream_response, get_repo, get_repo_async, receive_part_bytes, stored_file_response,
+};
 use crate::params::{app_data, path_param, request_relative_path};
 use crate::tasks;
 
@@ -130,7 +132,6 @@ pub async fn get(
     let file_hash = file_node.hash();
     let hash_str = file_hash.to_string();
     let mime_type = file_node.mime_type();
-    let num_bytes = file_node.num_bytes();
     let last_commit_id = file_node.last_commit_id().to_string();
     let query_params = query.into_inner();
 
@@ -181,10 +182,7 @@ pub async fn get(
 
     log::debug!("did not hit the resize or thumbnail cache");
 
-    // Stream the file
-    let stream = version_store.get_version_stream(&hash_str).await?;
-
-    Ok(file_stream_response(mime_type, &last_commit_id, Some(num_bytes)).streaming(stream))
+    stored_file_response(&req, version_store.as_ref(), &file_node).await
 }
 
 /// Add files to workspace

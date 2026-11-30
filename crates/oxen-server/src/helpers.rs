@@ -5,17 +5,19 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use actix_multipart::Field;
-use actix_web::http::header;
+use actix_web::http::{Method, header};
 use actix_web::web::{Bytes, BytesMut, Payload};
-use actix_web::{HttpResponse, HttpResponseBuilder};
+use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder};
 use bytesize::ByteSize;
 use futures_util::TryStreamExt as _;
 use futures_util::stream::{self, StreamExt as _};
 use liboxen::api::requests::RepoNew;
 use liboxen::constants::{STREAMING_BUF_SIZE, stream_segment_size};
 use liboxen::error::{OxenError, StringError};
+use liboxen::model::merkle_tree::node::FileNode;
 use liboxen::model::{LocalRepository, User};
 use liboxen::repositories;
+use liboxen::storage::VersionStore;
 use liboxen::util;
 use liboxen::util::compression::decompress_gzip_capped;
 use liboxen::view::StatusMessage;
@@ -109,6 +111,32 @@ pub fn file_stream_response(
     response.insert_header(("oxen-revision-id", last_commit_id));
     expose_content_length(&mut response);
     response
+}
+
+/// The response that serves `file`'s stored bytes, or for a HEAD its headers alone.
+pub(crate) async fn stored_file_response(
+    req: &HttpRequest,
+    version_store: &dyn VersionStore,
+    file: &FileNode,
+) -> Result<HttpResponse, OxenHttpError> {
+    let hash = file.hash().to_string();
+    let last_commit_id = file.last_commit_id().to_string();
+    let mut response =
+        file_stream_response(file.mime_type(), &last_commit_id, Some(file.num_bytes()));
+
+    // HTTP/1 actix still polls a HEAD response's body to the end and discards it, so streaming
+    // the blob here would read the whole file (a full object download on S3) for nothing. Check
+    // the blob exists instead, so a missing one is the same error GET returns, and answer with
+    // GET's headers over an empty body.
+    if req.method() == Method::HEAD {
+        if !version_store.version_exists(&hash).await? {
+            return Err(OxenError::VersionStoreBlobMissing { hash }.into());
+        }
+        return Ok(response.streaming(stream::empty::<Result<Bytes, io::Error>>()));
+    }
+
+    let stream = version_store.get_version_stream(&hash).await?;
+    Ok(response.streaming(stream))
 }
 
 /// Interval between newline keep-alive bytes emitted while a long operation runs.
