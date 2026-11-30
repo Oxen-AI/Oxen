@@ -4,8 +4,10 @@
 use std::ffi::CStr;
 use std::sync::{Mutex, PoisonError};
 
-use polars::prelude::{CompatLevel, DataFrame, PlSmallStr, PolarsResult, polars_err};
-use polars_arrow::array::{Array, StructArray, new_empty_array};
+use polars::prelude::{
+    Column, CompatLevel, DataFrame, PlSmallStr, PolarsError, PolarsResult, Series,
+};
+use polars_arrow::array::{StructArray, new_empty_array};
 use polars_arrow::datatypes::{ArrowDataType, Field as ArrowField};
 use polars_arrow::ffi::{ArrowArrayStream, ArrowArrayStreamReader, export_iterator};
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -42,18 +44,35 @@ impl<'a, 'py> FromPyObject<'a, 'py> for PyDataFrame {
                 "expected a polars.DataFrame, got {type_name}"
             )));
         }
-        let capsule = obj.call_method0("__arrow_c_stream__")?;
-        let capsule = capsule.cast::<PyCapsule>()?;
-        let pointer = capsule
-            .pointer_checked(Some(STREAM_CAPSULE_NAME))?
-            .cast::<ArrowArrayStream>();
-        // SAFETY: a capsule named `arrow_array_stream` holds an `ArrowArrayStream`, per the
-        // PyCapsule protocol. Replacing it with an empty one moves the stream out and leaves a null
-        // `release` behind, which tells the capsule's destructor the stream has been consumed.
-        let stream = unsafe { pointer.as_ptr().replace(ArrowArrayStream::empty()) };
-        let df = import(stream).map_err(|err| PyValueError::new_err(err.to_string()))?;
+        // Read column by column: a `polars.DataFrame` rechunks itself in place to export its own
+        // stream, which copies a chunked frame, while a `polars.Series` exports its chunks as they
+        // are.
+        let height = obj.getattr("height")?.extract::<usize>()?;
+        let columns = obj
+            .call_method0("get_columns")?
+            .try_iter()?
+            .map(|series| import_series(&series?))
+            .collect::<PyResult<Vec<_>>>()?;
+        let df = DataFrame::new(height, columns).map_err(to_py_err)?;
         Ok(Self(df))
     }
+}
+
+fn import_series(series: &Bound<'_, PyAny>) -> PyResult<Column> {
+    let capsule = series.call_method0("__arrow_c_stream__")?;
+    let capsule = capsule.cast::<PyCapsule>()?;
+    let pointer = capsule
+        .pointer_checked(Some(STREAM_CAPSULE_NAME))?
+        .cast::<ArrowArrayStream>();
+    // SAFETY: a capsule named `arrow_array_stream` holds an `ArrowArrayStream`, per the PyCapsule
+    // protocol. Replacing it with an empty one moves the stream out and leaves a null `release`
+    // behind, which tells the capsule's destructor the stream has been consumed.
+    let stream = unsafe { pointer.as_ptr().replace(ArrowArrayStream::empty()) };
+    import(stream).map(Column::from).map_err(to_py_err)
+}
+
+fn to_py_err(err: PolarsError) -> PyErr {
+    PyValueError::new_err(err.to_string())
 }
 
 fn polars_data_frame_class(py: Python<'_>) -> PyResult<&Bound<'_, PyType>> {
@@ -110,26 +129,18 @@ fn export(mut df: DataFrame) -> ArrowArrayStream {
     )
 }
 
-/// Reads a stream of struct arrays into one frame, each field a column.
-fn import(stream: ArrowArrayStream) -> PolarsResult<DataFrame> {
+/// Reads a column's stream into a series with one chunk per array.
+fn import(stream: ArrowArrayStream) -> PolarsResult<Series> {
     // SAFETY: `stream` came from a PyCapsule named `arrow_array_stream`, whose producer promises a
     // valid Arrow C stream.
     let mut reader = unsafe { ArrowArrayStreamReader::try_new(Box::new(stream))? };
-    let mut df = into_data_frame(new_empty_array(reader.field().dtype().clone()))?;
+    let mut chunks = Vec::new();
     // SAFETY: as above, the producer promises arrays that follow the Arrow C data interface.
     while let Some(array) = unsafe { reader.next() } {
-        df.vstack_mut_owned(into_data_frame(array?)?)?;
+        chunks.push(array?);
     }
-    Ok(df)
-}
-
-fn into_data_frame(array: Box<dyn Array>) -> PolarsResult<DataFrame> {
-    let array = array
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .cloned()
-        .ok_or_else(
-            || polars_err!(ComputeError: "an Arrow stream of a data frame must hold struct arrays"),
-        )?;
-    DataFrame::try_from(array)
+    if chunks.is_empty() {
+        chunks.push(new_empty_array(reader.field().dtype().clone()));
+    }
+    Series::try_from((reader.field(), chunks))
 }
