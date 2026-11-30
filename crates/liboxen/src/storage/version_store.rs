@@ -259,6 +259,19 @@ pub(crate) fn parse_version_hash(hash: &str) -> Result<MerkleHash, OxenError> {
         .map_err(|_| OxenError::InvalidVersionHash(hash.into()))
 }
 
+/// Whether a store's listing may hand `entry` back, which it may not when `entry` is not a
+/// version file's hash. Warns about each entry it turns down.
+pub(crate) fn is_listable_version_hash(entry: &str) -> bool {
+    if parse_version_hash(entry).is_err() {
+        tracing::warn!(
+            oxen.version_store_entry = %entry,
+            "Version store has an entry that is not a version file's hash"
+        );
+        return false;
+    }
+    true
+}
+
 /// Trait defining operations for version file storage backends
 ///
 /// Every method taking a `hash: &str` answers [`OxenError::InvalidVersionHash`] for a string

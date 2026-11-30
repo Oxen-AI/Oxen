@@ -1,6 +1,6 @@
 use crate::error::OxenError;
 use crate::model::MerkleHash;
-use crate::storage::version_store::parse_version_hash;
+use crate::storage::version_store::{is_listable_version_hash, parse_version_hash};
 use crate::tasks;
 use async_trait::async_trait;
 use aws_config::BehaviorVersion;
@@ -1104,13 +1104,7 @@ impl VersionStore for S3VersionStore {
                         .and_then(|p| p.strip_prefix(&base))
                         .and_then(|s| s.strip_suffix('/'))
                     {
-                        // A prefix whose name is not a version file hash holds no version file,
-                        // and handing it back would give a caller a hash the store itself refuses.
-                        if parse_version_hash(hash).is_err() {
-                            tracing::warn!(
-                                oxen.entry_name = %hash,
-                                "Version store has a prefix that is not a version file's hash"
-                            );
+                        if !is_listable_version_hash(hash) {
                             continue;
                         }
                         hashes.push(hash.to_string());

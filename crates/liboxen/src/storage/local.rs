@@ -10,7 +10,7 @@ use crate::error::OxenError;
 use crate::model::MerkleHash;
 use crate::storage::version_store::{
     BoxedByteStream, LocalFilePath, VersionLocation, VersionStore, VersionStream, VersionUpload,
-    parse_version_hash,
+    is_listable_version_hash, parse_version_hash,
 };
 use crate::tasks;
 use crate::util::fs::{AtomicFile, AtomicFileBatch, AtomicPartsFile};
@@ -415,13 +415,7 @@ impl VersionStore for LocalVersionStore {
                         top_name.to_string_lossy(),
                         sub_name.to_string_lossy()
                     );
-                    // A directory whose name is not a version file hash holds no version file,
-                    // and handing it back would give a caller a hash the store itself refuses.
-                    if parse_version_hash(&hash).is_err() {
-                        tracing::warn!(
-                            oxen.entry_name = %hash,
-                            "Version store has a directory that is not a version file's hash"
-                        );
+                    if !is_listable_version_hash(&hash) {
                         continue;
                     }
                     versions.push(hash);
