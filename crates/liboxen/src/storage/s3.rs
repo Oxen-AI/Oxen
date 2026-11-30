@@ -1104,6 +1104,15 @@ impl VersionStore for S3VersionStore {
                         .and_then(|p| p.strip_prefix(&base))
                         .and_then(|s| s.strip_suffix('/'))
                     {
+                        // A prefix whose name is not a version file hash holds no version file,
+                        // and handing it back would give a caller a hash the store itself refuses.
+                        if parse_version_hash(hash).is_err() {
+                            tracing::warn!(
+                                oxen.entry_name = %hash,
+                                "Version store has a prefix that is not a version file's hash"
+                            );
+                            continue;
+                        }
                         hashes.push(hash.to_string());
                     }
                 }
@@ -2510,6 +2519,19 @@ pub(crate) mod tests {
             .store_version(&hash_b, Bytes::from_static(b"b data"))
             .await
             .unwrap();
+
+        // A prefix that is not a version file hash is left out, so every string the store hands
+        // back is one its own methods take.
+        store
+            .client()
+            .await
+            .put_object()
+            .bucket(&store.bucket)
+            .key(format!("{}/not-a-hash/VERSION", store.prefix))
+            .body(ByteStream::from_static(b"stray"))
+            .send()
+            .await
+            .expect("the stray prefix should be written");
 
         let mut expected = vec![hash_a, hash_b, hash_c];
         expected.sort();
