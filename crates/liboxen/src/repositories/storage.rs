@@ -184,8 +184,9 @@ async fn copy_missing(
     // Finish every copy before returning an error, so no upload is dropped part-way.
     stream::iter(missing)
         .map(|hash| async move {
-            let size = source.get_version_size(&hash).await?;
-            let reader = StreamReader::new(source.get_version_stream(&hash).await?);
+            let stream = source.get_version_stream(&hash).await?;
+            let size = stream.size();
+            let reader = StreamReader::new(stream);
             target
                 .store_version_from_reader(&hash, Box::new(reader), size)
                 .await
