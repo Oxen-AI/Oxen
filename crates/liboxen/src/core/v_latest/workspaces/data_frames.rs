@@ -9,21 +9,13 @@ use crate::core::db::data_frames::df_db;
 use crate::core::db::data_frames::df_db::{with_db_closed, with_df_db_manager};
 use crate::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
 use crate::core::staged::get_staged_db_manager;
-use crate::core::staged::staged_db_manager::StagedDBManager;
-use crate::core::v_latest::workspaces::files::{
-    add, current_committed_file, refuse_destination, refuse_destination_under_file,
-};
+use crate::core::v_latest::workspaces::files::current_committed_file;
 use crate::repositories::workspaces::data_frames::duckdb_path_in_dir;
 use crate::repositories::workspaces::{
     list_dirs as list_workspace_dirs, read_config as read_workspace_config,
 };
 use crate::tasks;
-use parking_lot::Mutex;
-use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
-use std::ops::ControlFlow;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime};
 use tempfile::{NamedTempFile, TempPath};
 
 use crate::model::merkle_tree::node::{
@@ -515,139 +507,6 @@ pub async fn reindex_preserving_rows(workspace: &Workspace, path: &Path) -> Resu
     }
 
     Ok(())
-}
-
-/// Moves the workspace's version of the data frame at `path` (its staged entry and index, so its
-/// edits) to `new_path`, both relative to the workspace, and returns `new_path` normalized. `path`
-/// is left as the commit has it, unlike a [`super::files::mv`]. Refuses either path if it leaves the
-/// workspace or is empty, and a destination the commit already has.
-pub async fn rename(
-    workspace: &Workspace,
-    path: &Path,
-    new_path: &Path,
-) -> Result<PathBuf, OxenError> {
-    let path = util::fs::validate_and_normalize_path(path)?;
-    let new_path = util::fs::validate_and_normalize_path(new_path)?;
-
-    let progress = {
-        let workspace = workspace.clone();
-        let path = path.clone();
-        let new_path = new_path.clone();
-        tasks::spawn_blocking(move || -> Result<ControlFlow<PathBuf, _>, OxenError> {
-            let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-            let staged_entry = staged_db_manager.read_from_staged_db(&path)?;
-            // Renaming it would restore content the workspace already deleted, as a file `mv`
-            // also refuses.
-            if staged_entry
-                .as_ref()
-                .is_some_and(|entry| entry.status == StagedEntryStatus::Removed)
-            {
-                return Err(OxenError::PathStagedForRemoval(path.into()));
-            }
-            refuse_destination_under_file(&workspace, &new_path, |p| {
-                staged_db_manager.read_from_staged_db(p)
-            })?;
-            refuse_destination(&workspace, &new_path, |p| staged_db_manager.exists(p))?;
-
-            move_index(&workspace, &path, &new_path)?;
-
-            if let Some(staged_entry) = staged_entry {
-                return move_staged_entry(
-                    &workspace,
-                    &staged_db_manager,
-                    staged_entry,
-                    &path,
-                    &new_path,
-                )
-                .map(ControlFlow::Break);
-            }
-
-            // The version to export to the new path, with the mtime its merkle record carries
-            let existing_version = repositories::tree::get_file_by_path(
-                &workspace.base_repo,
-                &workspace.commit,
-                &path,
-            )?
-            .map(|file_node| {
-                let mtime = SystemTime::UNIX_EPOCH
-                    + Duration::from_secs(file_node.last_modified_seconds() as u64)
-                    + Duration::from_nanos(file_node.last_modified_nanoseconds() as u64);
-                (file_node.hash().to_string(), mtime)
-            });
-
-            Ok(ControlFlow::Continue(existing_version))
-        })
-        .await??
-    };
-    let existing_version = match progress {
-        ControlFlow::Break(relative_path) => return Ok(relative_path),
-        ControlFlow::Continue(existing_version) => existing_version,
-    };
-
-    let workspace_file_path = workspace.workspace_repo.path.join(&new_path);
-
-    if let Some((hash, mtime)) = &existing_version {
-        workspace
-            .base_repo
-            .version_store()
-            .copy_version_to_path(hash, &workspace_file_path, *mtime)
-            .await?;
-    }
-
-    add(workspace, &workspace_file_path).await?;
-
-    let workspace = workspace.clone();
-    tasks::spawn_blocking(move || {
-        // Read the staged entry again after adding
-        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-        let staged_entry = staged_db_manager.read_from_staged_db(&new_path)?;
-        log::debug!("rename: staged_entry after add: {staged_entry:?}");
-
-        let staged_entry = staged_entry.ok_or_else(|| {
-            OxenError::basic_str(format!("rename: staged entry not found: {path:?}"))
-        })?;
-        move_staged_entry(
-            &workspace,
-            &staged_db_manager,
-            staged_entry,
-            &path,
-            &new_path,
-        )
-    })
-    .await?
-}
-
-/// Stages `staged_entry` as added at `new_path` in place of `path`, returning `new_path` relative
-/// to the workspace.
-fn move_staged_entry(
-    workspace: &Workspace,
-    staged_db_manager: &StagedDBManager,
-    mut staged_entry: StagedMerkleTreeNode,
-    path: &Path,
-    new_path: &Path,
-) -> Result<PathBuf, OxenError> {
-    // Update the file name in the staged entry
-    if let EMerkleTreeNode::File(file) = &mut staged_entry.node.node {
-        file.set_name(&new_path.to_string_lossy());
-    }
-
-    // Set status to Added since we're moving to a new location
-    staged_entry.status = StagedEntryStatus::Added;
-
-    // Get the file node from the staged entry
-    let file_node = staged_entry.node.file()?;
-
-    // Add the file node at the new path using staged_db_manager
-    staged_db_manager.upsert_file_node(new_path, staged_entry.status, &file_node)?;
-
-    // Delete the old path entry
-    staged_db_manager.delete_entry(path)?;
-
-    // Add parent directories for the new path
-    let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
-    staged_db_manager.add_parent_directories(new_path, &seen_dirs)?;
-
-    util::fs::path_relative_to_dir(new_path, &workspace.workspace_repo.path)
 }
 
 /// Move the DuckDB index of the data frame at `path` to `new_path`'s index location. Returns false,

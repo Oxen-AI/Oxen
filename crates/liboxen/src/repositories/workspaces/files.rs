@@ -762,8 +762,8 @@ mod tests {
                 &["data", "data/new.txt", "data/fresh"],
             );
 
-            // A directory move onto an existing or staged path, into itself, outside the
-            // workspace, or from a missing source is refused and stages nothing.
+            // A move onto an existing or staged path, into itself, outside the workspace, or from
+            // a missing source is refused and stages nothing.
             let workspace = repositories::workspaces::create(&repo, &commit, "refused", true)?;
             stage_new_file(&workspace, "staged/z.txt").await?;
             let result =
@@ -778,6 +778,16 @@ mod tests {
                 matches!(result, Err(OxenError::DestinationAlreadyStaged(_))),
                 "moving onto a staged path should be refused, got {result:?}"
             );
+            let result = workspaces::files::mv(
+                &workspace,
+                Path::new("data/a.txt"),
+                Path::new("staged/z.txt"),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(OxenError::DestinationAlreadyStaged(_))),
+                "moving a file onto a staged file should be refused, got {result:?}"
+            );
             for (source, dest) in [
                 ("data", "data"),
                 ("data", "data/sub/inner"),
@@ -790,12 +800,16 @@ mod tests {
                     "moving {source} into {dest} should be refused, got {result:?}"
                 );
             }
-            for (source, dest) in [("data", "../outside"), ("../data", "elsewhere")] {
-                let result =
-                    workspaces::files::mv(&workspace, Path::new(source), Path::new(dest)).await;
+            let absolute = workspace.workspace_repo.path.join("../absolute.txt");
+            for (source, dest) in [
+                (Path::new("data"), Path::new("../outside")),
+                (Path::new("../data"), Path::new("elsewhere")),
+                (Path::new("data/a.txt"), absolute.as_path()),
+            ] {
+                let result = workspaces::files::mv(&workspace, source, dest).await;
                 assert!(
                     matches!(result, Err(OxenError::PathOutsideWorkingTree { .. })),
-                    "moving {source} to {dest} should be refused, got {result:?}"
+                    "moving {source:?} to {dest:?} should be refused, got {result:?}"
                 );
             }
             let result =
@@ -817,52 +831,15 @@ mod tests {
                     "moving {source} to {dest} should be refused, got {result:?}"
                 );
             }
-            let result = repositories::workspaces::data_frames::rename(
-                &workspace,
-                Path::new("table.csv"),
-                Path::new("other.txt/table.csv"),
-            )
-            .await;
-            assert!(
-                matches!(result, Err(OxenError::NotADirectory(_))),
-                "renaming a data frame beneath a file should be refused, got {result:?}"
-            );
-            // A rename with either path outside the workspace is refused and writes nothing.
-            let absolute = workspace.workspace_repo.path.join("../absolute.csv");
-            for (source, dest) in [
-                (Path::new("table.csv"), Path::new("../outside.csv")),
-                (Path::new("table.csv"), absolute.as_path()),
-                (Path::new("../table.csv"), Path::new("elsewhere.csv")),
-            ] {
-                let result =
-                    repositories::workspaces::data_frames::rename(&workspace, source, dest).await;
-                let written = workspace.workspace_repo.path.join(dest);
-                assert!(!written.exists(), "a refused rename wrote {written:?}");
-                assert!(
-                    matches!(result, Err(OxenError::PathOutsideWorkingTree { .. })),
-                    "renaming {source:?} to {dest:?} should be refused, got {result:?}"
-                );
-            }
             assert_eq!(staged_status(&workspace, "data/a.txt"), None);
             assert_eq!(staged_status(&workspace, "other.txt"), None);
             assert_eq!(
                 staged_status(&workspace, "staged/z.txt"),
                 Some(StagedEntryStatus::Added)
             );
-            // A data frame the workspace never indexed renames too.
-            repositories::workspaces::data_frames::rename(
-                &workspace,
-                Path::new("table.csv"),
-                Path::new("renamed.csv"),
-            )
-            .await?;
-            assert_eq!(
-                staged_status(&workspace, "renamed.csv"),
-                Some(StagedEntryStatus::Added)
-            );
 
-            // Moving or renaming a file the workspace removed would restore its content at the new
-            // path, so the file move and the data frame rename both refuse it.
+            // Moving a file the workspace removed would restore its content at the new path, so the
+            // move refuses it.
             let workspace = repositories::workspaces::create(&repo, &commit, "removed", true)?;
             workspaces::files::rm(&workspace, &[PathBuf::from("other.txt")]).await?;
             let result =
@@ -888,22 +865,6 @@ mod tests {
                     "moving {source} onto the removed other.txt, got {result:?}"
                 );
             }
-            workspaces::files::rm(&workspace, &[PathBuf::from("table.csv")]).await?;
-            let result = repositories::workspaces::data_frames::rename(
-                &workspace,
-                Path::new("table.csv"),
-                Path::new("moved.csv"),
-            )
-            .await;
-            assert!(
-                matches!(result, Err(OxenError::PathStagedForRemoval(_))),
-                "{result:?}"
-            );
-            assert_eq!(staged_status(&workspace, "moved.csv"), None);
-            assert_eq!(
-                staged_status(&workspace, "table.csv"),
-                Some(StagedEntryStatus::Removed)
-            );
 
             // A chained rename: the second move's source is staged but absent from the base
             // commit, so it is unstaged outright rather than staged for removal, and only the
@@ -929,29 +890,6 @@ mod tests {
                 "the intermediate path was never committed, so it is unstaged rather than \
                  staged for removal"
             );
-
-            // Renaming a data frame onto one staged in the workspace is refused, so the staged one
-            // keeps its rows.
-            let workspace = repositories::workspaces::create(&repo, &commit, "df-onto", true)?;
-            let staged_csv = workspace.workspace_repo.path.join("staged.csv");
-            fs::write_to_path(&staged_csv, "x,y\n3,4\n")?;
-            workspaces::files::add(&workspace, &staged_csv).await?;
-            repositories::workspaces::data_frames::index(&repo, &workspace, "table.csv").await?;
-            let result = repositories::workspaces::data_frames::rename(
-                &workspace,
-                Path::new("table.csv"),
-                Path::new("staged.csv"),
-            )
-            .await;
-            assert!(
-                matches!(result, Err(OxenError::DestinationAlreadyStaged(_))),
-                "{result:?}"
-            );
-            assert_eq!(
-                staged_status(&workspace, "staged.csv"),
-                Some(StagedEntryStatus::Added)
-            );
-            assert_eq!(staged_status(&workspace, "table.csv"), None);
 
             // A path that exists only in the workspace is unstaged, and only a path with nothing
             // at it fails.

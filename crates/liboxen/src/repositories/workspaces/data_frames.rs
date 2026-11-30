@@ -171,8 +171,6 @@ pub async fn reindex_preserving_rows(workspace: &Workspace, path: &Path) -> Resu
     core::v_latest::workspaces::data_frames::reindex_preserving_rows(workspace, path).await
 }
 
-pub use crate::core::v_latest::workspaces::data_frames::rename;
-
 pub fn unindex(workspace: &Workspace, path: impl AsRef<Path>) -> Result<(), DataFrameError> {
     let path = path.as_ref();
     let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);

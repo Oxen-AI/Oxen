@@ -1613,7 +1613,7 @@ fn replace_destination(
 /// `is_staged` says the workspace stages something there. The commit comes first because unstaging
 /// can't free a committed path, so only a destination that is merely staged gets the answer to
 /// unstage it.
-pub(super) fn refuse_destination(
+fn refuse_destination(
     workspace: &Workspace,
     new_path: &Path,
     is_staged: impl FnOnce(&Path) -> Result<bool, OxenError>,
@@ -1633,7 +1633,7 @@ pub(super) fn refuse_destination(
 
 /// Refuse a destination beneath a file: one the workspace stages, or one in the base commit that
 /// the workspace stages nothing over. `staged` reads the workspace's staged entry at a path.
-pub(super) fn refuse_destination_under_file(
+fn refuse_destination_under_file(
     workspace: &Workspace,
     new_path: &Path,
     staged: impl Fn(&Path) -> Result<Option<StagedMerkleTreeNode>, OxenError>,

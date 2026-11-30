@@ -198,41 +198,11 @@ pub async fn restore(
     Ok(())
 }
 
-pub async fn rename_data_frame(
-    remote_repo: &RemoteRepository,
-    workspace_id: impl AsRef<str>,
-    path: impl AsRef<Path>,
-    new_path: impl AsRef<Path>,
-) -> Result<StatusMessage, OxenError> {
-    let workspace_id = workspace_id.as_ref();
-    let path = path.as_ref();
-    let file_path_str = path.to_string_lossy();
-
-    let uri = format!("/workspaces/{workspace_id}/data_frames/rename/{file_path_str}");
-    let url = api::endpoint::url_from_repo(remote_repo, &uri)?;
-    let params = serde_json::to_string(&serde_json::json!({
-        "new_path": new_path.as_ref().to_string_lossy()
-    }))?;
-
-    let client = client::new_for_url(&url)?;
-    let res = client.put(&url).body(params).send().await?;
-    let body = client::parse_json_body(&url, res).await?;
-    let response: Result<StatusMessage, serde_json::Error> = serde_json::from_str(&body);
-    match response {
-        Ok(response) => Ok(response),
-        Err(err) => {
-            let err =
-                format!("api::workspaces::put error parsing from {url}\n\nErr {err:?} \n\n{body}");
-            Err(OxenError::basic_str(err))
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::rows;
     use crate::api::client::branches::create_from_branch;
-    use crate::api::client::{data_frames, workspaces};
+    use crate::api::client::{data_frames, entries, workspaces};
     use crate::util::fs;
 
     use std::path::{Path, PathBuf};
@@ -247,7 +217,7 @@ mod tests {
     use crate::repositories;
     use crate::test;
 
-    use super::{download, get, index, list, rename_data_frame, restore, unindex};
+    use super::{download, get, index, list, restore, unindex};
 
     fn commit_body(message: &str) -> NewCommitBody {
         NewCommitBody {
@@ -407,23 +377,24 @@ mod tests {
                 "restore discards the staged edits"
             );
 
-            // Rename a data frame, with and without a staged row, each on its own branch
+            // Move a data frame, with and without a staged row, each on its own branch. The move
+            // carries the staged edits, and the commit drops the original path.
             let og_height = committed_height(&remote_repo, DEFAULT_BRANCH_NAME, &path).await?;
             for (branch_name, new_path, add_row) in [
                 (
-                    "rename",
+                    "mv",
                     PathBuf::from("new/dir/bounding_box_renamed.csv"),
                     false,
                 ),
                 (
-                    "edit-rename",
+                    "edit-mv",
                     Path::new("annotations")
                         .join("train")
                         .join("bounding_box_edited.csv"),
                     true,
                 ),
                 (
-                    "edit-rename-new-dir",
+                    "edit-mv-new-dir",
                     Path::new("annotations")
                         .join("train")
                         .join("nonexistent_folder")
@@ -443,7 +414,8 @@ mod tests {
                     )
                     .await?;
                 }
-                let res = rename_data_frame(&remote_repo, branch_name, &path, &new_path).await?;
+                let res =
+                    workspaces::files::mv(&remote_repo, branch_name, &path, &new_path).await?;
                 assert_eq!(res.status, "success");
                 workspaces::commit(
                     &remote_repo,
@@ -459,10 +431,11 @@ mod tests {
                     expected,
                     "{branch_name}"
                 );
-                assert_eq!(
-                    committed_height(&remote_repo, branch_name, &path).await?,
-                    og_height,
-                    "{branch_name}"
+                assert!(
+                    entries::get_entry(&remote_repo, &path, branch_name)
+                        .await?
+                        .is_none(),
+                    "{branch_name}: the moved data frame is gone from {path:?}"
                 );
             }
 
@@ -491,7 +464,8 @@ mod tests {
                 index(&remote_repo, "binary", binary_name).await?.status,
                 "success"
             );
-            let result = rename_data_frame(&remote_repo, "binary", binary_name, prompts_path).await;
+            let result =
+                workspaces::files::mv(&remote_repo, "binary", binary_name, prompts_path).await;
             assert!(
                 matches!(
                     result,
@@ -500,7 +474,7 @@ mod tests {
                         ..
                     })
                 ),
-                "renaming onto the committed {prompts_path:?} is a conflict, got {result:?}"
+                "moving onto the committed {prompts_path:?} is a conflict, got {result:?}"
             );
 
             // Unstaging an edited data frame discards its edits, one path at a time or several,
