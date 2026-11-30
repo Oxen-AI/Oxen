@@ -1236,33 +1236,44 @@ pub use crate::core::v_latest::diff::diff_entries;
 
 pub use crate::core::v_latest::diff::list_changed_dirs;
 
-pub fn cache_tabular_diff(
+/// Record `diff` under `compare_id`, with the commits of the two entries it compares, off the async
+/// worker.
+pub async fn cache_tabular_diff(
     repo: &LocalRepository,
     compare_id: &str,
     commit_entry_1: CommitEntry,
     commit_entry_2: CommitEntry,
     diff: &TabularDiff,
 ) -> Result<(), OxenError> {
-    write_diff_commit_ids(
-        repo,
-        compare_id,
-        &Some(commit_entry_1),
-        &Some(commit_entry_2),
-    )?;
-    write_diff_df_cache(repo, compare_id, diff)?;
-    write_diff_dupes(repo, compare_id, &diff.summary.dupes)?;
-
-    Ok(())
+    let repo = repo.clone();
+    let compare_id = compare_id.to_string();
+    // A data frame's columns are reference counted, so this clone copies no rows.
+    let contents = diff.contents.clone();
+    let dupes = diff.summary.dupes.clone();
+    tasks::spawn_blocking(move || {
+        write_diff_commit_ids(
+            &repo,
+            &compare_id,
+            &Some(commit_entry_1),
+            &Some(commit_entry_2),
+        )?;
+        write_diff_df_cache(&repo, &compare_id, contents)?;
+        write_diff_dupes(&repo, &compare_id, &dupes)
+    })
+    .await?
 }
 
-pub fn delete_df_diff(repo: &LocalRepository, compare_id: &str) -> Result<(), OxenError> {
+/// Remove the diff cached under `compare_id`, if there is one, off the async worker.
+pub async fn delete_df_diff(repo: &LocalRepository, compare_id: &str) -> Result<(), OxenError> {
     let compare_dir = get_diff_dir(repo, compare_id);
-
-    if compare_dir.exists() {
-        log::debug!("delete_df_compare() found compare_dir, deleting: {compare_dir:?}");
-        std::fs::remove_dir_all(&compare_dir)?;
-    }
-    Ok(())
+    tasks::spawn_blocking(move || {
+        if compare_dir.exists() {
+            log::debug!("delete_df_compare() found compare_dir, deleting: {compare_dir:?}");
+            std::fs::remove_dir_all(&compare_dir)?;
+        }
+        Ok(())
+    })
+    .await?
 }
 
 fn write_diff_dupes(
@@ -1284,7 +1295,21 @@ pub async fn get_cached_diff(
     compare_entry_2: Option<CommitEntry>,
 ) -> Result<Option<DiffResult>, OxenError> {
     // Check if commits have changed since LEFT and RIGHT files were last cached
-    let (cached_left_id, cached_right_id) = get_diff_commit_ids(repo, compare_id)?;
+    let (cached_left_id, cached_right_id, dupes) = {
+        let repo = repo.clone();
+        let compare_id = compare_id.to_string();
+        tasks::spawn_blocking(move || -> Result<_, OxenError> {
+            let (left_id, right_id) = get_diff_commit_ids(&repo, &compare_id)?;
+            // Read only for a diff whose commits are both recorded, the only one served from here.
+            let dupes = if left_id.is_some() && right_id.is_some() {
+                read_dupes(&repo, &compare_id)?
+            } else {
+                TabularDiffDupes::empty()
+            };
+            Ok((left_id, right_id, dupes))
+        })
+        .await??
+    };
 
     // If commits cache files do not exist or have changed since last hash (via branch name) then return None to recompute
     if cached_left_id.is_none() || cached_right_id.is_none() {
@@ -1341,7 +1366,7 @@ pub async fn get_cached_diff(
             row_counts: row_mods,
             col_changes: schema_diff,
         },
-        dupes: read_dupes(repo, compare_id)?,
+        dupes,
     };
 
     let diff_results = TabularDiff {
@@ -1374,14 +1399,12 @@ pub use crate::core::v_latest::diff::list_diff_entries;
 fn write_diff_df_cache(
     repo: &LocalRepository,
     compare_id: &str,
-    diff: &TabularDiff,
+    mut df: DataFrame,
 ) -> Result<(), OxenError> {
     let compare_dir = get_diff_dir(repo, compare_id);
     if !compare_dir.exists() {
         util::fs::create_dir_all(&compare_dir)?;
     }
-    // TODO: Expensive clone
-    let mut df = diff.contents.clone();
 
     log::debug!("getting diff cache path");
     let diff_path = get_diff_cache_path(repo, compare_id);
