@@ -1147,72 +1147,100 @@ async fn add_file_on_base(workspace: &Workspace, path: &Path) -> Result<(), Oxen
         let workspace = workspace.clone();
         tasks::spawn_blocking(move || StagingBase::read(&workspace)).await??
     };
-    let workspace = base.workspace();
-    let (base_repo, workspace_repo) = (&workspace.base_repo, &workspace.workspace_repo);
-    let version_store = base_repo.version_store();
-    let relative_path = util::fs::path_relative_to_dir(path, &workspace_repo.path)?;
-    let parent_path = relative_path.parent().unwrap_or(Path::new(""));
-    let maybe_dir_node =
-        repositories::tree::get_dir_with_children(base_repo, &workspace.commit, parent_path, None)?;
-
-    // Skip if it's not a file
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let full_path = workspace_repo.path.join(&relative_path);
-    if !full_path.is_file() {
-        log::debug!("is not a file - skipping add on {full_path:?}");
+    let Some(prepared) = PreparedAdd::prepare(&base, path).await? else {
         return Ok(());
+    };
+    tasks::spawn_blocking(move || base.stage(|| prepared.stage(base.workspace()))).await?
+}
+
+/// What staging the file at `path` in a workspace writes to its staged db, read against a base
+/// commit. [`PreparedAdd::prepare`] stores the file's version and writes nothing staged, so the
+/// caller decides when to publish it, with [`PreparedAdd::stage`] inside [`StagingBase::stage`].
+pub(crate) struct PreparedAdd {
+    file_status: core::v_latest::add::FileStatus,
+    path: PathBuf,
+    conflicts: HashSet<PathBuf>,
+}
+
+impl PreparedAdd {
+    /// Reads what staging the file at `path` needs on `base`'s commit and stores its version.
+    /// `None` when there is no file at `path`.
+    pub(crate) async fn prepare(
+        base: &StagingBase,
+        path: &Path,
+    ) -> Result<Option<Self>, OxenError> {
+        let workspace = base.workspace();
+        let (base_repo, workspace_repo) = (&workspace.base_repo, &workspace.workspace_repo);
+        let version_store = base_repo.version_store();
+        let relative_path = util::fs::path_relative_to_dir(path, &workspace_repo.path)?;
+        let parent_path = relative_path.parent().unwrap_or(Path::new(""));
+        let maybe_dir_node = repositories::tree::get_dir_with_children(
+            base_repo,
+            &workspace.commit,
+            parent_path,
+            None,
+        )?;
+
+        // Skip if it's not a file
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        let full_path = workspace_repo.path.join(&relative_path);
+        if !full_path.is_file() {
+            log::debug!("is not a file - skipping add on {full_path:?}");
+            return Ok(None);
+        }
+
+        // See if this is a new file or a modified file
+        let mut file_status = core::v_latest::add::determine_file_status(
+            base_repo,
+            &maybe_dir_node,
+            &file_name,
+            &full_path,
+        )
+        .await?;
+
+        // Store the file in the version store using the hash as the key. A file the commit has at this
+        // path is stored only when the store has lost the commit's copy.
+        let hash_str = file_status.hash.to_string();
+        if file_status.status != StagedEntryStatus::Unmodified
+            || !version_store.version_exists(&hash_str).await?
+        {
+            let file = tokio::fs::File::open(&full_path).await?;
+            let size = file.metadata().await?.len();
+            let reader = tokio::io::BufReader::new(file);
+            version_store
+                .store_version_from_reader(&hash_str, Box::new(reader), size)
+                .await?;
+        }
+        let conflicts: HashSet<PathBuf> = repositories::merge::list_conflicts(workspace_repo)?
+            .into_iter()
+            .map(|conflict| conflict.merge_entry.path)
+            .collect();
+
+        let staged_db_manager = get_staged_db_manager(workspace_repo)?;
+        if let Some(metadata) =
+            core::v_latest::add::staged_file_metadata(&staged_db_manager, &relative_path)?
+        {
+            file_status.previous_metadata = Some(metadata);
+        }
+
+        Ok(Some(Self {
+            file_status,
+            path: path.to_path_buf(),
+            conflicts,
+        }))
     }
 
-    // See if this is a new file or a modified file
-    let mut file_status = core::v_latest::add::determine_file_status(
-        base_repo,
-        &maybe_dir_node,
-        &file_name,
-        &full_path,
-    )
-    .await?;
-
-    // Store the file in the version store using the hash as the key. A file the commit has at this
-    // path is stored only when the store has lost the commit's copy.
-    let hash_str = file_status.hash.to_string();
-    if file_status.status != StagedEntryStatus::Unmodified
-        || !version_store.version_exists(&hash_str).await?
-    {
-        let file = tokio::fs::File::open(&full_path).await?;
-        let size = file.metadata().await?.len();
-        let reader = tokio::io::BufReader::new(file);
-        version_store
-            .store_version_from_reader(&hash_str, Box::new(reader), size)
-            .await?;
+    /// Writes the file's staged entry. Call it inside [`StagingBase::stage`] of the base it was
+    /// prepared against.
+    pub(crate) fn stage(&self, workspace: &Workspace) -> Result<(), OxenError> {
+        process_add_file_with_staged_db_manager(
+            workspace,
+            &self.file_status,
+            &self.path,
+            &Arc::new(Mutex::new(HashSet::new())),
+            &self.conflicts,
+        )
     }
-    let conflicts: HashSet<PathBuf> = repositories::merge::list_conflicts(workspace_repo)?
-        .into_iter()
-        .map(|conflict| conflict.merge_entry.path)
-        .collect();
-
-    let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
-
-    // One handle for the read and the write below, so the staged db isn't reopened per file.
-    let staged_db_manager = get_staged_db_manager(workspace_repo)?;
-    if let Some(metadata) =
-        core::v_latest::add::staged_file_metadata(&staged_db_manager, &relative_path)?
-    {
-        file_status.previous_metadata = Some(metadata);
-    }
-
-    let (base, path) = (base.clone(), path.to_path_buf());
-    tasks::spawn_blocking(move || {
-        base.stage(|| {
-            process_add_file_with_staged_db_manager(
-                base.workspace(),
-                &file_status,
-                &path,
-                &seen_dirs,
-                &conflicts,
-            )
-        })
-    })
-    .await?
 }
 
 fn p_rm(workspace: &Workspace, path: &Path) -> Result<Vec<ErrorFileInfo>, OxenError> {

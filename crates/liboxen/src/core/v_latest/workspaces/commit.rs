@@ -286,8 +286,11 @@ pub async fn rebase(workspace: &Workspace, branch_name: &str) -> Result<Workspac
     tasks::spawn_blocking(move || {
         // The task owns the write, the locks, and the pruning of their registry entries, so all
         // three last until the rebase has finished writing, even when the caller stops waiting.
+        // Dropped in reverse: the locks, then their registry entries, then the write, so an
+        // exclusive operation waiting on the write finds the registries already pruned.
+        let _write = write;
         let _prune = prune;
-        let (_write, _guard) = (write, guard);
+        let _guard = guard;
         rebase_under_locks(&workspace, &branch_name)
     })
     .await?
@@ -1759,14 +1762,15 @@ pub(super) mod tests {
                 "a rebase whose caller stopped waiting should still drop its lock entry"
             );
 
-            // A data frame rename that a rebase overtakes between staging the new path and
-            // finishing is refused, and leaves nothing staged, so running it again works.
+            // A data frame rename that a rebase overtakes after it exported the file and before
+            // it published anything is refused, stages nothing, removes its export, and does not
+            // move the index, so running it again works.
             let renamed = Path::new("annotations").join("renamed.csv");
             let workspace =
                 repositories::workspaces::create(&repo, &base, "turns-rename-overtaken", true)?;
-            let point = PausePoint::AfterBaseRead;
-            let workspace_path = &workspace.workspace_repo.path;
-            let (first_read, resume_first) = pause_commit_at(point, workspace_path);
+            repositories::workspaces::data_frames::index(&repo, &workspace, &path).await?;
+            let point = PausePoint::RenameBeforePublish;
+            let (prepared, resume) = pause_commit_at(point, &workspace.workspace_repo.path);
             let renaming = async {
                 let result =
                     repositories::workspaces::data_frames::rename(&workspace, &path, &renamed)
@@ -1775,27 +1779,18 @@ pub(super) mod tests {
                 result
             };
             let rebased = async {
-                // The rename reads the base twice: for itself, and again to stage the exported
-                // file. The second pause is installed before the first read resumes.
-                if first_read.await.is_err() {
-                    return None;
-                }
-                let (second_read, resume_second) = pause_commit_at(point, workspace_path);
-                resume_first
-                    .send(())
-                    .expect("the paused rename should be waiting to resume");
-                if second_read.await.is_err() {
+                if prepared.await.is_err() {
                     return None;
                 }
                 let rebased =
                     tokio::time::timeout(Duration::from_secs(10), rebase(&workspace, branch)).await;
-                resume_second
+                resume
                     .send(())
                     .expect("the paused rename should be waiting to resume");
                 Some(rebased.expect("the rebase should not wait for the paused rename"))
             };
             let (renaming, rebased) = tokio::join!(renaming, rebased);
-            let rebased = rebased.expect("the rename should read the base twice")?;
+            let rebased = rebased.expect("the rename should pause before publishing")?;
             assert!(
                 matches!(renaming, Err(OxenError::WorkspaceBaseMoved(_))),
                 "a rename a rebase overtook should be refused, got {renaming:?}"
@@ -1803,6 +1798,14 @@ pub(super) mod tests {
             assert!(
                 !get_staged_db_manager(&rebased.workspace_repo)?.exists(&renamed)?,
                 "the refused rename should leave its destination unstaged"
+            );
+            assert!(
+                !rebased.workspace_repo.path.join(&renamed).exists(),
+                "the refused rename should remove its export"
+            );
+            assert!(
+                !repositories::workspaces::data_frames::duckdb_path(&rebased, &renamed).exists(),
+                "the refused rename should not move the index"
             );
             repositories::workspaces::data_frames::rename(&rebased, &path, &renamed).await?;
             assert!(get_staged_db_manager(&rebased.workspace_repo)?.exists(&renamed)?);
@@ -1845,6 +1848,9 @@ pub(super) mod tests {
         /// Once an operation that stages a change has read the base commit it stages against,
         /// holding no gate.
         AfterBaseRead,
+        /// Once a data frame rename has exported the file to its new path and prepared staging
+        /// it, holding no gate, before it publishes anything.
+        RenameBeforePublish,
     }
 
     type PauseHandles = (oneshot::Sender<()>, oneshot::Receiver<()>);

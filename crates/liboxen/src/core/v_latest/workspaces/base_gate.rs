@@ -40,7 +40,8 @@ static GATES: LazyLock<StdMutex<HashMap<PathBuf, Arc<Gate>>>> = LazyLock::new(De
 
 /// A handle on a workspace's gate, which keeps the gate in the registry.
 struct GateHandle {
-    gate: Arc<Gate>,
+    /// `None` only once dropping the handle has given it up.
+    gate: Option<Arc<Gate>>,
     key: PathBuf,
 }
 
@@ -50,13 +51,22 @@ impl GateHandle {
         // Poisoning only means a holder panicked; the map of Arc handles is still sound.
         let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
         let gate = Arc::clone(gates.entry(key.clone()).or_default());
-        Self { gate, key }
+        Self {
+            gate: Some(gate),
+            key,
+        }
+    }
+
+    fn gate(&self) -> &Gate {
+        self.gate
+            .as_deref()
+            .expect("a handle's gate is given up only when the handle is dropped")
     }
 }
 
 impl Drop for GateHandle {
     fn drop(&mut self) {
-        let own = std::mem::take(&mut self.gate);
+        let own = self.gate.take();
         let mut gates = GATES.lock().unwrap_or_else(PoisonError::into_inner);
         // Given up under the registry's lock, so of two handles dropped together the later one
         // finds only the registry's left.
@@ -126,7 +136,7 @@ pub(crate) fn with_base_held<T>(
 ) -> Result<T, OxenError> {
     let handle = GateHandle::of(workspace);
     let _held = Held::mark();
-    let _shared = handle.gate.read();
+    let _shared = handle.gate().read();
     let workspace = on_current_base(workspace)?;
 
     #[cfg(test)]
@@ -147,7 +157,7 @@ pub(crate) fn with_staging_held<T>(
 ) -> T {
     let handle = GateHandle::of(workspace);
     let _held = Held::mark();
-    let mut rebases = handle.gate.write();
+    let mut rebases = handle.gate().write();
     let mut base_moves = false;
     let result = rebase(&mut base_moves);
     if base_moves {
@@ -174,7 +184,7 @@ impl StagingBase {
         let handle = GateHandle::of(workspace);
         let (workspace, rebases) = {
             let _held = Held::mark();
-            let rebases = handle.gate.read();
+            let rebases = handle.gate().read();
             (on_current_base(workspace)?, *rebases)
         };
 
@@ -205,7 +215,7 @@ impl StagingBase {
         write: impl FnOnce() -> Result<T, OxenError>,
     ) -> Result<T, OxenError> {
         let _held = Held::mark();
-        let rebases = self.0.handle.gate.read();
+        let rebases = self.0.handle.gate().read();
         if *rebases != self.0.rebases {
             return Err(OxenError::WorkspaceBaseMoved(self.0.workspace.id.clone()));
         }

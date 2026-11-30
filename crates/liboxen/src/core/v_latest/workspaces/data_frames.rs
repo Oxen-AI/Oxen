@@ -12,7 +12,7 @@ use crate::core::staged::get_staged_db_manager;
 use crate::core::staged::staged_db_manager::StagedDBManager;
 use crate::core::v_latest::workspaces::base_gate::{StagingBase, with_base_held};
 use crate::core::v_latest::workspaces::files::{
-    add, current_committed_file, refuse_destination, refuse_destination_under_file,
+    PreparedAdd, current_committed_file, refuse_destination, refuse_destination_under_file,
     track_modified_data_frame,
 };
 use crate::repositories::workspaces::data_frames::{IndexStatus, duckdb_path_in_dir};
@@ -590,6 +590,10 @@ pub async fn rename(
         ControlFlow::Continue(existing_version) => existing_version,
     };
 
+    // The base commit's file is exported and prepared for staging without publishing anything,
+    // then the index move and the staged destination are published together, on the base the
+    // export was read from. A rebase that overtakes the rename leaves nothing of it staged, so
+    // nothing another operation staged since is taken back, and a retry starts from the new base.
     let workspace_file_path = workspace.workspace_repo.path.join(&new_path);
     let staged = {
         let (base, path, new_path) = (base.clone(), path.clone(), new_path.clone());
@@ -602,20 +606,36 @@ pub async fn rename(
                     .copy_version_to_path(hash, workspace_file_path, *mtime)
                     .await?;
             }
-
-            add(base.workspace(), workspace_file_path).await?;
+            let prepared = PreparedAdd::prepare(&base, workspace_file_path)
+                .await?
+                .ok_or_else(|| {
+                    OxenError::basic_str(format!("rename: staged entry not found: {path:?}"))
+                })?;
 
             tasks::spawn_blocking(move || {
+                #[cfg(test)]
+                super::commit::tests::pause_at(
+                    super::commit::tests::PausePoint::RenameBeforePublish,
+                    &base.workspace().workspace_repo.path,
+                );
                 base.stage(|| {
                     let workspace = base.workspace();
-                    // Read the staged entry again after adding
                     let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-                    let staged_entry = staged_db_manager.read_from_staged_db(&new_path)?;
-                    log::debug!("rename: staged_entry after add: {staged_entry:?}");
-
-                    let staged_entry = staged_entry.ok_or_else(|| {
-                        OxenError::basic_str(format!("rename: staged entry not found: {path:?}"))
+                    // Checked again: another operation may have staged the destination since.
+                    refuse_destination_under_file(workspace, &new_path, |p| {
+                        staged_db_manager.read_from_staged_db(p)
                     })?;
+                    refuse_destination(workspace, &new_path, |p| staged_db_manager.exists(p))?;
+
+                    move_index(workspace, &path, &new_path)?;
+                    prepared.stage(workspace)?;
+                    let staged_entry = staged_db_manager
+                        .read_from_staged_db(&new_path)?
+                        .ok_or_else(|| {
+                            OxenError::basic_str(format!(
+                                "rename: staged entry not found: {path:?}"
+                            ))
+                        })?;
                     move_staged_entry(
                         workspace,
                         &staged_db_manager,
@@ -630,18 +650,14 @@ pub async fn rename(
     }
     .await;
 
-    // A rebase overtook the rename after it moved the index and staged the new path, and the
-    // caller is told to run it again, so both are put back for the next run to find the data
-    // frame where this one did.
-    if let Err(OxenError::WorkspaceBaseMoved(_)) = &staged {
+    // The export is removed unless something stages the destination, which is then another
+    // operation's or this rename's, published whole.
+    if staged.is_err() {
         let workspace = workspace.clone();
-        let workspace_file_path = workspace_file_path.clone();
         let undone = tasks::spawn_blocking(move || {
             with_base_held(&workspace, |workspace| {
-                move_index(workspace, &new_path, &path)?;
-                get_staged_db_manager(&workspace.workspace_repo)?
-                    .delete_entry_and_empty_ancestors(&new_path)?;
-                if workspace_file_path.exists() {
+                let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+                if !staged_db_manager.exists(&new_path)? && workspace_file_path.exists() {
                     util::fs::remove_file(&workspace_file_path)?;
                 }
                 Ok(())
@@ -652,7 +668,7 @@ pub async fn rename(
             tracing::error!(
                 oxen.workspace_id = %base.workspace().id,
                 exception.message = ?err,
-                "Could not undo a data frame rename that a rebase overtook"
+                "Could not remove the export of a data frame rename that failed"
             );
         }
     }
@@ -662,9 +678,9 @@ pub async fn rename(
 /// The hash of a version file to export, with the mtime its merkle record carries.
 type ExistingVersion = Option<(String, SystemTime)>;
 
-/// The first step of [`rename`]: moves the data frame's index and, when the workspace stages the
-/// data frame, its staged entry, which ends the rename. Otherwise returns the base commit's
-/// version file to export to the new path.
+/// The first step of [`rename`]: refuses a destination the workspace can't take and, when the
+/// workspace stages the data frame, moves its index and staged entry, which ends the rename.
+/// Otherwise returns the base commit's version file to export to the new path, moving nothing.
 fn rename_staged(
     workspace: &Workspace,
     path: &Path,
@@ -685,9 +701,8 @@ fn rename_staged(
     })?;
     refuse_destination(workspace, new_path, |p| staged_db_manager.exists(p))?;
 
-    move_index(workspace, path, new_path)?;
-
     if let Some(staged_entry) = staged_entry {
+        move_index(workspace, path, new_path)?;
         return move_staged_entry(workspace, &staged_db_manager, staged_entry, path, new_path)
             .map(ControlFlow::Break);
     }
