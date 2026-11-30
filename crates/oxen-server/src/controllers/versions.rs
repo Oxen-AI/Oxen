@@ -2,7 +2,9 @@ pub mod chunks;
 pub mod uploads;
 
 use crate::errors::OxenHttpError;
-use crate::helpers::{PartTooLarge, file_stream_response, get_repo, receive_part_bytes};
+use crate::helpers::{
+    PartTooLarge, file_stream_response, get_repo, receive_part_bytes, stored_file_response,
+};
 use crate::params::{app_data, parse_resource, path_param};
 use crate::tasks;
 
@@ -171,33 +173,28 @@ pub async fn download(
 
     let entry = repositories::entries::get_file(&repo, &commit, &path)?
         .ok_or_else(|| OxenError::path_does_not_exist(path.clone()))?;
-    let file_hash = entry.hash();
-    let hash_str = file_hash.to_string();
-    let mime_type = entry.mime_type();
-    let num_bytes = entry.num_bytes();
-    let last_commit_id = entry.last_commit_id().to_string();
     // TODO: refactor out of here and check for type,
     // but seeing if it works to resize the image and cache it to disk if we have a resize query
     let img_resize = query.into_inner();
     if (img_resize.width.is_some() || img_resize.height.is_some())
-        && mime_type.starts_with("image/")
+        && entry.mime_type().starts_with("image/")
     {
         log::debug!("img_resize {img_resize:?}");
 
+        let hash_str = entry.hash().to_string();
         let (file_stream, content_length, content_type) =
             previews::handle_image_resize(Arc::clone(&version_store), hash_str, &path, img_resize)
                 .await?;
 
+        let last_commit_id = entry.last_commit_id().to_string();
         return Ok(
             file_stream_response(content_type, &last_commit_id, Some(content_length))
                 .streaming(file_stream),
         );
-    } else {
-        log::debug!("did not hit the resize cache");
     }
+    log::debug!("did not hit the resize cache");
 
-    let stream = version_store.get_version_stream(&hash_str).await?;
-    Ok(file_stream_response(mime_type, &last_commit_id, Some(num_bytes)).streaming(stream))
+    stored_file_response(&req, version_store.as_ref(), &entry).await
 }
 
 /// Batch download version files
