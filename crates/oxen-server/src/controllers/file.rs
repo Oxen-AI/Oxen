@@ -136,7 +136,7 @@ pub struct FileQueryParams {
         ("thumbnail" = Option<bool>, Query, description = "Set to true to generate a video thumbnail instead of returning the full video", example = true)
     ),
     responses(
-        (status = 200, description = "File content stream", content_type = "application/octet-stream", body = Vec<u8>,
+        (status = 200, description = "File content stream. Content-Type is the file's MIME type, the MIME type of the format the path's extension names for an image resize, or image/jpeg for a video thumbnail", content_type = "application/octet-stream", body = Vec<u8>,
             headers(
                 ("oxen-revision-id" = String, description = "The ID of the last commit that changed the file")
             )
@@ -213,7 +213,7 @@ pub async fn get(
         };
         log::debug!("img_resize {img_resize:?}");
 
-        let (file_stream, content_length) = previews::handle_image_resize(
+        let (file_stream, content_length, content_type) = previews::handle_image_resize(
             version_store.clone(),
             hash_str.clone(),
             &path,
@@ -222,7 +222,7 @@ pub async fn get(
         .await?;
 
         return Ok(
-            file_stream_response(mime_type, &last_commit_id, Some(content_length))
+            file_stream_response(content_type, &last_commit_id, Some(content_length))
                 .streaming(file_stream),
         );
     }
@@ -873,15 +873,21 @@ mod tests {
         let notes_file = repo.path.join("notes/hero.md");
         util::fs::create_dir_all(notes_file.parent().unwrap())?;
         util::fs::write_to_path(&notes_file, "# Existing Hero")?;
-        // A 1x1 PNG, for the resized image.
+        // 1x1 images to resize: a PNG, a JPEG, and a JPEG whose name says PNG.
         let pixel_file = repo.path.join("data/pixel.png");
         image::RgbaImage::new(1, 1).save(&pixel_file)?;
+        let jpeg_file = repo.path.join("data/pixel.jpg");
+        image::RgbImage::new(1, 1).save(&jpeg_file)?;
+        let misnamed_file = repo.path.join("data/jpeg-named.png");
+        image::RgbImage::new(1, 1).save_with_format(&misnamed_file, image::ImageFormat::Jpeg)?;
         for path in [
             &hello_file,
             &existing_file,
             &readme_file,
             &notes_file,
             &pixel_file,
+            &jpeg_file,
+            &misnamed_file,
         ] {
             repositories::add(&repo, path).await?;
         }
@@ -984,20 +990,34 @@ mod tests {
         );
         assert!(head_body.is_empty(), "HEAD streamed {head_body:?}");
 
-        // A width or height asks for the image resized, in the image's own format.
-        let (status, headers, _) = call_file_route(
-            &sync_dir,
-            Method::GET,
-            &file_uri("data/pixel.png?width=1&height=1"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            headers
-                .get(header::CONTENT_TYPE)
-                .expect("a resized image should send its content type"),
-            "image/png"
-        );
+        // A width or height asks for the image resized, in the format its extension names. The
+        // Content-Type describes the resized body, both when the resize is made and when it is
+        // read back from the cache, even where the source's content is in another format.
+        for (path, content_type) in [
+            ("data/pixel.png", "image/png"),
+            ("data/pixel.jpg", "image/jpeg"),
+            ("data/jpeg-named.png", "image/png"),
+        ] {
+            for attempt in ["made", "cached"] {
+                let (status, headers, body) = call_file_route(
+                    &sync_dir,
+                    Method::GET,
+                    &file_uri(&format!("{path}?width=1&height=1")),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{path} {attempt}");
+                let body_format = image::guess_format(&body)
+                    .expect("a resized image should be in a known format");
+                assert_eq!(
+                    headers
+                        .get(header::CONTENT_TYPE)
+                        .expect("a resized image should send its content type"),
+                    body_format.to_mime_type(),
+                    "{path} {attempt}"
+                );
+                assert_eq!(body_format.to_mime_type(), content_type, "{path} {attempt}");
+            }
+        }
 
         let err = ensure_no_file_ancestors_in_tree(
             &repo,

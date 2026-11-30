@@ -42,6 +42,9 @@ const VIDEO_READ_URL_LIFETIME: Duration = Duration::from_secs(5 * 60);
 #[cfg(feature = "ffmpeg")]
 const VIDEO_URL_IO_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The version file `file_hash` resized as `img_resize` asks, with its length and its MIME type.
+/// The copy is encoded in the format `file_path`'s extension names, which can differ from the
+/// format of the version file's content, so the MIME type returned is the one to send with it.
 pub async fn handle_image_resize(
     version_store: Arc<dyn VersionStore>,
     file_hash: String,
@@ -51,6 +54,7 @@ pub async fn handle_image_resize(
     (
         Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
         u64,
+        &'static str,
     ),
     OxenError,
 > {
@@ -65,13 +69,20 @@ pub async fn handle_image_resize(
         .and_then(|extension| extension.to_str())
         .unwrap_or_default();
     let derived_filename = format!("{width}x{height}.{extension}");
+    // Refuse a copy the server cannot write before reading or decoding anything.
+    let output_format = ImageFormat::from_path(&derived_filename)?;
 
-    let stream =
-        resize_cache_image_version_store(version_store, &file_hash, &derived_filename, img_resize)
-            .await?;
+    let (stream, content_length) = resize_cache_image_version_store(
+        version_store,
+        &file_hash,
+        &derived_filename,
+        output_format,
+        img_resize,
+    )
+    .await?;
     log::debug!("Got the resized image! {derived_filename}");
 
-    Ok(stream)
+    Ok((stream, content_length, output_format.to_mime_type()))
 }
 
 /// Refuses a requested width or height of zero or over [`MAX_RESIZE_DIMENSION`].
@@ -164,6 +175,7 @@ async fn resize_cache_image_version_store(
     version_store: Arc<dyn VersionStore>,
     img_hash: &str,
     derived_filename: &str,
+    output_format: ImageFormat,
     resize: ImgResize,
 ) -> Result<
     (
@@ -187,8 +199,6 @@ async fn resize_cache_image_version_store(
     }
 
     log::debug!("create resized image {derived_filename} from hash {img_hash}");
-    // Refuse a copy the server cannot write before reading or decoding anything.
-    let output_format = ImageFormat::from_path(derived_filename)?;
     let image_data = version_store.get_version(img_hash).await?;
 
     let buf = tasks::spawn_blocking(move || -> Result<Vec<u8>, OxenError> {
