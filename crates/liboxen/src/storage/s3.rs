@@ -844,6 +844,18 @@ impl VersionStore for S3VersionStore {
             .send()
             .await
             .map_err(|err| object_read_error(&hash, &key, err))?;
+        // A store that ignores `Range` sends the whole object, from its first byte, with no
+        // `Content-Range`, so any answer but the part asked for is refused.
+        let asked = format!("bytes {first}-{first_end}/");
+        if !resp
+            .content_range()
+            .is_some_and(|range| range.starts_with(&asked))
+        {
+            return Err(OxenError::internal_error(format!(
+                "S3 sent Content-Range {:?} for bytes {first}-{first_end} of key {key}",
+                resp.content_range()
+            )));
+        }
         if first_end == last {
             // The first response holds the whole range.
             return Ok(Box::new(ByteStreamAdapter { inner: resp.body }));
