@@ -34,6 +34,11 @@ pub enum Error {
     #[error("LMDB map size {0} bytes, rounded up to the page size, does not fit in memory")]
     MapSizeOverflow(usize),
 
+    /// The directory at `path` was deleted or replaced while an env opened there was still in
+    /// use, so it cannot be shared and no other can open there until it closes.
+    #[error("LMDB environment {0} was deleted or replaced while an `Env` for it was still open")]
+    Replaced(PathBuf),
+
     /// The env at `path` is open with a different `Config` than the one requested.
     #[error("LMDB environment {path} is open with {live:?}, not the requested {requested:?}")]
     ConfigMismatch {
