@@ -17,6 +17,7 @@ use futures_util::stream::{self, StreamExt as _};
 use liboxen::api::requests::RepoNew;
 use liboxen::constants::{STREAMING_BUF_SIZE, stream_segment_size};
 use liboxen::error::{OxenError, StringError};
+use liboxen::model::MerkleHash;
 use liboxen::model::merkle_tree::node::FileNode;
 use liboxen::model::{LocalRepository, User};
 use liboxen::repositories;
@@ -139,6 +140,9 @@ pub(crate) async fn stored_file_response(
         None => false,
     };
     if unchanged {
+        // RFC 9110 has a server ignore preconditions when the answer without them would be an
+        // error, so a blob the tree references but the store lost still reports as lost.
+        require_stored(version_store, hash).await?;
         return Ok(HttpResponse::NotModified()
             .insert_header(ETag(etag))
             .insert_header((REVISION_HEADER, last_commit_id))
@@ -181,21 +185,30 @@ pub(crate) async fn stored_file_response(
         RangeAnswer::Whole => {
             let mut response = file_stream_response(file.mime_type(), &last_commit_id, Some(size));
             add_validators(&mut response, etag);
-            let hash = hash.to_string();
             if head {
                 // HTTP/1 actix still polls a HEAD response's body to the end and discards it, so
                 // streaming the blob here would read the whole file (a full object download on
                 // S3) for nothing. Check the blob exists instead, so a missing one is the same
                 // error GET returns, and answer with GET's headers over an empty body.
-                if !version_store.version_exists(&hash).await? {
-                    return Err(OxenError::VersionStoreBlobMissing { hash }.into());
-                }
+                require_stored(version_store, hash).await?;
                 return Ok(response.streaming(stream::empty::<Result<Bytes, io::Error>>()));
             }
-            let stream = version_store.get_version_stream(&hash).await?;
+            let stream = version_store.get_version_stream(&hash.to_string()).await?;
             Ok(response.streaming(stream))
         }
     }
+}
+
+/// Fails with the error a read of the blob would give when the store does not hold `hash`.
+async fn require_stored(
+    version_store: &dyn VersionStore,
+    hash: MerkleHash,
+) -> Result<(), OxenHttpError> {
+    let hash = hash.to_string();
+    if !version_store.version_exists(&hash).await? {
+        return Err(OxenError::VersionStoreBlobMissing { hash }.into());
+    }
+    Ok(())
 }
 
 /// Adds the headers a client checks its copy of a stored file against and asks for part of it

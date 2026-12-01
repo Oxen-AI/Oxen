@@ -1325,9 +1325,15 @@ mod tests {
         // GET and HEAD both answer 5xx and report the hash instead of a bare NotFound. This drops
         // the blob, so it runs last.
         repo.version_store().delete_version(&hash).await?;
+        // A copy the client revalidates gets the same 5xx, never a 304 that hides the loss.
         let uri = file_uri("data/hello.txt");
-        for method in [Method::GET, Method::HEAD] {
-            let (status, _, body) = call_file_route(&sync_dir, method.clone(), &uri, &[]).await;
+        let revalidate = [(header::IF_NONE_MATCH, "*")];
+        for (method, sent) in [
+            (Method::GET, &[][..]),
+            (Method::HEAD, &[][..]),
+            (Method::GET, &revalidate[..]),
+        ] {
+            let (status, _, body) = call_file_route(&sync_dir, method.clone(), &uri, sent).await;
             assert_eq!(
                 status,
                 StatusCode::INTERNAL_SERVER_ERROR,
