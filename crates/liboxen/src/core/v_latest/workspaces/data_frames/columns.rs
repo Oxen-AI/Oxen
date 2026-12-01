@@ -14,7 +14,7 @@ use crate::view::data_frames::columns::{ColumnToDelete, ColumnToUpdate, NewColum
 
 use std::path::Path;
 
-pub fn add(
+pub(crate) fn add(
     workspace: &Workspace,
     file_path: impl AsRef<Path>,
     new_column: &NewColumn,
@@ -31,7 +31,7 @@ pub fn add(
     Ok(result)
 }
 
-pub fn delete(
+pub(crate) fn delete(
     workspace: &Workspace,
     file_path: impl AsRef<Path>,
     column_to_delete: &ColumnToDelete,
@@ -48,7 +48,7 @@ pub fn delete(
     Ok(result)
 }
 
-pub fn update(
+pub(crate) fn update(
     workspace: &Workspace,
     file_path: impl AsRef<Path>,
     column_to_update: &ColumnToUpdate,
@@ -80,7 +80,7 @@ pub fn update(
     Ok(result)
 }
 
-pub fn add_column_metadata(
+pub(crate) fn add_column_metadata(
     repo: &LocalRepository,
     workspace: &Workspace,
     file_path: &Path,

@@ -9,6 +9,8 @@ use crate::config::embedding_config::{EmbeddingColumn, EmbeddingStatus};
 use crate::constants::{EXCLUDE_OXEN_COLS, TABLE_NAME};
 use crate::core::db::data_frames::DataFrameError;
 use crate::core::db::data_frames::df_db::{self, with_df_db_manager};
+use crate::core::repo_locks;
+use crate::error::OxenError;
 use crate::model::data_frame::schema::Field;
 use crate::model::{Schema, Workspace};
 use crate::opts::{EmbeddingQueryOpts, PaginateOpts};
@@ -134,20 +136,21 @@ pub fn index(
     path: &Path,
     column: &str,
     use_background_thread: bool,
-) -> Result<(), DataFrameError> {
+) -> Result<(), OxenError> {
     log::debug!(
         "Indexing embeddings for column: {column} using background thread: {use_background_thread}"
     );
 
-    let vector_length = get_embedding_length(workspace, path, column)?;
+    let (guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
+    let vector_length = get_embedding_length(&workspace, path, column)?;
 
     if use_background_thread {
         // Clone necessary values for the background thread
-        let workspace = workspace.clone();
         let path = path.to_path_buf();
         let column = column.to_string();
-        // Spawn background thread for VSS setup
+        // Spawn background thread for VSS setup, which keeps the workspace's lock until it is done
         std::thread::spawn(move || {
+            let _guard = guard;
             if let Err(e) = perform_indexing(&workspace, &path, &column, vector_length) {
                 tracing::error!(
                     oxen.repository_path = %workspace.base_repo.path.display(),
@@ -160,7 +163,7 @@ pub fn index(
             }
         });
     } else {
-        perform_indexing(workspace, path, column, vector_length)?;
+        perform_indexing(&workspace, path, column, vector_length)?;
     }
 
     Ok(())

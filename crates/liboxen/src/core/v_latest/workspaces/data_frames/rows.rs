@@ -15,7 +15,7 @@ use crate::repositories;
 use std::collections::HashMap;
 use std::path::Path;
 
-pub fn add(
+pub(crate) fn add(
     workspace: &Workspace,
     path: impl AsRef<Path>,
     data: &serde_json::Value,
@@ -35,7 +35,7 @@ pub fn add(
     Ok(result)
 }
 
-pub fn delete(
+pub(crate) fn delete(
     workspace: &Workspace,
     path: impl AsRef<Path>,
     row_id: &str,
@@ -54,7 +54,7 @@ pub fn delete(
     Ok(deleted_row)
 }
 
-pub fn update(
+pub(crate) fn update(
     workspace: &Workspace,
     path: impl AsRef<Path>,
     row_id: &str,
@@ -80,7 +80,7 @@ pub fn update(
     Ok(result)
 }
 
-pub fn batch_update(
+pub(crate) fn batch_update(
     workspace: &Workspace,
     path: impl AsRef<Path>,
     data: &Value,

@@ -10,6 +10,7 @@ use crate::{core, repositories};
 use crate::constants::{OXEN_ID_COL, OXEN_ROW_ID_COL, TABLE_NAME};
 
 use crate::core::db::data_frames::df_db::{self, with_df_db_manager};
+use crate::core::repo_locks;
 use crate::model::LocalRepository;
 
 use std::path::Path;
@@ -21,7 +22,8 @@ pub fn add(
     file_path: impl AsRef<Path>,
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
-    core::v_latest::workspaces::data_frames::rows::add(workspace, file_path, data)
+    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
+    core::v_latest::workspaces::data_frames::rows::add(&workspace, file_path, data)
 }
 
 /// Overwrite the row `row_id` with `data` and return it as staged.
@@ -32,7 +34,8 @@ pub fn update(
     row_id: &str,
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
-    core::v_latest::workspaces::data_frames::rows::update(workspace, path, row_id, data)
+    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
+    core::v_latest::workspaces::data_frames::rows::update(&workspace, path, row_id, data)
 }
 
 /// Overwrite each `{row_id, value}` pair in `data` and return the ids updated.
@@ -42,7 +45,8 @@ pub fn batch_update(
     path: impl AsRef<Path>,
     data: &serde_json::Value,
 ) -> Result<Vec<UpdateResult>, OxenError> {
-    core::v_latest::workspaces::data_frames::rows::batch_update(workspace, path, data)
+    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
+    core::v_latest::workspaces::data_frames::rows::batch_update(&workspace, path, data)
 }
 
 /// Remove the row `row_id` and return it as it was before the delete.
@@ -52,7 +56,8 @@ pub fn delete(
     path: impl AsRef<Path>,
     row_id: &str,
 ) -> Result<DataFrame, OxenError> {
-    core::v_latest::workspaces::data_frames::rows::delete(workspace, path, row_id)
+    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
+    core::v_latest::workspaces::data_frames::rows::delete(&workspace, path, row_id)
 }
 
 pub fn get_by_id(

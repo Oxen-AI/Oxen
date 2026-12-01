@@ -235,7 +235,7 @@ pub(crate) fn workspace_file(
     }
 }
 
-pub async fn index(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
+pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
     let (file_hash, extension, db_path, parent) = {
         let workspace = workspace.clone();
         let path = path.to_path_buf();
@@ -396,7 +396,10 @@ const LEGACY_AND_CURRENT_INTERNAL_COLS: [&str; 7] = [
 /// holds that file's rows. Afterward it is complete and exports/commits like any freshly indexed
 /// table. Returns [`OxenError::WorkspaceStaleStagedIndex`] when the table has no user columns to
 /// recover.
-pub async fn reindex_preserving_rows(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
+pub(crate) async fn reindex_preserving_rows(
+    workspace: &Workspace,
+    path: &Path,
+) -> Result<(), OxenError> {
     let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
     let extension = util::fs::extension_from_path(path);
 

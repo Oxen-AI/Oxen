@@ -15,7 +15,7 @@ use crate::repositories;
 /// column's metadata across the rename. The staged schema takes priority over the committed one,
 /// since it holds metadata changed earlier in the same editing session. A column the staged schema
 /// does not list carries no metadata to move, so it is left alone.
-pub fn update_schema(
+pub(crate) fn update_schema(
     workspace: &Workspace,
     path: &Path,
     before_column: &str,
@@ -67,7 +67,7 @@ pub fn update_schema(
 /// Set the metadata on the data frame's schema itself, as opposed to on one of
 /// its columns — the workspace-staged equivalent of `oxen schemas add -m '{...}'`.
 /// The value replaces any existing schema metadata wholesale.
-pub fn add_schema_metadata(
+pub(crate) fn add_schema_metadata(
     repo: &LocalRepository,
     workspace: &Workspace,
     file_path: &Path,

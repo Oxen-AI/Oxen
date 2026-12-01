@@ -69,19 +69,34 @@
 //!
 //! Gates are keyed by repo path and the registry never evicts (one small gate per repo the process
 //! has touched).
+//!
+//! # Workspace locks
+//!
+//! Every edit to a workspace's staged state (its staged db, data frame indexes, and config) holds
+//! that workspace's lock, from [`lock_workspace`] or [`lock_workspace_blocking`], for as long as it
+//! reads and writes that state, so an edit that reads staged state and writes on what it read
+//! never discards a concurrent edit to the same workspace. Edits to different workspaces never
+//! wait on each other. The lock is not reentrant: take it once, at the outermost call, and pass
+//! the [`WorkspaceGuard`] to the functions under it.
+//!
+//! Taking the lock loads the workspace again, and the edit works on that copy rather than the one
+//! its caller loaded: a commit that had the lock may have moved the workspace to the commit it
+//! wrote, or deleted it, in which case taking the lock fails with `WorkspaceNotFound`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedMutexGuard};
 use tokio::time::timeout;
 
 use crate::error::OxenError;
-use crate::model::LocalRepository;
+use crate::model::{LocalRepository, Workspace};
+use crate::repositories;
+use crate::tasks;
 
 /// Longest [`begin_exclusive`] waits for in-flight writes to drain before returning
 /// `LockTimeout`. Bounds only the wait to acquire the lock (writes are short); the exclusive
@@ -229,6 +244,191 @@ pub async fn with_repo_exclusive<T>(
 ) -> Result<T, OxenError> {
     let _exclusive = begin_exclusive(repo).await?;
     work.await
+}
+
+/// The workspaces whose lock is taken, and how many callers wait for each, by workspace directory.
+#[derive(Default)]
+struct WorkspaceLocks {
+    taken: HashSet<PathBuf>,
+    waiting: HashMap<PathBuf, usize>,
+}
+
+/// The workspace locks, and what a waiter sleeps on until one is released: a thread that may block
+/// waits on `released`, and a task waits on `released_async`, which holds no thread while it waits.
+#[derive(Default)]
+struct WorkspaceLockTable {
+    locks: Mutex<WorkspaceLocks>,
+    released: Condvar,
+    released_async: Notify,
+}
+
+static WORKSPACE_LOCKS: LazyLock<WorkspaceLockTable> = LazyLock::new(WorkspaceLockTable::default);
+
+/// One workspace's lock, which this keeps until it drops.
+#[must_use = "the workspace lock is released the moment this drops; bind it \
+              (e.g. `let (guard, workspace) = lock_workspace(workspace).await?;`) for the whole \
+              edit"]
+#[derive(Debug)]
+pub struct WorkspaceGuard {
+    workspace_dir: PathBuf,
+}
+
+impl Drop for WorkspaceGuard {
+    fn drop(&mut self) {
+        let table = &*WORKSPACE_LOCKS;
+        table.locks.lock().taken.remove(&self.workspace_dir);
+        table.released.notify_all();
+        table.released_async.notify_waiters();
+    }
+}
+
+/// Wait for `workspace`'s lock and take it, blocking the thread, and load the workspace as it is
+/// once it has the lock, for the edit to work on. Fails with `WorkspaceNotFound` when the
+/// workspace is gone by then. Call it only on a thread that may block, such as inside
+/// `spawn_blocking`.
+pub fn lock_workspace_blocking(
+    workspace: &Workspace,
+) -> Result<(WorkspaceGuard, Workspace), OxenError> {
+    let guard = take_workspace_lock(workspace);
+    Ok((guard, reload(workspace)?))
+}
+
+/// `workspace` as it is on disk now, or `WorkspaceNotFound` when it is gone.
+fn reload(workspace: &Workspace) -> Result<Workspace, OxenError> {
+    repositories::workspaces::get_by_dir(&workspace.base_repo, workspace.dir())?
+        .ok_or_else(|| OxenError::WorkspaceNotFound(workspace.id.clone().into()))
+}
+
+/// Wait for `workspace`'s lock and take it, blocking the thread.
+fn take_workspace_lock(workspace: &Workspace) -> WorkspaceGuard {
+    let workspace_dir = workspace.workspace_repo.path.clone();
+    let table = &*WORKSPACE_LOCKS;
+    let mut locks = table.locks.lock();
+    if locks.taken.contains(&workspace_dir) {
+        locks.add_waiter(&workspace_dir);
+        while locks.taken.contains(&workspace_dir) {
+            table.released.wait(&mut locks);
+        }
+        locks.remove_waiter(&workspace_dir);
+    }
+    locks.taken.insert(workspace_dir.clone());
+    WorkspaceGuard { workspace_dir }
+}
+
+/// Wait for `workspace`'s lock and take it, without holding a thread while it waits. Dropping the
+/// future before it resolves leaves the lock to the next waiter.
+async fn take_workspace_lock_async(workspace: &Workspace) -> WorkspaceGuard {
+    let workspace_dir = workspace.workspace_repo.path.clone();
+    let table = &*WORKSPACE_LOCKS;
+    let mut waiter = None;
+    loop {
+        // Registered before the check, so a release between the check and the await is not missed.
+        let released = table.released_async.notified();
+        tokio::pin!(released);
+        released.as_mut().enable();
+        {
+            let mut locks = table.locks.lock();
+            if locks.taken.insert(workspace_dir.clone()) {
+                // `waiter` drops after `locks`, since its `Drop` takes this mutex.
+                return WorkspaceGuard { workspace_dir };
+            }
+            if waiter.is_none() {
+                locks.add_waiter(&workspace_dir);
+                waiter = Some(AsyncWaiter(workspace_dir.clone()));
+            }
+        }
+        released.await;
+    }
+}
+
+/// A task counted as waiting for a workspace's lock, until this drops.
+struct AsyncWaiter(PathBuf);
+
+impl Drop for AsyncWaiter {
+    fn drop(&mut self) {
+        WORKSPACE_LOCKS.locks.lock().remove_waiter(&self.0);
+    }
+}
+
+impl WorkspaceLocks {
+    fn add_waiter(&mut self, workspace_dir: &Path) {
+        *self.waiting.entry(workspace_dir.to_path_buf()).or_default() += 1;
+    }
+
+    fn remove_waiter(&mut self, workspace_dir: &Path) {
+        if let Some(waiting) = self.waiting.get_mut(workspace_dir) {
+            *waiting -= 1;
+            if *waiting == 0 {
+                self.waiting.remove(workspace_dir);
+            }
+        }
+    }
+}
+
+/// Take `workspace`'s lock if nothing holds it, without waiting.
+pub fn try_lock_workspace(workspace: &Workspace) -> Option<WorkspaceGuard> {
+    let workspace_dir = workspace.workspace_repo.path.clone();
+    // `then`, not `then_some`: a guard built when the lock is taken would drop here, and its `Drop`
+    // takes this mutex, which parking_lot does not let a thread take twice.
+    WORKSPACE_LOCKS
+        .locks
+        .lock()
+        .taken
+        .insert(workspace_dir.clone())
+        .then(|| WorkspaceGuard { workspace_dir })
+}
+
+/// Resolve once a caller waits for `workspace`'s lock, for tests that hold the lock and need to
+/// know an edit reached it. Panics when none does within 10 seconds.
+#[cfg(test)]
+pub(crate) async fn wait_for_lock_waiter(workspace: &Workspace) {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !WORKSPACE_LOCKS
+        .locks
+        .lock()
+        .waiting
+        .contains_key(&workspace.workspace_repo.path)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "an edit should wait on the workspace's lock"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// [`lock_workspace_blocking`] for async callers, which holds no thread while it waits. Dropping the
+/// future before it resolves leaves the lock to the next waiter.
+pub async fn lock_workspace(
+    workspace: &Workspace,
+) -> Result<(WorkspaceGuard, Workspace), OxenError> {
+    let guard = take_workspace_lock_async(workspace).await;
+    let workspace = workspace.clone();
+    let current = tasks::spawn_blocking(move || reload(&workspace)).await??;
+    Ok((guard, current))
+}
+
+/// Run `edit` while it has `workspace`'s lock. The edit runs as a task of its own, so it finishes, and
+/// keeps the lock until it does, even when the caller stops waiting for it.
+/// `edit` gets the workspace as loaded once the lock is taken, and the guard to pass to the
+/// `_locked` functions it calls.
+pub(crate) async fn with_workspace_lock<T, Fut>(
+    workspace: &Workspace,
+    edit: impl FnOnce(Workspace, Arc<WorkspaceGuard>) -> Fut + Send + 'static,
+) -> Result<T, OxenError>
+where
+    Fut: Future<Output = Result<T, OxenError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let workspace = workspace.clone();
+    tasks::spawn(async move {
+        let (guard, workspace) = lock_workspace(&workspace).await?;
+        let guard = Arc::new(guard);
+        edit(workspace, Arc::clone(&guard)).await
+    })
+    .await?
 }
 
 /// Resolve once `gate` has no in-flight writes. Registers for the drain wake before checking the
