@@ -21,8 +21,9 @@ use crate::semaphores::unlink_names;
 /// How an env is sized. Every open of one path passes the same `Config`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
-    /// Bytes of address space the env reserves, rounded up to the page size. It is the most the
-    /// env can ever hold, since the map never grows.
+    /// Bytes of address space the env reserves, rounded up to the page size, or the size of the
+    /// data already in its file if that is larger. A write past it fails with `Error::MapFull`,
+    /// since the map never grows.
     pub map_size: usize,
     /// How many named databases the env can hold.
     pub max_dbs: u32,
