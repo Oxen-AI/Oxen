@@ -1,6 +1,7 @@
 use crate::errors::OxenHttpError;
 use crate::helpers::{
-    file_stream_response, get_repo, get_repo_async, receive_part_bytes, stored_file_response,
+    DerivedFileQuery, derived_file_response, get_repo, get_repo_async, receive_part_bytes,
+    stored_file_response,
 };
 use crate::params::{app_data, path_param, request_relative_path};
 use crate::tasks;
@@ -12,11 +13,8 @@ use liboxen::core::v_latest::workspaces::files::{
 };
 use liboxen::error::OxenError;
 use liboxen::model::merkle_tree::node::EMerkleTreeNode;
-use liboxen::model::metadata::metadata_image::ImgResize;
-use liboxen::model::metadata::metadata_video::VideoThumbnail;
 use liboxen::model::{MerkleHash, Workspace};
 use liboxen::repositories;
-use liboxen::repositories::versions::previews;
 use liboxen::repositories::workspaces::files::{Copied, IfExists};
 use liboxen::storage::VersionStore;
 use liboxen::util;
@@ -31,7 +29,6 @@ use actix_multipart::Multipart;
 use actix_web::web::Bytes;
 use actix_web::{HttpRequest, HttpResponse, web};
 use futures_util::TryStreamExt as _;
-use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::task::{JoinError, JoinSet};
@@ -43,22 +40,11 @@ pub struct FileUpload {
     pub file: Vec<u8>,
 }
 
-/// Combined query parameters for workspace file operations (image resize and video thumbnail)
-#[derive(Deserialize, Debug)]
-pub struct WorkspaceFileQueryParams {
-    // Shared parameters (can be used for both image resize and video thumbnail)
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    // Video thumbnail specific parameters
-    pub timestamp: Option<f64>,
-    pub thumbnail: Option<bool>,
-}
-
 /// Get file from workspace
 #[utoipa::path(
     get,
     path = "/api/repos/{namespace}/{repo_name}/workspaces/{workspace_id}/files/{path}",
-    description = "Get a file from a workspace.",
+    description = "Get a file from a workspace. A HEAD gets the same headers with no body, and never makes a resized image or a thumbnail: one not made yet gets no Content-Length.",
     tag = "Workspace Files",
     params(
         ("namespace" = String, Path, description = "The namespace of the repository", example = "ox"),
@@ -103,7 +89,7 @@ pub struct WorkspaceFileQueryParams {
 )]
 pub async fn get(
     req: HttpRequest,
-    query: web::Query<WorkspaceFileQueryParams>,
+    query: web::Query<DerivedFileQuery>,
 ) -> Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
     let namespace = path_param(&req, "namespace")?.to_string();
@@ -148,58 +134,13 @@ pub async fn get(
         }
     };
 
-    let file_hash = file_node.hash();
-    let hash_str = file_hash.to_string();
-    let mime_type = file_node.mime_type();
-    let last_commit_id = file_node.last_commit_id().to_string();
-    let query_params = query.into_inner();
-
-    // Handle image resize
-    if (query_params.width.is_some() || query_params.height.is_some())
-        && mime_type.starts_with("image/")
+    let path = Path::new(&path);
+    let tmp_dir = workspace.dir();
+    if let Some(response) =
+        derived_file_response(&req, &version_store, &file_node, path, &query, &tmp_dir).await?
     {
-        let img_resize = ImgResize {
-            width: query_params.width,
-            height: query_params.height,
-        };
-        log::debug!("img_resize {img_resize:?}");
-
-        let (file_stream, content_length, content_type) = previews::handle_image_resize(
-            Arc::clone(&version_store),
-            hash_str.clone(),
-            &PathBuf::from(&path),
-            img_resize,
-        )
-        .await?;
-
-        return Ok(
-            file_stream_response(content_type, &last_commit_id, Some(content_length))
-                .streaming(file_stream),
-        );
+        return Ok(response);
     }
-
-    // Handle video thumbnail - requires thumbnail=true parameter
-    if query_params.thumbnail == Some(true) && mime_type.starts_with("video/") {
-        let video_thumbnail = VideoThumbnail {
-            width: query_params.width,
-            height: query_params.height,
-            timestamp: query_params.timestamp.or(Some(1.0)),
-            thumbnail: query_params.thumbnail,
-        };
-        log::debug!("video_thumbnail {video_thumbnail:?}");
-
-        let stream = previews::handle_video_thumbnail(
-            Arc::clone(&version_store),
-            hash_str,
-            video_thumbnail,
-            &workspace.dir(),
-        )
-        .await?;
-
-        return Ok(file_stream_response("image/jpeg", &last_commit_id, None).streaming(stream));
-    }
-
-    log::debug!("did not hit the resize or thumbnail cache");
 
     stored_file_response(&req, version_store.as_ref(), &file_node).await
 }
@@ -646,8 +587,9 @@ fn store_task_result(
 mod tests {
     use crate::app_data::OxenAppData;
     use crate::controllers;
+    use crate::services;
     use crate::test;
-    use actix_web::http::{StatusCode, header};
+    use actix_web::http::{Method, StatusCode, header};
     use actix_web::test::{TestRequest, call_service, read_body};
     use actix_web::{App, web};
     use liboxen::constants::stream_segment_size;
@@ -780,9 +722,55 @@ mod tests {
             "ell"
         );
 
-        // A resized image's Content-Type is the format it was encoded in, not the source's.
+        // Through the routes the server registers, a HEAD answers with GET's headers and no body.
+        let routed = actix_web::test::init_service(
+            App::new()
+                .app_data(OxenAppData::new(sync_dir.clone()))
+                .service(
+                    web::scope("/oxen/{namespace}/{repo_name}").service(services::workspace()),
+                ),
+        )
+        .await;
+        let head = |uri: &str| {
+            TestRequest::default()
+                .method(Method::HEAD)
+                .uri(uri)
+                .to_request()
+        };
+        let resp = call_service(&routed, head(&uri)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "HEAD of a workspace file");
+        assert_eq!(resp.headers().get(header::CONTENT_LENGTH).unwrap(), "5");
+        assert!(
+            resp.headers().contains_key(header::ETAG),
+            "HEAD sends the ETag"
+        );
+        assert!(read_body(resp).await.is_empty(), "HEAD sends no body");
+
+        // A resized image's Content-Type is the format it was encoded in, not the source's. A
+        // HEAD before the resize sends that type with no length, and makes nothing, and one after
+        // sends the cached copy's length.
         let uri = format!(
             "/oxen/{namespace}/{repo_name}/workspaces/{workspace_id}/files/jpeg-named.png?width=1"
+        );
+        let resp = call_service(&routed, head(&uri)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "HEAD before a resize");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/png"
+        );
+        assert!(!resp.headers().contains_key(header::CONTENT_LENGTH));
+        assert!(read_body(resp).await.is_empty(), "HEAD sends no body");
+        let hash = repositories::tree::get_file_by_path(&repo, &commit, "jpeg-named.png")?
+            .expect("the image should be in the commit")
+            .hash()
+            .to_string();
+        let cached = repo
+            .version_store()
+            .get_version_derived_size(&hash, "1x.png")
+            .await;
+        assert!(
+            matches!(cached, Err(OxenError::VersionStoreBlobMissing { .. })),
+            "a HEAD makes no resized copy: {cached:?}"
         );
         let req = actix_web::test::TestRequest::get().uri(&uri).to_request();
         let resp = actix_web::test::call_service(&app, req).await;
@@ -795,6 +783,20 @@ mod tests {
                 .expect("a resized image should be in a known format")
                 .to_mime_type()
         );
+        let cached = repo
+            .version_store()
+            .get_version_derived_size(&hash, "1x.png")
+            .await;
+        assert!(
+            cached.is_ok(),
+            "the GET cached the resized copy: {cached:?}"
+        );
+        let resp = call_service(&routed, head(&uri)).await;
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            bytes.len().to_string().as_str()
+        );
+        assert!(read_body(resp).await.is_empty(), "HEAD sends no body");
 
         // Upload a raw (uncompressed) file via multipart; the server hashes the content, stores it
         // in the version store, and stages it. The form-data filename carries the destination path

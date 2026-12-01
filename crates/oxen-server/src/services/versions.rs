@@ -46,6 +46,10 @@ pub fn versions() -> Scope {
             web::get().to(controllers::versions::download),
         )
         .route(
+            "/{resource:.*}",
+            web::head().to(controllers::versions::download),
+        )
+        .route(
             "/{version_id}/create",
             web::post().to(controllers::versions::chunks::create),
         )

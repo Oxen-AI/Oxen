@@ -52,6 +52,10 @@ pub fn workspace() -> Scope {
                 )
                 .route(
                     "/files/{path:.*}",
+                    web::head().to(controllers::workspaces::files::get),
+                )
+                .route(
+                    "/files/{path:.*}",
                     web::post().to(controllers::workspaces::files::add),
                 )
                 .route(

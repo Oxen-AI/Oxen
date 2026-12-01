@@ -473,17 +473,6 @@ pub trait VersionStore: Debug + Send + Sync + 'static {
         derived_filename: &str,
     ) -> Result<BoxedByteStream, OxenError>;
 
-    /// Check if a derived file exists
-    ///
-    /// # Arguments
-    /// * `orig_hash` - The content hash of the parent version
-    /// * `derived_filename` - Filename for the derived artifact
-    async fn derived_version_exists(
-        &self,
-        orig_hash: &str,
-        derived_filename: &str,
-    ) -> Result<bool, OxenError>;
-
     /// Return a [`VersionLocation`] describing where the version file lives, in a form a
     /// cloud-aware reader can consume without materializing it to a temp file on local disk.
     ///
@@ -813,14 +802,6 @@ impl VersionStore for UnconfiguredS3VersionStore {
         _orig_hash: &str,
         _derived_filename: &str,
     ) -> Result<BoxedByteStream, OxenError> {
-        Err(OxenError::S3BackendMissingServerOpts)
-    }
-
-    async fn derived_version_exists(
-        &self,
-        _orig_hash: &str,
-        _derived_filename: &str,
-    ) -> Result<bool, OxenError> {
         Err(OxenError::S3BackendMissingServerOpts)
     }
 

@@ -883,36 +883,6 @@ impl VersionStore for S3VersionStore {
         Ok(Box::new(adapter) as Box<_>)
     }
 
-    async fn derived_version_exists(
-        &self,
-        orig_hash: &str,
-        derived_filename: &str,
-    ) -> Result<bool, OxenError> {
-        let client = self.client().await;
-        let key = format!("{}/{}", self.version_dir(orig_hash), derived_filename);
-
-        match client
-            .head_object()
-            .bucket(&self.bucket)
-            .key(key)
-            .send()
-            .await
-        {
-            Ok(_) => Ok(true),
-
-            Err(SdkError::ServiceError(err)) => match err.err() {
-                HeadObjectError::NotFound(_) => Ok(false),
-                err => Err(OxenError::basic_str(format!(
-                    "derived_exists failed with S3 head_object error: {err:?}"
-                ))),
-            },
-
-            Err(err) => Err(OxenError::basic_str(format!(
-                "derived_exists failed with S3 head_object error: {err:?}"
-            ))),
-        }
-    }
-
     async fn version_location(&self, hash: &str) -> Result<VersionLocation, OxenError> {
         Ok(VersionLocation::S3 {
             url: format!("s3://{}/{}", self.bucket, self.generate_key(hash)),
