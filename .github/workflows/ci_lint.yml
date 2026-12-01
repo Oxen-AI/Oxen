@@ -86,8 +86,9 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         run: |
           cd ${{ github.workspace }}
-          packages="$(cargo tree --workspace --target all -e normal,build,dev -i pyo3 \
-            --prefix none --format '{p}')"
+          # Every feature and target, so a dependency only some builds turn on is checked too.
+          tree=(cargo tree --workspace --all-features --target all -e 'normal,build,dev' -i pyo3)
+          packages="$("${tree[@]}" --prefix none --format '{p}')"
           members="$(grep -F " ($(pwd -P)/" <<< "$packages" | awk '{print $1}' | sort -u || true)"
           # oxen-py always reaches pyo3, so its absence means this script misread cargo's output.
           if ! grep -qx oxen-py <<< "$members"; then
@@ -99,7 +100,7 @@ jobs:
           if [ -n "$reaching" ]; then
             echo "::error::Workspace crates other than oxen-py depend on pyo3:"
             echo "$reaching"
-            cargo tree --workspace --target all -e normal,build,dev -i pyo3
+            "${tree[@]}"
             exit 1
           fi
 
