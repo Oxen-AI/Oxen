@@ -50,6 +50,7 @@ mod tests {
     use crate::constants::{DEFAULT_BRANCH_NAME, DEFAULT_REMOTE_NAME, stream_segment_size};
     use crate::core::progress::observer::ProgressObserver;
     use crate::core::progress::push_progress::PushProgress;
+    use crate::core::v_latest::push::push_to_existing_branch;
     use crate::error::OxenError;
     use crate::model::merkle_tree::node::MerkleTreeNode;
     use crate::opts::RmOpts;
@@ -631,35 +632,85 @@ mod tests {
                     "Push should fail due to merge conflict"
                 );
 
-                // User C cannot push over a change the clone pushed after user C cloned, and a
-                // force push replaces the remote's history with user C's
+                // User C cannot push over a change the clone pushed after user C cloned, not even
+                // from a push that read the branch before the clone moved it, while a force push
+                // replaces the remote's head either way
                 let user_c_repo =
                     repositories::clone_url(&remote_repo.remote.url, &clones_dir.join("forces"))
                         .await?;
+                let remote_main = async || {
+                    api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
+                        .await
+                        .map(|branch| branch.expect("main is on the remote"))
+                };
+                let read_by_user_c = remote_main().await?;
                 util::fs::write(&clone_file1_path, "Clone's second change")?;
                 repositories::add(&clone_repo, &clone_file1_path).await?;
-                repositories::commit(&clone_repo, "Modify file1.txt in clone again")?;
+                let clone_commit =
+                    repositories::commit(&clone_repo, "Modify file1.txt in clone again")?;
                 repositories::push(&clone_repo).await?;
                 let user_c_file1_path = user_c_repo.path.join("dir1").join("file1.txt");
                 util::fs::write(&user_c_file1_path, "User C's changes")?;
                 repositories::add(&user_c_repo, &user_c_file1_path).await?;
                 let user_c_commit = repositories::commit(&user_c_repo, "User C commit")?;
-                assert!(
-                    repositories::push(&user_c_repo).await.is_err(),
-                    "the remote is ahead"
-                );
-                let opts = PushOpts {
+                // User C's push of its commit from the head it read before the clone moved main
+                let push_from_user_c_read = async |opts: &PushOpts| {
+                    ProgressObserver::observe_while(None, |reporter| {
+                        push_to_existing_branch(
+                            &user_c_repo,
+                            &user_c_commit,
+                            &remote_repo,
+                            &read_by_user_c,
+                            opts,
+                            reporter,
+                        )
+                    })
+                    .await
+                };
+                let main_opts = PushOpts {
                     remote: DEFAULT_REMOTE_NAME.to_string(),
                     branch: DEFAULT_BRANCH_NAME.to_string(),
-                    force: true,
                     ..Default::default()
                 };
-                repositories::push::push_remote_branch(&user_c_repo, &opts, None).await?;
-                let remote_branch =
-                    api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
-                        .await?
-                        .expect("main is on the remote");
-                assert_eq!(remote_branch.commit_id, user_c_commit.id);
+                let overlapping = push_from_user_c_read(&main_opts).await;
+                assert!(
+                    matches!(
+                        &overlapping,
+                        Err(OxenError::RemoteBranchAhead { commit_id, .. })
+                            if *commit_id == clone_commit.id
+                    ),
+                    "a push whose branch moved after it was read is refused, got {overlapping:?}"
+                );
+                assert_eq!(
+                    remote_main().await?.commit_id,
+                    clone_commit.id,
+                    "the refused push leaves the clone's commit on main"
+                );
+                let behind = repositories::push(&user_c_repo).await;
+                assert!(
+                    matches!(
+                        &behind,
+                        Err(OxenError::RemoteBranchAhead { commit_id, .. })
+                            if *commit_id == clone_commit.id
+                    ),
+                    "a push that sees the remote ahead is refused before uploading, got {behind:?}"
+                );
+                let force_opts = PushOpts {
+                    force: true,
+                    ..main_opts
+                };
+                push_from_user_c_read(&force_opts).await?;
+                assert_eq!(
+                    remote_main().await?.commit_id,
+                    user_c_commit.id,
+                    "a force push replaces a branch that moved after it was read"
+                );
+                repositories::push::push_remote_branch(&clone_repo, &force_opts, None).await?;
+                assert_eq!(
+                    remote_main().await?.commit_id,
+                    clone_commit.id,
+                    "a force push from a clone that diverged from the remote replaces its head"
+                );
 
                 Ok(())
             })

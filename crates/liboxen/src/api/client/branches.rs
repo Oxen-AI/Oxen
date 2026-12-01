@@ -5,10 +5,9 @@ use crate::model::{Branch, Commit, LocalRepository, RemoteRepository};
 use crate::opts::PaginateOpts;
 use crate::view::{
     BranchNewFromBranchName, BranchNewFromCommitId, BranchRemoteMerge, BranchResponse,
-    CommitResponse, ListBranchesResponse, PaginatedEntryVersions, PaginatedEntryVersionsResponse,
-    StatusMessage,
+    BranchUpdate, CommitResponse, ListBranchesResponse, PaginatedEntryVersions,
+    PaginatedEntryVersionsResponse, StatusMessage,
 };
-use serde_json::json;
 use std::path::Path;
 
 #[tracing::instrument(skip_all)]
@@ -115,18 +114,22 @@ pub async fn list(repository: &RemoteRepository) -> Result<Vec<Branch>, OxenErro
     Ok(response.branches)
 }
 
-/// Update a remote branch to point to a new commit
+/// Update a remote branch to point to a new commit. With `expected_commit_id` set, the server moves
+/// the branch only if its head is still that commit, and answers HTTP 409 otherwise.
 pub async fn update(
     repository: &RemoteRepository,
-    branch_name: impl AsRef<str>,
+    branch_name: &str,
     commit: &Commit,
+    expected_commit_id: Option<&str>,
 ) -> Result<Branch, OxenError> {
-    let branch_name = branch_name.as_ref();
     let uri = format!("/branches/{branch_name}");
     let url = api::endpoint::url_from_repo(repository, &uri)?;
     log::debug!("api::client::branches::update url: {url}");
 
-    let params = serde_json::to_string(&json!({ "commit_id": commit.id }))?;
+    let params = serde_json::to_string(&BranchUpdate {
+        commit_id: commit.id.clone(),
+        expected_commit_id: expected_commit_id.map(str::to_string),
+    })?;
     let client = client::new_for_url(&url)?;
     let res = client.put(&url).body(params).send().await?;
     let body = client::parse_json_body(&url, res).await?;

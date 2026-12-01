@@ -403,30 +403,9 @@ impl error::ResponseError for OxenHttpError {
                             .insert_header(("Retry-After", "1"))
                             .json(error_json)
                     }
-                    OxenError::BranchHeadMismatch {
-                        branch,
-                        expected,
-                        actual,
-                    } => {
-                        tracing::warn!(
-                            oxen.branch_name = %branch,
-                            oxen.expected_commit_id = ?expected,
-                            oxen.actual_commit_id = ?actual,
-                            "Refused to move a branch another write moved first"
-                        );
-                        let error_json = json!({
-                            "error": {
-                                "type": "branch_head_mismatch",
-                                "title": "Branch moved during the write",
-                                "detail": error.to_string(),
-                            },
-                            "status": STATUS_ERROR,
-                            "status_message": "too_many_requests",
-                        });
-                        HttpResponse::TooManyRequests()
-                            .insert_header(("Retry-After", "1"))
-                            .json(error_json)
-                    }
+                    OxenError::BranchHeadMismatch { .. } => HttpResponse::TooManyRequests()
+                        .insert_header(("Retry-After", "1"))
+                        .json(branch_head_mismatch_body(error, "too_many_requests")),
                     OxenError::VersionUploadNotFound(upload_id) => {
                         tracing::warn!(%upload_id, "Version upload not found");
                         HttpResponse::NotFound()
@@ -1293,6 +1272,36 @@ impl error::ResponseError for OxenHttpError {
             }
         }
     }
+}
+
+/// Log a refused [`OxenError::BranchHeadMismatch`] and return the error body every response to one
+/// carries, with the given `status_message`.
+pub(crate) fn branch_head_mismatch_body(
+    error: &OxenError,
+    status_message: &str,
+) -> serde_json::Value {
+    if let OxenError::BranchHeadMismatch {
+        branch,
+        expected,
+        actual,
+    } = error
+    {
+        tracing::warn!(
+            oxen.branch_name = %branch,
+            oxen.expected_commit_id = ?expected,
+            oxen.actual_commit_id = ?actual,
+            "Refused to move a branch another write moved first"
+        );
+    }
+    json!({
+        "error": {
+            "type": "branch_head_mismatch",
+            "title": "Branch moved during the write",
+            "detail": error.to_string(),
+        },
+        "status": STATUS_ERROR,
+        "status_message": status_message,
+    })
 }
 
 /// Convert a [`duckdb::Error`] into a HTTP bad request error.

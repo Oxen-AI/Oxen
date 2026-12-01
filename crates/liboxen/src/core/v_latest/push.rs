@@ -1,4 +1,5 @@
 use futures::prelude::*;
+use reqwest::StatusCode;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -146,7 +147,7 @@ async fn push_to_new_branch(
     Ok(())
 }
 
-async fn push_to_existing_branch(
+pub(crate) async fn push_to_existing_branch(
     repo: &LocalRepository,
     commit: &Commit,
     remote_repo: &RemoteRepository,
@@ -160,74 +161,76 @@ async fn push_to_existing_branch(
         return Ok(());
     }
 
-    match repositories::commits::list_from(repo, &commit.id) {
-        Ok(commits) => {
-            let is_ahead = commits.iter().any(|c| c.id == remote_branch.commit_id);
-
-            if is_ahead {
-                // Fast-forward: push only the new commits
-                let latest_remote_commit =
-                    repositories::commits::get_by_id(repo, &remote_branch.commit_id)?.ok_or_else(
-                        || OxenError::RevisionNotFound(remote_branch.commit_id.clone().into()),
-                    )?;
-
-                let mut commits =
-                    repositories::commits::list_between(repo, &latest_remote_commit, commit)?;
-                commits.reverse();
-
-                push_commits(
-                    repo,
-                    remote_repo,
-                    Some(latest_remote_commit),
-                    commit,
-                    commits,
-                    opts,
-                    reporter,
-                )
-                .await?;
-                api::client::branches::update(remote_repo, &remote_branch.name, commit).await?;
-            } else if opts.force {
-                // Force push: push the full history and update the branch pointer
-                log::info!(
-                    "Force pushing branch '{}' to {}",
-                    remote_branch.name,
-                    commit.id
-                );
-                // The remote's own head for this branch, rather than its default branch, so both
-                // the upload filter and the repair are scoped to what this branch adds. The
-                // default branch still stands in where this clone has never fetched that head,
-                // which keeps the upload filter a base rather than none.
-                let latest_remote_commit =
-                    match repositories::commits::get_by_id(repo, &remote_branch.commit_id)? {
-                        Some(remote_head) => Some(remote_head),
-                        None => find_latest_remote_commit(repo, remote_repo).await?,
-                    };
-                let history = commits;
-
-                push_commits(
-                    repo,
-                    remote_repo,
-                    latest_remote_commit,
-                    commit,
-                    history,
-                    opts,
-                    reporter,
-                )
-                .await?;
-                api::client::branches::update(remote_repo, &remote_branch.name, commit).await?;
-            } else {
-                // Behind and not forcing
-                let err_str = format!(
-                    "Branch {} is behind remote commit {}.\nRun `oxen pull` to update your local branch, or use `oxen push --force` to force push.",
-                    remote_branch.name, remote_branch.commit_id
-                );
-                return Err(OxenError::basic_str(err_str));
-            }
-        }
-        Err(err) => {
-            return Err(err);
-        }
+    let commits = repositories::commits::list_from(repo, &commit.id)?;
+    let is_ahead = commits.iter().any(|c| c.id == remote_branch.commit_id);
+    let (latest_remote_commit, history) = if is_ahead {
+        // Fast-forward: push only the new commits
+        let latest_remote_commit =
+            repositories::commits::get_by_id(repo, &remote_branch.commit_id)?.ok_or_else(|| {
+                OxenError::RevisionNotFound(remote_branch.commit_id.clone().into())
+            })?;
+        let mut new_commits =
+            repositories::commits::list_between(repo, &latest_remote_commit, commit)?;
+        new_commits.reverse();
+        (Some(latest_remote_commit), new_commits)
+    } else if opts.force {
+        // Force push: push the full history
+        log::info!(
+            "Force pushing branch '{}' to {}",
+            remote_branch.name,
+            commit.id
+        );
+        // The remote's own head for this branch, rather than its default branch, so both the
+        // upload filter and the repair are scoped to what this branch adds. The default branch
+        // still stands in where this clone has never fetched that head, which keeps the upload
+        // filter a base rather than none.
+        let latest_remote_commit =
+            match repositories::commits::get_by_id(repo, &remote_branch.commit_id)? {
+                Some(remote_head) => Some(remote_head),
+                None => find_latest_remote_commit(repo, remote_repo).await?,
+            };
+        (latest_remote_commit, commits)
+    } else {
+        return Err(OxenError::RemoteBranchAhead {
+            branch: remote_branch.name.clone(),
+            commit_id: remote_branch.commit_id.clone(),
+        });
     };
+
+    push_commits(
+        repo,
+        remote_repo,
+        latest_remote_commit,
+        commit,
+        history,
+        opts,
+        reporter,
+    )
+    .await?;
+    // Unless forced, the server refuses with a 409 if another push moved the branch since it was
+    // read above, which would otherwise drop that push's commits from the branch.
+    let updated = api::client::branches::update(
+        remote_repo,
+        &remote_branch.name,
+        commit,
+        (!opts.force).then_some(remote_branch.commit_id.as_str()),
+    )
+    .await;
+    if !opts.force
+        && let Err(OxenError::HttpStatusError {
+            status: StatusCode::CONFLICT,
+            ..
+        }) = &updated
+        && let Ok(Some(moved)) =
+            api::client::branches::get_by_name(remote_repo, &remote_branch.name).await
+        && moved.commit_id != remote_branch.commit_id
+    {
+        return Err(OxenError::RemoteBranchAhead {
+            branch: moved.name,
+            commit_id: moved.commit_id,
+        });
+    }
+    updated?;
 
     Ok(())
 }

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use crate::errors::OxenHttpError;
+use crate::errors::{OxenHttpError, branch_head_mismatch_body};
 use crate::helpers::{get_repo, get_repo_async};
 use crate::params::{PageNumQuery, app_data, path_param};
 
@@ -9,6 +9,7 @@ use actix_web::{HttpRequest, HttpResponse, web};
 use liboxen::core::repo_locks;
 use liboxen::error::OxenError;
 use liboxen::model::LocalRepository;
+use liboxen::view::http::MSG_CONFLICT;
 use liboxen::view::{
     BranchNewFromBranchName, BranchNewFromCommitId, BranchRemoteMerge, BranchResponse,
     BranchUpdate, CommitResponse, ListBranchesResponse, PaginatedEntryVersionsResponse,
@@ -274,15 +275,17 @@ pub async fn delete(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHtt
     ),
     request_body(
         content = BranchUpdate,
-        description = "The commit ID to update the branch head to.",
+        description = "The commit ID to update the branch head to, and optionally the head the caller read, which the branch must still be at.",
         example = json!({
-            "commit_id": "84c76a5b2e9a2637f9091991475c404d"
+            "commit_id": "84c76a5b2e9a2637f9091991475c404d",
+            "expected_commit_id": "1f0e2d3c4b5a69788796a5b4c3d2e1f0"
         })
     ),
     responses(
         (status = 200, description = "Branch updated", body = BranchResponse),
         (status = 400, description = "Bad Request"),
-        (status = 404, description = "Branch or Commit not found")
+        (status = 404, description = "Branch or Commit not found"),
+        (status = 409, description = "The branch is no longer at `expected_commit_id`")
     )
 )]
 pub async fn update(
@@ -303,13 +306,25 @@ pub async fn update(
     // check to what changed since the branch's current head.
     repositories::branches::verify_advance_to(&repository, &data.commit_id, branch_name).await?;
 
-    let branch =
-        repositories::branches::update_async(&repository, branch_name, &data.commit_id).await?;
-
-    Ok(HttpResponse::Ok().json(BranchResponse {
-        status: StatusMessage::resource_updated(),
-        branch,
-    }))
+    let updated = repositories::branches::update_async(
+        &repository,
+        branch_name,
+        &data.commit_id,
+        data.expected_commit_id.as_deref(),
+    )
+    .await;
+    match updated {
+        Ok(branch) => Ok(HttpResponse::Ok().json(BranchResponse {
+            status: StatusMessage::resource_updated(),
+            branch,
+        })),
+        // Sending the same update again can never succeed, so this is a 409 where the
+        // server's other head mismatches are a 429 to retry.
+        Err(err @ OxenError::BranchHeadMismatch { .. }) => {
+            Ok(HttpResponse::Conflict().json(branch_head_mismatch_body(&err, MSG_CONFLICT)))
+        }
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Merge a commit into a branch

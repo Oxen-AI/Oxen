@@ -608,13 +608,22 @@ pub enum OxenError {
     /// `compare_and_swap_branch_commit_id` saw a branch head that did not match the expected
     /// previous value. `expected = None` means the caller expected the branch to be absent;
     /// `actual = None` means the branch was absent at the time of the swap attempt. oxen-server
-    /// maps this to HTTP 429 with `Retry-After`.
+    /// maps this to HTTP 429 with `Retry-After`, except on `PUT branches/{name}`, which answers
+    /// 409.
     #[error("Branch '{branch}' head mismatch: expected {expected:?}, found {actual:?}")]
     BranchHeadMismatch {
         branch: String,
         expected: Option<String>,
         actual: Option<String>,
     },
+
+    /// A push refused because the remote branch is at `commit_id`, which the pushed commit does not
+    /// descend from, whether the push saw it before uploading or another push moved the branch
+    /// there while this one ran. Raised by the client only.
+    #[error(
+        "Branch '{branch}' on the remote is at commit {commit_id}, which this push does not include"
+    )]
+    RemoteBranchAhead { branch: String, commit_id: String },
 
     /// No version upload has this id on this server: it never began, it already finished or
     /// expired, or the server restarted since it began. oxen-server maps this to HTTP 404.
@@ -955,6 +964,9 @@ impl OxenError {
             BranchHeadMismatch { .. } => {
                 "Another write moved the branch while this commit was being written. Retry the commit."
             }
+            RemoteBranchAhead { .. } => {
+                "Run `oxen pull` to bring in the remote's commits and push again, or replace them with `oxen push --force`."
+            }
             RevisionNotFound(_) => {
                 "Check available branches with `oxen branch --all` or commits with `oxen log`."
             }
@@ -1164,6 +1176,7 @@ impl OxenError {
             OxenError::VersionStoreDataMissing { .. } => true,
             OxenError::VersionStoreBlobMissing { .. } => true,
             OxenError::RemotePointsAtDifferentRepo { .. } => true,
+            OxenError::RemoteBranchAhead { .. } => true,
             OxenError::RepoUuidTaken(_) => true,
             OxenError::UnknownRemoteResponseStatus(_) => true,
             OxenError::MerkleNodesOnFilesystem(_) => true,
