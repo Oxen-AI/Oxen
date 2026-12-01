@@ -79,15 +79,31 @@ pub async fn get_repo_async(
     Ok(repo)
 }
 
-// Helper function for user creation
+/// The detail of the 400 a request gets when the commit it has the server write lacks an author
+/// name or email.
+pub(crate) const MISSING_COMMIT_AUTHOR: &str = "Commits need an author name and email. Set them \
+    with `oxen config --name \"Your Name\" --email you@example.com` and try again.";
+
+/// Refuses a commit author whose `name` or `email` is blank, with a 400 carrying
+/// [`MISSING_COMMIT_AUTHOR`].
+pub(crate) fn require_commit_author(name: &str, email: &str) -> Result<(), OxenHttpError> {
+    if name.trim().is_empty() || email.trim().is_empty() {
+        return Err(OxenHttpError::BadRequest(MISSING_COMMIT_AUTHOR.into()));
+    }
+    Ok(())
+}
+
+/// The author of a commit the server writes: `name` and `email`, or a 400 carrying
+/// [`MISSING_COMMIT_AUTHOR`] when either is missing or blank.
 pub fn create_user_from_options(
     name: Option<String>,
     email: Option<String>,
 ) -> actix_web::Result<User, OxenHttpError> {
-    Ok(User {
-        name: name.ok_or_else(|| OxenHttpError::BadRequest("Name is required".into()))?,
-        email: email.ok_or_else(|| OxenHttpError::BadRequest("Email is required".into()))?,
-    })
+    let (Some(name), Some(email)) = (name, email) else {
+        return Err(OxenHttpError::BadRequest(MISSING_COMMIT_AUTHOR.into()));
+    };
+    require_commit_author(&name, &email)?;
+    Ok(User { name, email })
 }
 
 pub fn expose_response_header(builder: &mut HttpResponseBuilder, header_name: header::HeaderName) {

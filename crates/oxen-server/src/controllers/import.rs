@@ -21,6 +21,7 @@ use liboxen::repositories::add::add_all;
 use liboxen::repositories::branches;
 use liboxen::repositories::commits::{commit_with_user, head_commit_maybe_async};
 use liboxen::repositories::tree::get_node_by_path_async;
+use liboxen::util;
 use liboxen::view::{CommitResponse, StatusMessage};
 
 #[derive(ToSchema, Deserialize)]
@@ -321,7 +322,25 @@ async fn handle_initial_upload_zip_empty_repo(
     let (message, name, email, temp_files) =
         parse_multipart_fields_for_upload_zip(payload, &root_dir, &path).await?;
 
-    let user = create_user_from_options(name.clone(), email.clone())?;
+    let user = match create_user_from_options(name, email) {
+        Ok(user) => user,
+        Err(err) => {
+            // The zips sit in the repository's directory, and only unzipping one removes it.
+            let zips: Vec<_> = temp_files.into_iter().map(|f| f.temp_file_path).collect();
+            let removed =
+                tasks::spawn_blocking(move || zips.iter().try_for_each(util::fs::remove_file))
+                    .await
+                    .map_err(OxenError::from)
+                    .and_then(|removed| removed);
+            if let Err(remove_err) = removed {
+                tracing::warn!(
+                    exception.message = ?remove_err,
+                    "Could not remove a zip upload refused for its author"
+                );
+            }
+            return Err(err);
+        }
+    };
     let commit_message = message.unwrap_or("Upload zip file".to_string());
 
     // Unzip the files and add
@@ -626,6 +645,28 @@ mod tests {
                 .unwrap()
                 .contains("Invalid resource"),
             "the zip upload refuses a `..` in its destination before reading the archive"
+        );
+
+        // A zip with no author email is refused, and leaves nothing in the repository's directory.
+        let zip = sync_dir.join("upload.zip");
+        util::fs::write_to_path(&zip, "not unzipped")?;
+        let mut form = MultiPartFormDataBuilder::new();
+        form.with_file(zip, "file", "application/zip", "upload.zip");
+        form.with_text("name", "Bessie");
+        form.with_text("email", "");
+        let (header, payload) = form.build();
+        let req = TestRequest::post()
+            .uri(&format!(
+                "/oxen/{namespace}/{repo_name}/import/upload/main/data"
+            ))
+            .insert_header(header)
+            .set_payload(payload)
+            .to_request();
+        let resp = actix_web::test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            !repo.path.join("data/upload.zip").exists(),
+            "a zip refused for its author is removed from the repository's directory"
         );
 
         util::fs::create_dir_all(repo.path.join("data"))?;

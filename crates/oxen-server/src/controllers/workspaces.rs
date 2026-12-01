@@ -1,5 +1,5 @@
 use crate::errors::{OxenHttpError, WorkspaceBranch};
-use crate::helpers::get_repo_async;
+use crate::helpers::{get_repo_async, require_commit_author};
 use crate::middleware::with_repo_exclusive_for_client;
 use crate::params::{NameParam, app_data, path_param};
 use crate::tasks;
@@ -436,6 +436,7 @@ pub async fn commit(req: HttpRequest, body: String) -> Result<HttpResponse, Oxen
             return Ok(HttpResponse::BadRequest().json(StatusMessage::error(err.to_string())));
         }
     };
+    require_commit_author(&data.author, &data.email)?;
 
     let Some(workspace) = repositories::workspaces::get_async(&repo, &workspace_id).await? else {
         return Ok(HttpResponse::NotFound()

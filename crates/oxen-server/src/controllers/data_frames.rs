@@ -1,5 +1,5 @@
 use crate::errors::OxenHttpError;
-use crate::helpers::get_repo;
+use crate::helpers::{create_user_from_options, get_repo};
 use crate::params::df_opts_query::{self, DFOptsQuery};
 use crate::params::{app_data, parse_resource, path_param};
 use crate::tasks;
@@ -233,16 +233,15 @@ pub async fn from_directory(
         }
     };
 
+    let user = create_user_from_options(data.user_name, data.user_email)?;
     let output_path = data.output_path.unwrap_or("".to_string());
     let extra_columns = data.extra_columns.unwrap_or(vec![]);
     let commit_message = data.commit_message.unwrap_or("".to_string());
-    let user_email = data.user_email.unwrap_or("".to_string());
     let recursive = data.recursive.unwrap_or(false);
     let temp_workspace = repositories::workspaces::create_temporary(&repo, &commit).await?;
-    let user_name = data.user_name.unwrap_or("".to_string());
     let new_commit = NewCommitBody {
-        author: user_name,
-        email: user_email,
+        author: user.name,
+        email: user.email,
         message: commit_message,
     };
     let commit = repositories::workspaces::data_frames::from_directory(
