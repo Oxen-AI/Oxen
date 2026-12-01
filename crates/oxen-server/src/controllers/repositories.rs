@@ -1,7 +1,7 @@
 use crate::app_data::OxenAppData;
 use crate::config::identity_policy::IdentitySource;
 use crate::errors::OxenHttpError;
-use crate::helpers::get_repo_async;
+use crate::helpers::{create_user_from_options, get_repo_async, require_commit_author};
 use crate::params::{
     app_data, path_param, reject_invalid_namespace_name, reject_invalid_repo_name,
 };
@@ -29,7 +29,6 @@ use liboxen::view::{
 };
 
 use actix_multipart::Multipart; // Gives us Multipart
-use liboxen::model::User;
 
 use actix_web::{HttpRequest, HttpResponse, Result, web};
 use serde_json::from_slice;
@@ -385,14 +384,7 @@ async fn handle_multipart_creation(
                 files.push(FileNew {
                     path: PathBuf::from(&filename),
                     contents: FileContents::Binary(contents),
-                    user: User {
-                        name: name
-                            .clone()
-                            .ok_or_else(|| OxenHttpError::BadRequest("Name is required".into()))?,
-                        email: email
-                            .clone()
-                            .ok_or_else(|| OxenHttpError::BadRequest("Email is required".into()))?,
-                    },
+                    user: create_user_from_options(name.clone(), email.clone())?,
                 });
             }
             _ => continue,
@@ -424,6 +416,9 @@ async fn create_repo_response(
 ) -> actix_web::Result<HttpResponse, OxenHttpError> {
     reject_invalid_namespace_name(data.namespace_name.as_deref())?;
     reject_invalid_repo_name(data.repo_name.as_deref())?;
+    for file in data.files.iter().flatten() {
+        require_commit_author(&file.user.name, &file.user.email)?;
+    }
     data.storage_kind = Some(app_data.config.storage.resolve(data.storage_kind)?);
     let namespace = data.namespace.clone();
     let name = data.name.clone();
@@ -1118,6 +1113,29 @@ mod tests {
             NameTable::new(&sync_dir).get("bessie", "seeded")?,
             None,
             "a create refused for a seed file path gives its name back"
+        );
+
+        let mut unauthored =
+            RepoNew::from_namespace_name(&namespace, Uuid::new_v4().to_string(), None);
+        unauthored.repo_uuid = Some(Uuid::new_v4());
+        unauthored.namespace_name = Some("bessie".to_string());
+        unauthored.repo_name = Some("unauthored".to_string());
+        unauthored.files = Some(vec![FileNew {
+            path: PathBuf::from("README.md"),
+            contents: FileContents::Text("seed".to_string()),
+            user: User {
+                name: "Bessie".to_string(),
+                email: " ".to_string(),
+            },
+        }]);
+        let err = super::create_repo_response(&app_data, unauthored)
+            .await
+            .expect_err("a seed file without an author email must be refused");
+        assert_eq!(err.error_response().status(), http::StatusCode::BAD_REQUEST);
+        assert_eq!(
+            NameTable::new(&sync_dir).get("bessie", "unauthored")?,
+            None,
+            "a create refused for its seed files' author takes no name"
         );
 
         test::cleanup_sync_dir(&sync_dir)?;
