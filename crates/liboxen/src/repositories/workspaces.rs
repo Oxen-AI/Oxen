@@ -569,10 +569,11 @@ pub fn get_non_editable_by_commit_id(
     ))
 }
 
-/// Delete `workspace`, waiting for its lock.
+/// Delete `workspace`, waiting for its lock. Takes the lock without loading the workspace again,
+/// so a workspace whose config is unreadable or missing still deletes.
 pub fn delete(workspace: &Workspace) -> Result<(), OxenError> {
-    let (guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    delete_locked(&workspace, &guard)
+    let guard = repo_locks::take_workspace_lock(workspace);
+    delete_locked(workspace, &guard)
 }
 
 /// [`delete`] for a caller that holds `workspace`'s lock.
@@ -931,6 +932,7 @@ mod tests {
             case_temporary_workspace_cleanup(&repo).await?;
             case_edits_wait_only_for_their_own_workspace(&repo).await?;
             case_edits_reach_a_workspace_whose_config_lacks_its_id(&repo).await?;
+            case_delete_removes_a_workspace_whose_config_is_gone(&repo).await?;
             case_commit_leaves_a_held_staged_db_handle_usable(&repo).await?;
             case_delete_keeps_the_workspace_while_the_staged_db_is_held(&repo).await?;
             case_concurrent_create_with_name_exactly_one_succeeds(&repo).await?;
@@ -1267,6 +1269,24 @@ mod tests {
         assert!(
             repositories::workspaces::files::exists(&loaded, Path::new("no-id.txt"))?,
             "an add to a workspace whose config lacks its id should stage the file"
+        );
+        Ok(())
+    }
+
+    // A workspace whose config is gone still deletes.
+    async fn case_delete_removes_a_workspace_whose_config_is_gone(
+        repo: &LocalRepository,
+    ) -> Result<(), OxenError> {
+        let head = repositories::commits::head_commit(repo)?;
+        let configless = create(repo, &head, "wid-no-config", true)?;
+        let dir = configless.dir();
+        let config_path =
+            Workspace::existing_config_path_from_dir(&dir).expect("a new workspace has a config");
+        util::fs::remove_file(&config_path)?;
+        delete(&configless)?;
+        assert!(
+            !dir.exists(),
+            "a workspace whose config is gone should still delete"
         );
         Ok(())
     }

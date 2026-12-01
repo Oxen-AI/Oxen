@@ -299,8 +299,9 @@ fn reload(workspace: &Workspace) -> Result<Workspace, OxenError> {
         .ok_or_else(|| OxenError::WorkspaceNotFound(workspace.id.clone().into()))
 }
 
-/// Wait for `workspace`'s lock and take it, blocking the thread.
-fn take_workspace_lock(workspace: &Workspace) -> WorkspaceGuard {
+/// Wait for `workspace`'s lock and take it, blocking the thread, without loading the workspace
+/// again, for a delete that must not depend on its config.
+pub(crate) fn take_workspace_lock(workspace: &Workspace) -> WorkspaceGuard {
     let workspace_dir = workspace.workspace_repo.path.clone();
     let table = &*WORKSPACE_LOCKS;
     let mut locks = table.locks.lock();
