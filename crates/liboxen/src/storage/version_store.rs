@@ -250,7 +250,33 @@ pub trait VersionUpload: Send + Sync {
     async fn abort(&self) -> Result<(), OxenError>;
 }
 
+/// Reads `hash` as a version file's hash, which is what a backend turns into a path or key.
+///
+/// A backend keys a version file by the hash's canonical spelling, so a caller that spells one
+/// differently, with leading zeros or in upper case, reaches the file it already stored.
+pub(crate) fn parse_version_hash(hash: &str) -> Result<MerkleHash, OxenError> {
+    hash.parse()
+        .map_err(|_| OxenError::InvalidVersionHash(hash.into()))
+}
+
+/// Whether a store's listing may hand `entry` back, which it may not unless `entry` is a version
+/// file's hash spelled the way the store writes it, so that a caller deleting or reading what a
+/// listing gave it reaches the entry it was given. Warns about each entry it turns down.
+pub(crate) fn is_listable_version_hash(entry: &str) -> bool {
+    if parse_version_hash(entry).is_ok_and(|digest| digest.to_string() == entry) {
+        return true;
+    }
+    tracing::warn!(
+        oxen.version_store_entry = %entry,
+        "Version store has an entry that is not a version file's hash"
+    );
+    false
+}
+
 /// Trait defining operations for version file storage backends
+///
+/// Every method taking a `hash: &str` answers [`OxenError::InvalidVersionHash`] for a string
+/// [`parse_version_hash`] refuses, rather than building a location from it.
 #[async_trait]
 pub trait VersionStore: Debug + Send + Sync + 'static {
     /// Initialize the storage backend
@@ -617,7 +643,7 @@ pub trait VersionStore: Debug + Send + Sync + 'static {
     async fn delete_version(&self, hash: &str) -> Result<(), OxenError>;
 
     /// Delete the version file of every hash in `hashes`, with its chunks and derived versions,
-    /// skipping any hash the store does not hold.
+    /// skipping any version file the store does not hold.
     ///
     /// The default implementation deletes each hash with `delete_version` in parallel, bounded by
     /// `MAX_CONCURRENT_VERSION_PROBES`.
