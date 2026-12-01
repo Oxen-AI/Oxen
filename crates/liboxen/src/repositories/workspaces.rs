@@ -930,6 +930,7 @@ mod tests {
             #[cfg(not(windows))]
             case_temporary_workspace_cleanup(&repo).await?;
             case_edits_wait_only_for_their_own_workspace(&repo).await?;
+            case_edits_reach_a_workspace_whose_config_lacks_its_id(&repo).await?;
             case_commit_leaves_a_held_staged_db_handle_usable(&repo).await?;
             case_delete_keeps_the_workspace_while_the_staged_db_is_held(&repo).await?;
             case_concurrent_create_with_name_exactly_one_succeeds(&repo).await?;
@@ -1246,6 +1247,27 @@ mod tests {
             &path
         )?);
 
+        Ok(())
+    }
+
+    // A workspace whose config does not record its id, as older versions wrote it, takes edits under
+    // its lock.
+    async fn case_edits_reach_a_workspace_whose_config_lacks_its_id(
+        repo: &LocalRepository,
+    ) -> Result<(), OxenError> {
+        let head = repositories::commits::head_commit(repo)?;
+        let dir = create(repo, &head, "wid-no-id", true)?.dir();
+        let mut config = read_config(&dir)?.expect("a new workspace has a config");
+        config.workspace_id = None;
+        write_config(&dir, &config)?;
+        let loaded = get_by_dir(repo, &dir)?.expect("the workspace loads without its id");
+        let added = loaded.workspace_repo.path.join("no-id.txt");
+        util::fs::write_to_path(&added, "added")?;
+        repositories::workspaces::files::add(&loaded, &added).await?;
+        assert!(
+            repositories::workspaces::files::exists(&loaded, Path::new("no-id.txt"))?,
+            "an add to a workspace whose config lacks its id should stage the file"
+        );
         Ok(())
     }
 
