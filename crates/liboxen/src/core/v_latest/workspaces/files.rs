@@ -130,7 +130,8 @@ async fn add_stored_version_file_locked(
     lines: Option<LineCounts>,
     _guard: &WorkspaceGuard,
 ) -> Result<PathBuf, OxenError> {
-    let inspect = |dst_path| inspect_stored_version(workspace, dst_path, file_hash, size, lines);
+    let inspect =
+        |dst_path| inspect_stored_version(workspace, dst_path, file_hash, Some(size), lines);
     let committed = CommittedFiles::load(workspace).await?;
     let file =
         VersionFileToStage::prepare_stored(&committed, dst_path.to_path_buf(), file_hash, inspect)
@@ -147,13 +148,14 @@ async fn add_stored_version_file_locked(
     Ok(dst_path.to_path_buf())
 }
 
-/// Inspect the version file `file_hash`, `size` bytes long, which the store has, to stage at
-/// `dst_path`. `lines` are its line counts, when they were taken as it arrived.
+/// Inspect the version file `file_hash`, which the store has, to stage at `dst_path`. `size` is its
+/// length in bytes, read from the store when `None`, and `lines` are its line counts, when they were
+/// taken as it arrived.
 async fn inspect_stored_version(
     workspace: &Workspace,
     dst_path: PathBuf,
     file_hash: MerkleHash,
-    size: u64,
+    size: Option<u64>,
     lines: Option<LineCounts>,
 ) -> Result<InspectedVersionFile, OxenError> {
     let store = workspace.base_repo.version_store();
@@ -169,6 +171,10 @@ async fn inspect_stored_version(
             region,
             endpoint_url,
         } => {
+            let size = match size {
+                Some(size) => size,
+                None => store.get_version_size(&file_hash.to_string()).await?,
+            };
             let version = StoredVersion::new(
                 store,
                 file_hash,
@@ -186,6 +192,7 @@ async fn inspect_stored_version(
 /// The files a workspace's commit has, for looking them up by path.
 pub struct CommittedFiles {
     repo: LocalRepository,
+    commit_id: String,
     dir_hashes: HashMap<PathBuf, MerkleHash>,
 }
 
@@ -195,7 +202,11 @@ impl CommittedFiles {
         let (repo, commit) = (workspace.base_repo.clone(), workspace.commit.clone());
         tasks::spawn_blocking(move || {
             let dir_hashes = CommitMerkleTree::dir_hashes(&repo, &commit)?;
-            Ok(Arc::new(Self { repo, dir_hashes }))
+            Ok(Arc::new(Self {
+                repo,
+                commit_id: commit.id,
+                dir_hashes,
+            }))
         })
         .await?
     }
@@ -279,6 +290,26 @@ impl VersionFileToStage {
             file: inspect(dst_path).await?,
             committed: node.map(Box::new),
         })
+    }
+
+    /// This file, prepared again against `committed`, the files of the commit `workspace` is on,
+    /// reading what its metadata needs from the version store when it was prepared as content the
+    /// earlier commit had.
+    async fn prepare_again(
+        self,
+        workspace: &Workspace,
+        committed: &Arc<CommittedFiles>,
+    ) -> Result<Self, OxenError> {
+        let (dst_path, hash) = (self.dst_path().to_path_buf(), self.hash());
+        Self::prepare_stored(committed, dst_path, hash, |dst_path| async move {
+            match self {
+                Self::Changed { file, .. } => Ok(file),
+                Self::AlreadyCommitted { .. } => {
+                    inspect_stored_version(workspace, dst_path, hash, None, None).await
+                }
+            }
+        })
+        .await
     }
 
     /// The path in the workspace to stage it at.
@@ -369,34 +400,50 @@ impl InspectedVersionFile {
     }
 }
 
-/// Stage a batch of version files into the workspace. The version store must already hold every
-/// file.
+/// Stage a batch of version files into the workspace, each prepared against `prepared_against`. The
+/// version store must already hold every file. A file is checked again against the commit the
+/// workspace is on when it stages, for a commit that lands after the files were prepared.
 ///
 /// Returns the destination paths that staged, plus a per-file error for each that did not. Each
 /// error's message leaves out the cause, which is logged.
 pub async fn add_version_files(
     workspace: &Workspace,
+    prepared_against: &CommittedFiles,
     files: Vec<VersionFileToStage>,
 ) -> Result<(Vec<PathBuf>, Vec<ErrorFileInfo>), OxenError> {
+    let prepared_against = prepared_against.commit_id.clone();
     repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
-        add_version_files_locked(&workspace, files, &guard).await
+        add_version_files_locked(&workspace, &prepared_against, files, &guard).await
     })
     .await
 }
 
 async fn add_version_files_locked(
     workspace: &Workspace,
+    prepared_against: &str,
     files: Vec<VersionFileToStage>,
     _guard: &WorkspaceGuard,
 ) -> Result<(Vec<PathBuf>, Vec<ErrorFileInfo>), OxenError> {
     let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
     let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+    let moved_to = if workspace.commit.id == prepared_against {
+        None
+    } else {
+        Some(CommittedFiles::load(workspace).await?)
+    };
 
     let mut staged_paths = Vec::with_capacity(files.len());
     let mut err_files = vec![];
     for file in files {
         let (dst_path, hash) = (file.dst_path().to_path_buf(), file.hash());
-        match stage_version_file(workspace, file, &staged_db_manager, &seen_dirs).await {
+        let staged = async {
+            let file = match &moved_to {
+                Some(committed) => file.prepare_again(workspace, committed).await?,
+                None => file,
+            };
+            stage_version_file(workspace, file, &staged_db_manager, &seen_dirs).await
+        };
+        match staged.await {
             Ok(_) => staged_paths.push(dst_path),
             Err(e) => {
                 tracing::error!(
@@ -1531,7 +1578,7 @@ async fn copy_locked(
             workspace,
             new_path.to_path_buf(),
             *source.hash(),
-            source.num_bytes(),
+            Some(source.num_bytes()),
             None,
         )
         .await?;
@@ -1916,9 +1963,24 @@ fn restore_indexes(workspace: &Workspace, moved: &[(&Path, &Path)]) {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use reqwest::dns::Resolve;
+    use std::path::Path;
+    use std::sync::Arc;
 
-    use super::{PublicAddrResolver, is_private_ip};
+    use super::{
+        CommittedFiles, InspectedVersionFile, PublicAddrResolver, VersionFileToStage,
+        add_version_files, is_private_ip,
+    };
+    use crate::core::staged::staged_db_manager::get_staged_db_manager;
+    use crate::core::v_latest::workspaces::commit::commit;
+    use crate::error::OxenError;
+    use crate::model::workspace::Workspace;
+    use crate::model::{MerkleHash, NewCommitBody, StagedEntryStatus};
+    use crate::repositories;
+    use crate::test;
+    use crate::util;
+    use crate::util::hasher::hash_buffer_128bit;
 
     #[test]
     fn test_is_private_ip() {
@@ -1983,5 +2045,130 @@ mod tests {
         .collect();
         assert!(!addrs.is_empty());
         assert!(addrs.iter().all(|addr| addr.ip().is_loopback()));
+    }
+
+    /// Writes `content` at `name` in `workspace` and stages it.
+    async fn stage(workspace: &Workspace, name: &str, content: &str) -> Result<(), OxenError> {
+        let path = workspace.workspace_repo.path.join(name);
+        util::fs::write_to_path(&path, content)?;
+        repositories::workspaces::files::add(workspace, &path).await?;
+        Ok(())
+    }
+
+    /// The hash of `content`, as an upload computes it.
+    fn content_hash(content: &str) -> MerkleHash {
+        MerkleHash::new(hash_buffer_128bit(content.as_bytes()))
+    }
+
+    /// Prepares `content` as an upload to `name` against `committed`, storing it as an upload does.
+    async fn prepare_upload(
+        workspace: &Workspace,
+        committed: &Arc<CommittedFiles>,
+        name: &str,
+        content: &'static str,
+    ) -> Result<VersionFileToStage, OxenError> {
+        let hash = content_hash(content);
+        VersionFileToStage::prepare(committed, name.into(), hash, |dst_path| async move {
+            let data = Bytes::from_static(content.as_bytes());
+            workspace
+                .base_repo
+                .version_store()
+                .store_version(&hash.to_string(), data.clone())
+                .await?;
+            InspectedVersionFile::from_bytes(dst_path, hash, data)
+        })
+        .await
+    }
+
+    /// An upload prepared against one commit stages against the commit its workspace is on once it
+    /// has the lock, so a commit that changes its paths in between neither drops a file nor stages
+    /// one as added where the commit has it.
+    #[tokio::test]
+    async fn test_upload_prepared_before_a_commit_stages_against_it() -> Result<(), OxenError> {
+        test::run_one_commit_local_repo_test_async(|repo| async move {
+            let head = repositories::commits::head_commit(&repo)?;
+            let name = "upload-across-a-commit";
+            let workspace = repositories::workspaces::create_with_name(
+                &repo,
+                &head,
+                name,
+                Some(name.to_string()),
+                true,
+            )
+            .await?;
+            let body = |message: &str| NewCommitBody {
+                author: "author".to_string(),
+                email: "email".to_string(),
+                message: message.to_string(),
+            };
+            // What the upload sends to each path, which the files were prepared against.
+            let (reverted, added, matched) = (
+                ("reverted.txt", "committed before the upload"),
+                ("added.txt", "uploaded where the commit adds a file"),
+                ("matched.txt", "uploaded as the commit adds it"),
+            );
+            stage(&workspace, reverted.0, reverted.1).await?;
+            commit(
+                &workspace,
+                &body("Commit the file the upload reverts to"),
+                "main",
+            )
+            .await?;
+            let workspace = repositories::workspaces::get(&repo, name)?
+                .expect("a named workspace outlives its commit");
+
+            let committed = CommittedFiles::load(&workspace).await?;
+            let mut files = vec![];
+            for (path, content) in [reverted, added, matched] {
+                files.push(prepare_upload(&workspace, &committed, path, content).await?);
+            }
+            assert!(
+                matches!(files[0], VersionFileToStage::AlreadyCommitted { .. }),
+                "the upload of reverted.txt should be prepared as the commit's content, or this \
+                 test no longer reaches the file a commit made stale"
+            );
+
+            stage(&workspace, reverted.0, "changed by the commit").await?;
+            stage(&workspace, added.0, "added by the commit").await?;
+            stage(&workspace, matched.0, matched.1).await?;
+            let moved_to = commit(&workspace, &body("Change the uploaded paths"), "main").await?;
+
+            // The upload still holds the workspace as it was when the files were prepared.
+            let (paths, err_files) = add_version_files(&workspace, &committed, files).await?;
+            assert!(
+                err_files.is_empty(),
+                "every file should stage: {err_files:?}"
+            );
+            assert_eq!(
+                paths.len(),
+                3,
+                "the response should report every file staged"
+            );
+
+            let workspace = repositories::workspaces::get(&repo, name)?
+                .expect("a named workspace outlives its commit");
+            assert_eq!(workspace.commit.id, moved_to.id);
+            let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+            for (path, content) in [reverted, added] {
+                let staged = staged_db_manager
+                    .read_from_staged_db(Path::new(path))?
+                    .unwrap_or_else(|| panic!("the upload of {path} should be staged"));
+                assert_eq!(
+                    staged.status,
+                    StagedEntryStatus::Modified,
+                    "{path} should stage as a change to the file the commit has there"
+                );
+                assert_eq!(*staged.node.file()?.hash(), content_hash(content));
+            }
+            assert!(
+                staged_db_manager
+                    .read_from_staged_db(Path::new(matched.0))?
+                    .is_none(),
+                "an upload of the content the commit has should stage nothing"
+            );
+
+            Ok(())
+        })
+        .await
     }
 }

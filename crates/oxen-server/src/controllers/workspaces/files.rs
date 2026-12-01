@@ -243,11 +243,12 @@ pub async fn add(req: HttpRequest, payload: Multipart) -> Result<HttpResponse, O
             .json(StatusMessageDescription::workspace_not_found(workspace_id)));
     };
 
+    let committed = CommittedFiles::load(&workspace).await?;
     let ReceivedParts {
         files,
         refused,
         failed,
-    } = save_parts(payload, &workspace, &directory).await?;
+    } = save_parts(payload, &workspace, &committed, &directory).await?;
     // A file that fails before staging leaves every file in the request unstaged, so this error
     // answer means the workspace is unchanged.
     if !failed.is_empty() || !refused.is_empty() {
@@ -266,7 +267,7 @@ pub async fn add(req: HttpRequest, payload: Multipart) -> Result<HttpResponse, O
         }));
     }
 
-    let (paths, err_files) = add_version_files(&workspace, files).await?;
+    let (paths, err_files) = add_version_files(&workspace, &committed, files).await?;
     if !err_files.is_empty() {
         return Ok(
             HttpResponse::InternalServerError().json(FilesNotStagedResponse {
@@ -479,8 +480,8 @@ struct ReceivedFile {
 
 /// Receive each file part of `payload` into memory, as [`receive_part_bytes`] does, and store the files
 /// in the repository's version store, several at once. A part's filename is its path in `workspace`
-/// relative to `directory`, and a part whose content `workspace`'s commit has at that path is
-/// neither stored nor inspected, unless the store has lost the commit's copy.
+/// relative to `directory`, and a part whose content `committed`, the files of `workspace`'s commit,
+/// has at that path is neither stored nor inspected, unless the store has lost the commit's copy.
 ///
 /// A part holding a file of more than `stream_segment_size()` bytes fails the whole upload with
 /// 413. Every other part comes back in [`ReceivedParts`], and each that is not ready to stage is
@@ -488,10 +489,10 @@ struct ReceivedFile {
 async fn save_parts(
     mut payload: Multipart,
     workspace: &Workspace,
+    committed: &Arc<CommittedFiles>,
     directory: &str,
 ) -> Result<ReceivedParts, OxenHttpError> {
     let version_store = workspace.base_repo.version_store();
-    let committed = CommittedFiles::load(workspace).await?;
     let max_in_flight = util::concurrency::default_num_threads() * 4;
     let mut in_flight: JoinSet<Result<ReceivedFile, ErrorFileInfo>> = JoinSet::new();
     let mut stored = vec![];
@@ -561,7 +562,7 @@ async fn save_parts(
             }
         }
 
-        let (version_store, committed) = (Arc::clone(&version_store), Arc::clone(&committed));
+        let (version_store, committed) = (Arc::clone(&version_store), Arc::clone(committed));
         in_flight.spawn(tasks::inherit_hub(async move {
             let hash = part.hash;
             let stored = |dst_path| store_and_inspect(version_store, part, dst_path);
