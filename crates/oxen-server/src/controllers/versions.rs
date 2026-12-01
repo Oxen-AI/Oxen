@@ -3,7 +3,8 @@ pub mod uploads;
 
 use crate::errors::OxenHttpError;
 use crate::helpers::{
-    PartTooLarge, file_stream_response, get_repo, receive_part_bytes, stored_file_response,
+    DerivedFileQuery, PartTooLarge, derived_file_response, get_repo, receive_part_bytes,
+    stored_file_response,
 };
 use crate::params::{app_data, parse_resource, path_param};
 use crate::tasks;
@@ -21,7 +22,6 @@ use liboxen::error::OxenError;
 use liboxen::model::LocalRepository;
 use liboxen::model::metadata::metadata_image::ImgResize;
 use liboxen::repositories;
-use liboxen::repositories::versions::previews;
 use liboxen::storage::{VersionStore, VersionStream};
 use liboxen::util;
 use liboxen::view::versions::{CleanCorruptedVersionsResponse, VersionFile, VersionFileResponse};
@@ -134,7 +134,7 @@ pub async fn clean(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
     get,
     path = "/api/repos/{namespace}/{repo_name}/versions/{resource}",
     tag = "Version Files",
-    description = "Download a file by its resource path, with optional image resizing.",
+    description = "Download a file by its resource path, with optional image resizing. A HEAD gets the same headers with no body, and never makes a resized image: one not made yet gets no Content-Length.",
     params(
         ("namespace" = String, Path, description = "The namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "The name of the repository", example = "ImageNet-1k"),
@@ -192,26 +192,20 @@ pub async fn download(
 
     let entry = repositories::entries::get_file(&repo, &commit, &path)?
         .ok_or_else(|| OxenError::path_does_not_exist(path.clone()))?;
-    // TODO: refactor out of here and check for type,
-    // but seeing if it works to resize the image and cache it to disk if we have a resize query
-    let img_resize = query.into_inner();
-    if (img_resize.width.is_some() || img_resize.height.is_some())
-        && entry.mime_type().starts_with("image/")
+    // This route serves resized images but no video thumbnails.
+    let ImgResize { width, height } = query.into_inner();
+    let derived = DerivedFileQuery {
+        width,
+        height,
+        timestamp: None,
+        thumbnail: None,
+    };
+    let tmp_dir = util::fs::oxen_hidden_dir(&repo.path).join("tmp");
+    if let Some(response) =
+        derived_file_response(&req, &version_store, &entry, &path, &derived, &tmp_dir).await?
     {
-        log::debug!("img_resize {img_resize:?}");
-
-        let hash_str = entry.hash().to_string();
-        let (file_stream, content_length, content_type) =
-            previews::handle_image_resize(Arc::clone(&version_store), hash_str, &path, img_resize)
-                .await?;
-
-        let last_commit_id = entry.last_commit_id().to_string();
-        return Ok(
-            file_stream_response(content_type, &last_commit_id, Some(content_length))
-                .streaming(file_stream),
-        );
+        return Ok(response);
     }
-    log::debug!("did not hit the resize cache");
 
     stored_file_response(&req, version_store.as_ref(), &entry).await
 }
@@ -773,6 +767,7 @@ mod tests {
     use super::is_client_disconnect;
     use crate::app_data::OxenAppData;
     use crate::controllers;
+    use crate::services;
     use crate::test;
     use actix_multipart::test::create_form_data_payload_and_headers;
     use actix_web::http::StatusCode;
@@ -957,13 +952,42 @@ mod tests {
                 .to_mime_type()
         );
 
-        // A size up to 2048 is accepted, and one of zero or over 2048 is refused.
+        // Through the routes the server registers, a HEAD answers with GET's headers and no body.
+        let routed = actix_web::test::init_service(
+            App::new()
+                .app_data(OxenAppData::new(sync_dir.clone()))
+                .service(web::scope("/oxen/{namespace}/{repo_name}").service(services::versions())),
+        )
+        .await;
+        let head = |uri: String| {
+            actix_web::test::TestRequest::default()
+                .method(actix_web::http::Method::HEAD)
+                .uri(&uri)
+                .to_request()
+        };
+        let uri = format!("/oxen/{namespace}/{repo_name}/versions/main/{relative_path}");
+        let resp = actix_web::test::call_service(&routed, head(uri)).await;
+        assert_eq!(resp.status(), StatusCode::OK, "HEAD of a version file");
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            file_content.len().to_string().as_str()
+        );
+        assert!(
+            resp.headers().contains_key(header::ETAG),
+            "HEAD sends the ETag"
+        );
+        let bytes = body::to_bytes(resp.into_body()).await.unwrap();
+        assert!(bytes.is_empty(), "HEAD sent {bytes:?}");
+
+        // A size up to 2048 is accepted, and one of zero or over 2048 is refused, on HEAD too.
         for (query, status) in [
             ("height=2048", actix_web::http::StatusCode::OK),
             ("width=0", actix_web::http::StatusCode::BAD_REQUEST),
             ("height=2049", actix_web::http::StatusCode::BAD_REQUEST),
         ] {
             let uri = format!("/oxen/{namespace}/{repo_name}/versions/main/{image_path}?{query}");
+            let resp = actix_web::test::call_service(&routed, head(uri.clone())).await;
+            assert_eq!(resp.status(), status, "HEAD {query}");
             let resp = actix_web::test::call_service(&app, get(uri)).await;
             assert_eq!(resp.status(), status, "{query}");
         }

@@ -1,6 +1,7 @@
 use crate::errors::OxenHttpError;
 use crate::helpers::{
-    create_user_from_options, file_stream_response, get_repo, get_repo_async, stored_file_response,
+    DerivedFileQuery, create_user_from_options, derived_file_response, get_repo, get_repo_async,
+    stored_file_response,
 };
 use crate::params::{
     app_data, parse_resource, parse_resource_async, path_param, query_param, request_relative_path,
@@ -21,10 +22,7 @@ use liboxen::model::Commit;
 use liboxen::model::commit::NewCommitBody;
 use liboxen::model::file::{FileContents, FileNew, TempFileNew};
 use liboxen::model::merkle_tree::node::EMerkleTreeNode;
-use liboxen::model::metadata::metadata_image::ImgResize;
-use liboxen::model::metadata::metadata_video::VideoThumbnail;
 use liboxen::repositories::commits;
-use liboxen::repositories::versions::previews;
 use liboxen::repositories::{self, branches};
 use liboxen::util;
 use liboxen::util::fs::AtomicFile;
@@ -32,7 +30,6 @@ use liboxen::view::{CommitResponse, StatusMessage};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::slice;
-use std::sync::Arc;
 use utoipa::ToSchema;
 
 #[derive(MultipartForm, ToSchema)]
@@ -108,24 +105,12 @@ impl<'t> FieldReader<'t> for MultipartTempFileNew {
     }
 }
 
-/// Combined query parameters for file operations (image resize and video thumbnail)
-/// Since both ImgResize and VideoThumbnail share width/height fields, we combine them here
-#[derive(Deserialize, Debug)]
-pub struct FileQueryParams {
-    // Shared parameters (can be used for both image resize and video thumbnail)
-    pub width: Option<u32>,
-    pub height: Option<u32>,
-    // Video thumbnail specific parameters
-    pub timestamp: Option<f64>,
-    pub thumbnail: Option<bool>,
-}
-
 /// Download File
 #[utoipa::path(
     get,
     path = "/api/repos/{namespace}/{repo_name}/file/{resource}",
     tag = "Files",
-    description = "Download a file from the repository. Supports image resizing and video thumbnail generation via query parameters.",
+    description = "Download a file from the repository. Supports image resizing and video thumbnail generation via query parameters. A HEAD gets the same headers with no body, and never makes a resized image or a thumbnail: one not made yet gets no Content-Length.",
     params(
         ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "Name of the repository", example = "Voice-Data"),
@@ -167,7 +152,7 @@ pub struct FileQueryParams {
 )]
 pub async fn get(
     req: HttpRequest,
-    query: web::Query<FileQueryParams>,
+    query: web::Query<DerivedFileQuery>,
 ) -> actix_web::Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
     let namespace = path_param(&req, "namespace")?.to_string();
@@ -215,59 +200,12 @@ pub async fn get(
         }
     };
 
-    let file_hash = entry.hash();
-    let hash_str = file_hash.to_string();
-    let mime_type = entry.mime_type();
-    let last_commit_id = entry.last_commit_id().to_string();
-    let query_params = query.into_inner();
-
-    // Handle image resize
-    if (query_params.width.is_some() || query_params.height.is_some())
-        && mime_type.starts_with("image/")
+    let tmp_dir = util::fs::oxen_hidden_dir(&repo.path).join("tmp");
+    if let Some(response) =
+        derived_file_response(&req, &version_store, &entry, &path, &query, &tmp_dir).await?
     {
-        let img_resize = ImgResize {
-            width: query_params.width,
-            height: query_params.height,
-        };
-        log::debug!("img_resize {img_resize:?}");
-
-        let (file_stream, content_length, content_type) = previews::handle_image_resize(
-            version_store.clone(),
-            hash_str.clone(),
-            &path,
-            img_resize,
-        )
-        .await?;
-
-        return Ok(
-            file_stream_response(content_type, &last_commit_id, Some(content_length))
-                .streaming(file_stream),
-        );
+        return Ok(response);
     }
-
-    // Handle video thumbnail - requires thumbnail=true parameter
-    if query_params.thumbnail == Some(true) && mime_type.starts_with("video/") {
-        let video_thumbnail = VideoThumbnail {
-            width: query_params.width,
-            height: query_params.height,
-            timestamp: query_params.timestamp,
-            thumbnail: query_params.thumbnail,
-        };
-        log::debug!("video_thumbnail {video_thumbnail:?}");
-
-        let tmp_dir = util::fs::oxen_hidden_dir(&repo.path).join("tmp");
-        let stream = previews::handle_video_thumbnail(
-            Arc::clone(&version_store),
-            hash_str,
-            video_thumbnail,
-            &tmp_dir,
-        )
-        .await?;
-
-        return Ok(file_stream_response("image/jpeg", &last_commit_id, None).streaming(stream));
-    }
-
-    log::debug!("did not hit the resize or thumbnail cache");
 
     stored_file_response(&req, version_store.as_ref(), &entry).await
 }
@@ -1118,20 +1056,50 @@ mod tests {
 
         // A width or height asks for the image resized, in the format its extension names. The
         // Content-Type describes the resized body, both when the resize is made and when it is
-        // read back from the cache, even where the source's content is in another format.
-        for (path, content_type) in [
-            ("data/pixel.png", "image/png"),
-            ("data/pixel.jpg", "image/jpeg"),
-            ("data/jpeg-named.png", "image/png"),
+        // read back from the cache, even where the source's content is in another format. A HEAD
+        // answers with GET's headers and never makes the copy: before the copy is made it sends
+        // no Content-Length and leaves the cache empty, and once the copy is cached it sends the
+        // copy's length.
+        let version_store = repo.version_store();
+        for (path, content_type, derived) in [
+            ("data/pixel.png", "image/png", "1x1.png"),
+            ("data/pixel.jpg", "image/jpeg", "1x1.jpg"),
+            ("data/jpeg-named.png", "image/png", "1x1.png"),
         ] {
+            let uri = file_uri(&format!("{path}?width=1&height=1"));
+            let hash = repositories::tree::get_file_by_path(&repo, &commit, path)?
+                .expect("the image should be in the commit")
+                .hash()
+                .to_string();
+            let (status, headers, body) = call_file_route(&sync_dir, Method::HEAD, &uri, &[]).await;
+            assert_eq!(status, StatusCode::OK, "HEAD {path} before a resize");
+            assert_eq!(
+                headers.get(header::CONTENT_TYPE).map(|v| v.as_bytes()),
+                Some(content_type.as_bytes()),
+                "HEAD {path} before a resize"
+            );
+            assert!(
+                !headers.contains_key(header::CONTENT_LENGTH),
+                "HEAD {path} before a resize has no length to send"
+            );
+            assert!(!headers.contains_key(header::ETAG), "HEAD {path}");
+            assert!(body.is_empty(), "HEAD {path} sent {body:?}");
+            let cached = version_store.get_version_derived_size(&hash, derived).await;
+            assert!(
+                matches!(cached, Err(OxenError::VersionStoreBlobMissing { .. })),
+                "HEAD {path} made the resized copy: {cached:?}"
+            );
+
+            let mut cached_length = 0;
             for attempt in ["made", "cached"] {
                 let (status, headers, body) = call_file_route(
                     &sync_dir,
                     Method::GET,
-                    &file_uri(&format!("{path}?width=1&height=1")),
+                    &uri,
                     &[(header::RANGE, "bytes=0-0")],
                 )
                 .await;
+                cached_length = body.len();
                 // A resized image is not the stored file's bytes, so it ignores Range and sends
                 // neither the stored file's ETag nor Accept-Ranges.
                 assert_eq!(status, StatusCode::OK, "{path} {attempt}");
@@ -1151,6 +1119,27 @@ mod tests {
                 );
                 assert_eq!(body_format.to_mime_type(), content_type, "{path} {attempt}");
             }
+
+            let cached = version_store.get_version_derived_size(&hash, derived).await;
+            assert!(
+                cached.is_ok(),
+                "GET {path} cached the resized copy as {derived}: {cached:?}"
+            );
+            let (status, headers, body) = call_file_route(&sync_dir, Method::HEAD, &uri, &[]).await;
+            assert_eq!(status, StatusCode::OK, "HEAD {path} once cached");
+            assert_eq!(
+                headers.get(header::CONTENT_TYPE).map(|v| v.as_bytes()),
+                Some(content_type.as_bytes()),
+                "HEAD {path} once cached"
+            );
+            assert_eq!(
+                headers
+                    .get(header::CONTENT_LENGTH)
+                    .expect("HEAD of a cached resize should send its length"),
+                cached_length.to_string().as_str(),
+                "HEAD {path} once cached"
+            );
+            assert!(body.is_empty(), "HEAD {path} sent {body:?}");
         }
 
         let err = ensure_no_file_ancestors_in_tree(
@@ -1374,6 +1363,23 @@ mod tests {
             assert_eq!(body["error"]["type"], "version_blob_missing");
             assert_eq!(body["error"]["hash"], hash);
         }
+        // A HEAD for a resize not cached yet reports a lost source as the GET that would make it
+        // does, rather than a 200 for a copy that can no longer be made.
+        let pixel = repositories::tree::get_file_by_path(&repo, &commit, "data/pixel.png")?
+            .expect("the image should be in the commit")
+            .hash()
+            .to_string();
+        repo.version_store().delete_version(&pixel).await?;
+        let uri = file_uri("data/pixel.png?width=2");
+        let (status, _, body) = call_file_route(&sync_dir, Method::HEAD, &uri, &[]).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "HEAD after source loss"
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&body).expect("an error response should carry a JSON body");
+        assert_eq!(body["error"]["hash"], pixel);
 
         test::cleanup_repo_and_sync_dir(repo, &sync_dir)?;
         Ok(())

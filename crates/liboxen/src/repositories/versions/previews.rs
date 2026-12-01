@@ -26,6 +26,7 @@ use video_rs::{DecoderBuilder, Error as VideoError, Location, Options};
 
 use crate::constants::MAX_RESIZE_DIMENSION;
 use crate::error::OxenError;
+use crate::model::MerkleHash;
 use crate::model::metadata::metadata_image::ImgResize;
 use crate::model::metadata::metadata_video::VideoThumbnail;
 use crate::storage::version_store::VersionStore;
@@ -47,7 +48,7 @@ const VIDEO_URL_IO_TIMEOUT: Duration = Duration::from_secs(60);
 /// format of the version file's content, so the MIME type returned is the one to send with it.
 pub async fn handle_image_resize(
     version_store: Arc<dyn VersionStore>,
-    file_hash: String,
+    file_hash: MerkleHash,
     file_path: &Path,
     img_resize: ImgResize,
 ) -> Result<
@@ -59,6 +60,42 @@ pub async fn handle_image_resize(
     OxenError,
 > {
     log::debug!("img_resize {img_resize:?}");
+    // Refuse a copy the server cannot write before reading or decoding anything.
+    let (derived_filename, output_format) = image_resize_target(file_path, &img_resize)?;
+
+    let (stream, content_length) = resize_cache_image_version_store(
+        version_store,
+        file_hash,
+        &derived_filename,
+        output_format,
+        img_resize,
+    )
+    .await?;
+    log::debug!("Got the resized image! {derived_filename}");
+
+    Ok((stream, content_length, output_format.to_mime_type()))
+}
+
+/// The length of the cached copy of the version file `file_hash` resized as `img_resize` asks, or
+/// `None` when no copy is cached yet, with the MIME type [`handle_image_resize`] sends it with.
+/// Makes no copy, and refuses what [`handle_image_resize`] refuses before it reads the file.
+pub async fn cached_image_resize(
+    version_store: &dyn VersionStore,
+    file_hash: MerkleHash,
+    file_path: &Path,
+    img_resize: &ImgResize,
+) -> Result<(Option<u64>, &'static str), OxenError> {
+    let (derived_filename, output_format) = image_resize_target(file_path, img_resize)?;
+    let size = cached_derived_size(version_store, file_hash, &derived_filename).await?;
+    Ok((size, output_format.to_mime_type()))
+}
+
+/// The name a copy resized as `img_resize` asks is cached under, and the format it is encoded in.
+/// Refuses a size out of range, and a path whose extension names no format the server can write.
+fn image_resize_target(
+    file_path: &Path,
+    img_resize: &ImgResize,
+) -> Result<(String, ImageFormat), OxenError> {
     check_resize_dimensions(img_resize.width, img_resize.height)?;
     let width = img_resize.width.map(|w| w.to_string()).unwrap_or_default();
     let height = img_resize.height.map(|h| h.to_string()).unwrap_or_default();
@@ -69,20 +106,27 @@ pub async fn handle_image_resize(
         .and_then(|extension| extension.to_str())
         .unwrap_or_default();
     let derived_filename = format!("{width}x{height}.{extension}");
-    // Refuse a copy the server cannot write before reading or decoding anything.
     let output_format = ImageFormat::from_path(&derived_filename)?;
+    Ok((derived_filename, output_format))
+}
 
-    let (stream, content_length) = resize_cache_image_version_store(
-        version_store,
-        &file_hash,
-        &derived_filename,
-        output_format,
-        img_resize,
-    )
-    .await?;
-    log::debug!("Got the resized image! {derived_filename}");
-
-    Ok((stream, content_length, output_format.to_mime_type()))
+/// The length of the file cached as `derived_filename` beside the version file `file_hash`, or
+/// `None` when there is none.
+async fn cached_derived_size(
+    version_store: &dyn VersionStore,
+    file_hash: MerkleHash,
+    derived_filename: &str,
+) -> Result<Option<u64>, OxenError> {
+    // Each store reports a derived file it lacks as a missing blob, so one size read answers both
+    // whether the file is cached and how long it is.
+    match version_store
+        .get_version_derived_size(&file_hash.to_string(), derived_filename)
+        .await
+    {
+        Ok(size) => Ok(Some(size)),
+        Err(OxenError::VersionStoreBlobMissing { .. }) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Refuses a requested width or height of zero or over [`MAX_RESIZE_DIMENSION`].
@@ -173,7 +217,7 @@ fn video_thumbnail_filename(width: Option<u32>, height: Option<u32>) -> String {
 
 async fn resize_cache_image_version_store(
     version_store: Arc<dyn VersionStore>,
-    img_hash: &str,
+    img_hash: MerkleHash,
     derived_filename: &str,
     output_format: ImageFormat,
     resize: ImgResize,
@@ -184,22 +228,19 @@ async fn resize_cache_image_version_store(
     ),
     OxenError,
 > {
-    if version_store
-        .derived_version_exists(img_hash, derived_filename)
-        .await?
+    let img_hash_str = img_hash.to_string();
+    if let Some(content_length) =
+        cached_derived_size(version_store.as_ref(), img_hash, derived_filename).await?
     {
         log::debug!("In the resize cache! {derived_filename}");
-        let content_length = version_store
-            .get_version_derived_size(img_hash, derived_filename)
-            .await?;
         let stream = version_store
-            .get_version_derived_stream(img_hash, derived_filename)
+            .get_version_derived_stream(&img_hash_str, derived_filename)
             .await?;
         return Ok((stream.boxed(), content_length));
     }
 
     log::debug!("create resized image {derived_filename} from hash {img_hash}");
-    let image_data = version_store.get_version(img_hash).await?;
+    let image_data = version_store.get_version(&img_hash_str).await?;
 
     let buf = tasks::spawn_blocking(move || -> Result<Vec<u8>, OxenError> {
         let mut reader = ImageReader::new(Cursor::new(&image_data)).with_guessed_format()?;
@@ -218,7 +259,7 @@ async fn resize_cache_image_version_store(
     let bytes = Bytes::from(buf);
     let content_length = bytes.len() as u64;
     version_store
-        .store_version_derived(img_hash, derived_filename, bytes.clone())
+        .store_version_derived(&img_hash_str, derived_filename, bytes.clone())
         .await?;
 
     let stream: Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>> =
@@ -321,24 +362,25 @@ fn video_thumbnail_jpeg(
     Ok(buf)
 }
 
-/// Generate a video's JPEG thumbnail with video-rs (FFmpeg) and store it in the version store.
+/// Generate a video's JPEG thumbnail with video-rs (FFmpeg) and store it in the version store,
+/// unless it is cached already. Returns the thumbnail's length.
 #[cfg(feature = "ffmpeg")]
 async fn generate_video_thumbnail_version_store(
     version_store: Arc<dyn VersionStore>,
-    video_hash: &str,
+    video_hash: MerkleHash,
     derived_filename: &str,
     thumbnail: VideoThumbnail,
     dir: &Path,
-) -> Result<(), OxenError> {
+) -> Result<u64, OxenError> {
     log::debug!(
         "generate thumbnail derived_filename {derived_filename} from video hash {video_hash}"
     );
-    if version_store
-        .derived_version_exists(video_hash, derived_filename)
-        .await?
+    if let Some(size) =
+        cached_derived_size(version_store.as_ref(), video_hash, derived_filename).await?
     {
-        return Ok(());
+        return Ok(size);
     }
+    let hash_str = video_hash.to_string();
 
     // The thumbnail fits inside this box, keeping the frame's aspect ratio.
     let (output_width, output_height) = match (thumbnail.width, thumbnail.height) {
@@ -354,7 +396,7 @@ async fn generate_video_thumbnail_version_store(
 
     // A store that hands out a URL lets FFmpeg read only the byte ranges the first frame needs.
     let from_url = match version_store
-        .read_url(video_hash.parse()?, VIDEO_READ_URL_LIFETIME)
+        .read_url(video_hash, VIDEO_READ_URL_LIFETIME)
         .await?
     {
         Some(url) => match thumbnail_from(Location::Network(url)).await? {
@@ -378,29 +420,36 @@ async fn generate_video_thumbnail_version_store(
             // The guard `version_file` is held on the async side (its drop runs after the blocking
             // generation below) so a materialized S3 temp outlives the read; the closure takes a
             // plain path copy.
-            let version_file = version_store.materialize(video_hash, dir).await?;
+            let version_file = version_store.materialize(&hash_str, dir).await?;
             thumbnail_from(Location::File(version_file.to_pathbuf())).await??
         }
     };
 
     // Save the thumbnail image
+    let size = buf.len() as u64;
     version_store
-        .store_version_derived(video_hash, derived_filename, buf.into())
+        .store_version_derived(&hash_str, derived_filename, buf.into())
         .await?;
 
     log::debug!("saved thumbnail {derived_filename}");
-    Ok(())
+    Ok(size)
 }
 
-/// Handle video thumbnail generation: generate thumbnail if needed and return a stream.
-/// Only enabled if the 'ffmpeg' feature is enabled.
+/// Handle video thumbnail generation: generate thumbnail if needed and return a stream, with the
+/// thumbnail's length. Only enabled if the 'ffmpeg' feature is enabled.
 #[allow(unused_variables)]
 pub async fn handle_video_thumbnail(
     version_store: Arc<dyn VersionStore>,
-    file_hash: String,
+    file_hash: MerkleHash,
     video_thumbnail: VideoThumbnail,
     dir: &Path,
-) -> Result<Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>, OxenError> {
+) -> Result<
+    (
+        Pin<Box<dyn Stream<Item = Result<Bytes, std::io::Error>> + Send>>,
+        u64,
+    ),
+    OxenError,
+> {
     check_resize_dimensions(video_thumbnail.width, video_thumbnail.height)?;
 
     #[cfg(not(feature = "ffmpeg"))]
@@ -415,9 +464,9 @@ pub async fn handle_video_thumbnail(
         let derived_filename =
             video_thumbnail_filename(video_thumbnail.width, video_thumbnail.height);
 
-        generate_video_thumbnail_version_store(
+        let size = generate_video_thumbnail_version_store(
             version_store.clone(),
-            &file_hash,
+            file_hash,
             &derived_filename,
             video_thumbnail,
             dir,
@@ -426,9 +475,33 @@ pub async fn handle_video_thumbnail(
 
         log::debug!("In the thumbnail cache! {derived_filename}");
         let stream = version_store
-            .get_version_derived_stream(&file_hash, &derived_filename)
+            .get_version_derived_stream(&file_hash.to_string(), &derived_filename)
             .await?;
-        Ok(stream.boxed())
+        Ok((stream.boxed(), size))
+    }
+}
+
+/// The length of the cached thumbnail of the video version file `file_hash` that
+/// `video_thumbnail` asks for, or `None` when none is cached yet. Makes no thumbnail, and refuses
+/// what [`handle_video_thumbnail`] refuses before it reads the video.
+pub async fn cached_video_thumbnail(
+    version_store: &dyn VersionStore,
+    file_hash: MerkleHash,
+    video_thumbnail: &VideoThumbnail,
+) -> Result<Option<u64>, OxenError> {
+    check_resize_dimensions(video_thumbnail.width, video_thumbnail.height)?;
+
+    #[cfg(not(feature = "ffmpeg"))]
+    {
+        let _ = (version_store, file_hash);
+        Err(OxenError::ThumbnailingNotEnabled)
+    }
+
+    #[cfg(feature = "ffmpeg")]
+    {
+        let derived_filename =
+            video_thumbnail_filename(video_thumbnail.width, video_thumbnail.height);
+        cached_derived_size(version_store, file_hash, &derived_filename).await
     }
 }
 
@@ -544,13 +617,40 @@ mod tests {
             timestamp: None,
             thumbnail: Some(true),
         };
-        let mut stream = super::handle_video_thumbnail(Arc::new(store), hash, thumbnail, &no_dir)
+        let hash = hash.parse().expect("the content hash should parse");
+        let store: Arc<dyn VersionStore> = Arc::new(store);
+        // Asking for the cached thumbnail's length makes no thumbnail.
+        let cached = super::cached_video_thumbnail(store.as_ref(), hash, &thumbnail)
             .await
-            .expect("the thumbnail should be made from the video's URL alone");
+            .expect("the cache lookup should succeed");
+        assert_eq!(cached, None, "no thumbnail is cached before one is made");
+        let (mut stream, size) =
+            super::handle_video_thumbnail(Arc::clone(&store), hash, thumbnail, &no_dir)
+                .await
+                .expect("the thumbnail should be made from the video's URL alone");
         let mut jpeg = Vec::new();
         while let Some(chunk) = stream.next().await {
             jpeg.extend_from_slice(&chunk.expect("the stored thumbnail should stream"));
         }
+        assert_eq!(
+            size,
+            jpeg.len() as u64,
+            "the length returned is the thumbnail's"
+        );
+        let thumbnail = VideoThumbnail {
+            width: Some(64),
+            height: Some(64),
+            timestamp: None,
+            thumbnail: Some(true),
+        };
+        let cached = super::cached_video_thumbnail(store.as_ref(), hash, &thumbnail)
+            .await
+            .expect("the cache lookup should succeed");
+        assert_eq!(
+            cached,
+            Some(size),
+            "the made thumbnail is cached with its length"
+        );
         let decoded = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
             .expect("the thumbnail should be a JPEG");
         assert!(

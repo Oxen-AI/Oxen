@@ -1,10 +1,12 @@
 use std::future::Future;
 use std::io::{self, BufWriter, Write};
 use std::panic;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use actix_multipart::Field;
+use actix_web::body;
 use actix_web::http::header::{
     self, ContentRange, ContentRangeSpec, ETag, EntityTag, IfNoneMatch, IfRange, Range,
 };
@@ -19,13 +21,16 @@ use liboxen::constants::{STREAMING_BUF_SIZE, stream_segment_size};
 use liboxen::error::{OxenError, StringError};
 use liboxen::model::MerkleHash;
 use liboxen::model::merkle_tree::node::FileNode;
+use liboxen::model::metadata::metadata_image::ImgResize;
+use liboxen::model::metadata::metadata_video::VideoThumbnail;
 use liboxen::model::{LocalRepository, User};
 use liboxen::repositories;
+use liboxen::repositories::versions::previews;
 use liboxen::storage::VersionStore;
 use liboxen::util;
 use liboxen::util::compression::decompress_gzip_capped;
 use liboxen::view::StatusMessage;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -213,6 +218,110 @@ pub(crate) async fn stored_file_response(
             Ok(response.streaming(stream))
         }
     }
+}
+
+/// A download's query for a resized copy of an image or a thumbnail of a video, in place of the
+/// stored file.
+#[derive(Deserialize, Debug)]
+pub struct DerivedFileQuery {
+    // Shared parameters (can be used for both image resize and video thumbnail)
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    // Video thumbnail specific parameters
+    pub timestamp: Option<f64>,
+    pub thumbnail: Option<bool>,
+}
+
+/// A copy made from a stored file in place of its own bytes.
+enum DerivedFile {
+    Resized(ImgResize),
+    Thumbnail(VideoThumbnail),
+}
+
+/// The response for a download of `file` at `path` whose query asks for a resized copy of an
+/// image or a thumbnail of a video, or `None` when it asks for neither of the two that applies to
+/// the file's type, so the stored file answers. Neither copy carries the stored file's ETag or
+/// serves a byte range, since its bytes are not the stored file's. A HEAD answers with GET's
+/// headers and never makes the copy: a cached one sends its length, and one not made yet sends
+/// none. `tmp_dir` takes a local copy of a video a thumbnail is made from, when the store needs
+/// one.
+pub(crate) async fn derived_file_response(
+    req: &HttpRequest,
+    version_store: &Arc<dyn VersionStore>,
+    file: &FileNode,
+    path: &Path,
+    query: &DerivedFileQuery,
+    tmp_dir: &Path,
+) -> Result<Option<HttpResponse>, OxenHttpError> {
+    let hash = *file.hash();
+    let mime_type = file.mime_type();
+    let last_commit_id = file.last_commit_id().to_string();
+
+    let derived =
+        if (query.width.is_some() || query.height.is_some()) && mime_type.starts_with("image/") {
+            // Handle image resize
+            DerivedFile::Resized(ImgResize {
+                width: query.width,
+                height: query.height,
+            })
+        } else if query.thumbnail == Some(true) && mime_type.starts_with("video/") {
+            // Handle video thumbnail - requires thumbnail=true parameter
+            DerivedFile::Thumbnail(VideoThumbnail {
+                width: query.width,
+                height: query.height,
+                timestamp: query.timestamp,
+                thumbnail: query.thumbnail,
+            })
+        } else {
+            return Ok(None);
+        };
+
+    if req.method() == Method::HEAD {
+        let (size, content_type) = match &derived {
+            DerivedFile::Resized(resize) => {
+                previews::cached_image_resize(version_store.as_ref(), hash, path, resize).await?
+            }
+            DerivedFile::Thumbnail(thumbnail) => {
+                let size =
+                    previews::cached_video_thumbnail(version_store.as_ref(), hash, thumbnail)
+                        .await?;
+                (size, "image/jpeg")
+            }
+        };
+        let mut response = file_stream_response(content_type, &last_commit_id, size);
+        if size.is_some() {
+            // An empty stream keeps the Content-Length the builder carries, as
+            // `stored_file_response` does for a HEAD.
+            return Ok(Some(
+                response.streaming(stream::empty::<Result<Bytes, io::Error>>()),
+            ));
+        }
+        // A GET would make the copy from the version file, so a lost one is the error GET returns.
+        require_stored(version_store.as_ref(), hash).await?;
+        // A body of no size sends neither Content-Length nor Transfer-Encoding.
+        return Ok(Some(response.body(body::None::new())));
+    }
+
+    let (stream, size, content_type) = match derived {
+        DerivedFile::Resized(resize) => {
+            log::debug!("img_resize {resize:?}");
+            previews::handle_image_resize(Arc::clone(version_store), hash, path, resize).await?
+        }
+        DerivedFile::Thumbnail(thumbnail) => {
+            log::debug!("video_thumbnail {thumbnail:?}");
+            let (stream, size) = previews::handle_video_thumbnail(
+                Arc::clone(version_store),
+                hash,
+                thumbnail,
+                tmp_dir,
+            )
+            .await?;
+            (stream, size, "image/jpeg")
+        }
+    };
+    let response =
+        file_stream_response(content_type, &last_commit_id, Some(size)).streaming(stream);
+    Ok(Some(response))
 }
 
 /// Fails with the error a read of the blob would give when the store does not hold `hash`.

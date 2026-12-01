@@ -24,7 +24,7 @@ use rayon::prelude::*;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use tokio::fs::{self, File, metadata};
+use tokio::fs::{self, File};
 use tokio::io::BufReader;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Semaphore;
@@ -294,21 +294,6 @@ impl VersionStore for LocalVersionStore {
         let stream = ReaderStream::new(reader);
 
         Ok(Box::new(stream))
-    }
-
-    async fn derived_version_exists(
-        &self,
-        orig_hash: &str,
-        derived_filename: &str,
-    ) -> Result<bool, OxenError> {
-        let derived_path = self.version_dir(orig_hash).join(derived_filename);
-        match metadata(derived_path).await {
-            Ok(meta) => Ok(meta.is_file()),
-            Err(err) => match err.kind() {
-                ErrorKind::NotFound => Ok(false),
-                _ => Err(err)?,
-            },
-        }
     }
 
     async fn version_location(&self, hash: &str) -> Result<VersionLocation, OxenError> {
@@ -1044,6 +1029,14 @@ mod tests {
             matches!(&range, Some(OxenError::VersionStoreBlobMissing { hash }) if hash == absent),
             "a ranged read of an absent version file: got {range:?}"
         );
+        let derived = store
+            .get_version_derived_size(absent, "300x400.jpg")
+            .await
+            .err();
+        assert!(
+            matches!(&derived, Some(OxenError::VersionStoreBlobMissing { hash }) if hash == absent),
+            "the size of an absent derived file: got {derived:?}"
+        );
 
         let hash = "nonexistent";
 
@@ -1238,38 +1231,6 @@ mod tests {
                 .await
                 .unwrap(),
             derived_data.len() as u64
-        );
-    }
-
-    #[tokio::test]
-    async fn test_derived_version_exists() {
-        let (_temp_dir, store) = setup().await;
-        let orig_hash = "bbbbbbbbbbbbbbbb";
-        let derived_filename = "300x400.jpg";
-        let derived_data = b"fake resized image bytes for hash bbbbbbbbbbbbbbbb";
-
-        // Should not exist before store
-        assert!(
-            !store
-                .derived_version_exists(orig_hash, derived_filename)
-                .await
-                .unwrap()
-        );
-
-        // Store and check again
-        store
-            .store_version_derived(
-                orig_hash,
-                derived_filename,
-                Bytes::from_static(derived_data),
-            )
-            .await
-            .unwrap();
-        assert!(
-            store
-                .derived_version_exists(orig_hash, derived_filename)
-                .await
-                .unwrap()
         );
     }
 
