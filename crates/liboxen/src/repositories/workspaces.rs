@@ -909,7 +909,6 @@ mod tests {
     };
     use crate::test;
     use crate::util;
-    use std::time::{Duration as StdDuration, Instant};
     use time::Duration;
 
     // Each case works in a corner of the repository no other case touches, and a case that commits
@@ -1130,6 +1129,7 @@ mod tests {
     #[cfg(not(windows))]
     async fn case_temporary_workspace_cleanup(repo: &LocalRepository) -> Result<(), OxenError> {
         use crate::constants::WORKSPACE_NAME_INDEX_DIR;
+        use std::time::{Duration as StdDuration, Instant};
 
         // Write a test file and commit it
         let test_file = repo.path.join("cleanup").join("test.txt");
