@@ -976,12 +976,13 @@ impl VersionStore for S3VersionStore {
         offset: u64,
         size: u64,
     ) -> Result<Vec<u8>, OxenError> {
+        let digest = parse_version_hash(hash)?;
         if size == 0 {
             return Ok(Vec::new());
         }
 
         let client = self.client().await;
-        let key = self.generate_key(parse_version_hash(hash)?);
+        let key = self.generate_key(digest);
 
         // HTTP Range is inclusive on both ends: bytes=start-end means bytes [start..=end]
         let end = offset.checked_add(size - 1).ok_or_else(|| {
@@ -2218,6 +2219,10 @@ pub(crate) mod tests {
         // Note: no store_version call — zero-size must not require the object to exist
         let chunk = store.get_version_chunk(hash, 0, 0).await.unwrap();
         assert!(chunk.is_empty());
+        assert!(
+            store.get_version_chunk("not-a-hash", 0, 0).await.is_err(),
+            "a zero-size read of a malformed hash is still refused"
+        );
     }
 
     #[tokio::test]
