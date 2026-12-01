@@ -209,13 +209,7 @@ fn collect_node_hashes(
 
     // If this is a file node, collect its version hash
     if let EMerkleTreeNode::File(file_node) = &node.node {
-        let version_hash = file_node.hash().to_string();
-        referenced_versions.insert(version_hash);
-
-        // Also collect chunk hashes if present
-        for chunk_hash in file_node.chunk_hashes() {
-            referenced_versions.insert(format!("{chunk_hash:032x}"));
-        }
+        referenced_versions.insert(file_node.hash().to_string());
     }
 
     // Recursively process children
