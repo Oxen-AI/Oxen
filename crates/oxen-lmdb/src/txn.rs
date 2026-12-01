@@ -1,6 +1,5 @@
 //! Transactions, which exist only inside `Env::read` and `Env::write`, so none can outlive its
-//! closure or stay open across an `.await`. Both kinds are `!Send` and `!Sync`, and both abort
-//! when dropped.
+//! closure. Both kinds are `!Send` and `!Sync`, and both abort when dropped.
 
 use std::ffi::c_uint;
 use std::marker::PhantomData;
