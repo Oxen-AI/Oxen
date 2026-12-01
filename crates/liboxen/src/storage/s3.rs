@@ -2520,18 +2520,22 @@ pub(crate) mod tests {
             .await
             .unwrap();
 
-        // A prefix that is not a version file hash is left out, so every string the store hands
-        // back is one its own methods take.
-        store
-            .client()
-            .await
-            .put_object()
-            .bucket(&store.bucket)
-            .key(format!("{}/not-a-hash/VERSION", store.prefix))
-            .body(ByteStream::from_static(b"stray"))
-            .send()
-            .await
-            .expect("the stray prefix should be written");
+        // A prefix that is not a version file hash spelled the way the store writes it is left
+        // out, so every string the store hands back resolves to the prefix it came from. The
+        // second is a padded spelling of the hash `ab`, which a write predating canonicalization
+        // could have left.
+        for stray in ["not-a-hash", &format!("{:032x}", 0xab_u128)] {
+            store
+                .client()
+                .await
+                .put_object()
+                .bucket(&store.bucket)
+                .key(format!("{}/{stray}/VERSION", store.prefix))
+                .body(ByteStream::from_static(b"stray"))
+                .send()
+                .await
+                .expect("the stray prefix should be written");
+        }
 
         let mut expected = vec![hash_a, hash_b, hash_c];
         expected.sort();

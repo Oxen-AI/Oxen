@@ -1027,7 +1027,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_list_versions() {
-        let (_temp_dir, store) = setup().await;
+        let (temp_dir, store) = setup().await;
         // Insert with three distinct payloads so we get three distinct content-addressed
         // hashes. `list_versions` is documented to return sorted results.
         let payloads: [&[u8]; 3] = [b"alpha", b"bravo", b"charlie"];
@@ -1039,6 +1039,12 @@ mod tests {
                 .await
                 .unwrap();
         }
+
+        // A pair left by a write that predates canonicalization, under a padded spelling of the
+        // hash `ab`, stays out of the listing, since a caller would take it for the hash `ab` and
+        // delete or read the directory that one resolves to.
+        let padded = format!("{:032x}", 0xab_u128);
+        std::fs::create_dir_all(temp_dir.path().join(&padded[..2]).join(&padded[2..])).unwrap();
 
         hashes.sort();
         let versions = store.list_versions().await.unwrap();
