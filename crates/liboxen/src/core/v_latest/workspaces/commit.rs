@@ -87,14 +87,22 @@ pub(crate) async fn commit_locked(
     let branch_key = (workspace.base_repo.path.clone(), branch_name.to_string());
     let branch_lock = lock_for(&BRANCH_LOCKS, &branch_key);
     let result = {
-        // Every commit takes the workspace lock before the branch lock. Each blocking task holds
-        // a clone of the guard, so the locks outlive a caller that stops waiting.
+        // Every commit takes the workspace lock before the branch lock. The commit runs as a task
+        // of its own that keeps both, so they outlive a caller that stops waiting.
         let branch_guard = Arc::clone(&branch_lock).lock_owned().await;
         let guard = Arc::new(CommitGuard {
             workspace: workspace_guard,
             _branch: branch_guard,
         });
-        commit_inner(workspace, new_commit, branch_name, guard).await
+        let (workspace, new_commit, branch_name) = (
+            workspace.clone(),
+            new_commit.clone(),
+            branch_name.to_string(),
+        );
+        tasks::spawn(
+            async move { commit_inner(&workspace, &new_commit, &branch_name, guard).await },
+        )
+        .await?
     };
     drop(branch_lock);
     cleanup_lock(&BRANCH_LOCKS, &branch_key);
