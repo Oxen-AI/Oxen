@@ -42,6 +42,10 @@ pub(crate) struct EnvInner {
     raw: *mut MDB_env,
     path: PathBuf,
     config: Config,
+    /// The device and inode of the data file the env opened, which no other file can take while
+    /// the env keeps it open.
+    #[cfg(unix)]
+    data_file: (u64, u64),
     slot: Arc<Slot>,
 }
 
@@ -55,7 +59,8 @@ unsafe impl Sync for EnvInner {}
 
 impl Env {
     /// Open the env in `path`, creating the directory if missing, or share the env already open
-    /// there. Fails with `ConfigMismatch` if that env was opened with a different `config`.
+    /// there. Fails with `ConfigMismatch` if that env was opened with a different `config`, and
+    /// on Unix with `Replaced` if its directory was deleted or replaced since it opened.
     pub fn open(path: &Path, config: Config) -> Result<Env, Error> {
         // LMDB fails an unaligned map size with a bare EINVAL.
         let config = Config {
@@ -83,19 +88,61 @@ impl Env {
         let inner = registry::open_or_share(&path, |slot| {
             #[cfg(test)]
             tests::open_started(&path);
-            let raw = open_raw(&path, config);
+            let inner = open_raw(&path, config).and_then(|env| {
+                // Read from LMDB's descriptor, since another process could replace the file at the
+                // path between the open and a `stat`.
+                #[cfg(unix)]
+                let data_file = {
+                    use std::fs::File;
+                    use std::os::fd::BorrowedFd;
+                    use std::os::unix::fs::MetadataExt;
+
+                    use lmdb_master_sys::mdb_env_get_fd;
+
+                    let mut fd = -1;
+                    // SAFETY: `env.0` is an open env, and `fd` is a valid place for LMDB to store
+                    // its descriptor.
+                    check(unsafe { mdb_env_get_fd(env.0, &mut fd) })?;
+                    let read_failed = io_error("read the metadata of the data file");
+                    // SAFETY: `fd` is the env's open data file, which the env keeps open past the
+                    // borrow, since `env` closes only when dropped.
+                    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+                    let metadata = File::from(borrowed.try_clone_to_owned().map_err(read_failed)?)
+                        .metadata()
+                        .map_err(read_failed)?;
+                    (metadata.dev(), metadata.ino())
+                };
+                Ok(EnvInner {
+                    raw: env.into_raw(),
+                    path: path.clone(),
+                    config,
+                    #[cfg(unix)]
+                    data_file,
+                    slot: Arc::clone(slot),
+                })
+            });
             #[cfg(test)]
-            if raw.is_err() {
+            if inner.is_err() {
                 tests::close_finished(&path);
             }
-            let raw = raw?;
-            Ok(Arc::new(EnvInner {
-                raw,
-                path: path.clone(),
-                config,
-                slot: Arc::clone(slot),
-            }))
+            Ok(Arc::new(inner?))
         })?;
+        // A directory deleted or replaced under a live env still has that env in the registry, and
+        // sharing it would send writes to the old, unlinked files. Windows refuses to delete a
+        // file LMDB has open, so only Unix checks.
+        #[cfg(unix)]
+        {
+            use std::fs::metadata;
+            use std::os::unix::fs::MetadataExt;
+
+            match metadata(path.join("data.mdb")) {
+                Ok(data_file) if (data_file.dev(), data_file.ino()) == inner.data_file => {}
+                Err(err) if err.kind() != ErrorKind::NotFound => {
+                    return Err(io_error("read the metadata of the data file")(err));
+                }
+                _ => return Err(Error::Replaced(path)),
+            }
+        }
         if inner.config != config {
             return Err(Error::ConfigMismatch {
                 path,
@@ -160,7 +207,7 @@ impl Drop for CreatedEnv {
 /// Create and open an `MDB_env` on canonical `path`, with `config.map_size` already a multiple of
 /// the page size. The caller holds the path's lock, so no other env is open there. `MDB_NOTLS` is
 /// the only flag, so every commit is durable once it returns.
-fn open_raw(path: &Path, config: Config) -> Result<*mut MDB_env, Error> {
+fn open_raw(path: &Path, config: Config) -> Result<CreatedEnv, Error> {
     let c_path = c_path(path)?;
 
     let mut raw = ptr::null_mut();
@@ -177,7 +224,7 @@ fn open_raw(path: &Path, config: Config) -> Result<*mut MDB_env, Error> {
     }
     #[cfg(target_os = "macos")]
     unlink_names(path)?;
-    Ok(env.into_raw())
+    Ok(env)
 }
 
 /// `path` as LMDB takes it: the path's bytes on Unix, UTF-8 on Windows.
@@ -308,6 +355,39 @@ mod tests {
 
         fs::remove_file(store.join("data.mdb")).expect("remove the bad data file");
         Env::open(&store, CONFIG).expect("open after a failed open");
+    }
+
+    /// Windows refuses to delete a file LMDB has open, so only Unix can replace a live env's
+    /// directory.
+    #[cfg(unix)]
+    #[test]
+    fn opens_of_a_directory_replaced_under_a_live_env_fail_until_it_closes() {
+        let dir = tempfile::tempdir().expect("create temp dir");
+        let old = Env::open(&dir.path().join("store"), CONFIG).expect("open env");
+        let store = old.path().to_path_buf();
+        let other = Env::open(&dir.path().join("other"), CONFIG).expect("open another env");
+        let other_path = other.path().to_path_buf();
+        drop(other);
+        let replaced = |result| matches!(result, Err(Error::Replaced(path)) if path == store);
+
+        fs::remove_dir_all(&store).expect("delete the live env's directory");
+        assert!(
+            replaced(Env::open(&store, CONFIG)),
+            "an open of a deleted directory fails"
+        );
+        // The failed open recreated the directory, empty.
+        fs::remove_dir(&store).expect("delete the recreated directory");
+        fs::rename(&other_path, &store).expect("move another env's directory into its place");
+        assert!(
+            replaced(Env::open(&store, CONFIG)),
+            "an open of a directory holding another env's files fails"
+        );
+
+        drop(old);
+        Env::open(&store, CONFIG)
+            .expect("open once the old env closes")
+            .read(|_| Ok::<_, Error>(()))
+            .expect("read the moved env");
     }
 
     /// Threads open and drop one path in a loop, so opens find the env live, closing, or closed.
