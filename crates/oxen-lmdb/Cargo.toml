@@ -1,0 +1,33 @@
+[package]
+name = "oxen-lmdb"
+version = { workspace = true }
+edition = { workspace = true }
+license-file = { workspace = true }
+description = "LMDB bindings for Oxen: one live environment per path, closure-scoped transactions, and LMDB's errors, on lmdb-master-sys."
+homepage = { workspace = true }
+repository = { workspace = true }
+readme = "README.md"
+keywords = ["lmdb", "database", "key-value", "storage", "oxen"]
+categories = ["database"]
+publish = true
+
+[dependencies]
+dunce = { workspace = true }
+lmdb-master-sys = { workspace = true }
+page_size = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+
+# POSIX semaphores on macOS only. System V semaphores there are keyed by Darwin's truncated `ftok`,
+# so two envs on one volume can share a lock, and one closing breaks the other's transactions with
+# EINVAL (ENG-2066). On Linux the feature would replace the robust mutexes that clear a crashed
+# writer.
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = { workspace = true }
+lmdb-master-sys = { workspace = true, features = ["posix-sem"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

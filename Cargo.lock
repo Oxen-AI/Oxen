@@ -5724,6 +5724,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "oxen-lmdb"
+version = "0.70.0"
+dependencies = [
+ "dunce",
+ "libc",
+ "lmdb-master-sys",
+ "page_size",
+ "parking_lot",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "oxen-py"
 version = "0.70.0"
 dependencies = [
