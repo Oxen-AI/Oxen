@@ -138,7 +138,26 @@ pub struct FileQueryParams {
     responses(
         (status = 200, description = "File content stream. Content-Type is the file's MIME type, the MIME type of the format the path's extension names for an image resize, or image/jpeg for a video thumbnail", content_type = "application/octet-stream", body = Vec<u8>,
             headers(
+                ("oxen-revision-id" = String, description = "The ID of the last commit that changed the file"),
+                ("ETag" = String, description = "The stored file's content hash, quoted. Absent on a resized image or a video thumbnail"),
+                ("Accept-Ranges" = String, description = "`bytes` for the stored file. Absent on a resized image or a video thumbnail")
+            )
+        ),
+        (status = 206, description = "The one byte range the Range header asked for, from the stored file. A Range with several ranges, or one that does not parse, gets the whole file with a 200. An If-Range that does not name the file's ETag also gets a 200", body = Vec<u8>,
+            headers(
+                ("Content-Range" = String, description = "The part sent and the file's size, as in `bytes 0-1023/4096`"),
+                ("ETag" = String, description = "The stored file's content hash, quoted"),
                 ("oxen-revision-id" = String, description = "The ID of the last commit that changed the file")
+            )
+        ),
+        (status = 304, description = "If-None-Match names the stored file's ETag, so the client's copy is current. No body",
+            headers(
+                ("ETag" = String, description = "The stored file's content hash, quoted")
+            )
+        ),
+        (status = 416, description = "The Range header asks for bytes past the end of the file",
+            headers(
+                ("Content-Range" = String, description = "The file's size, as in `bytes */4096`")
             )
         ),
         (status = 400, description = "Width or height out of range"),
@@ -769,12 +788,13 @@ mod tests {
     use crate::controllers;
     use crate::services;
 
-    /// Send `method` to `uri` through the GET and HEAD routes `services::file` registers, and
-    /// return the status, headers and the whole body the handler produced.
+    /// Send `method` to `uri` with `headers` through the GET and HEAD routes `services::file`
+    /// registers, and return the status, headers and the whole body the handler produced.
     async fn call_file_route(
         sync_dir: &Path,
         method: Method,
         uri: &str,
+        headers: &[(HeaderName, &str)],
     ) -> (StatusCode, HeaderMap, web::Bytes) {
         let app = actix_web::test::init_service(
             App::new()
@@ -789,10 +809,13 @@ mod tests {
                 ),
         )
         .await;
-        let req = actix_web::test::TestRequest::default()
+        let mut req = actix_web::test::TestRequest::default()
             .method(method)
-            .uri(uri)
-            .to_request();
+            .uri(uri);
+        for (name, value) in headers {
+            req = req.insert_header((name.clone(), *value));
+        }
+        let req = req.to_request();
         let resp = actix_web::test::call_service(&app, req).await;
         let status = resp.status();
         let headers = resp.headers().clone();
@@ -918,9 +941,9 @@ mod tests {
         ] {
             let uri = file_uri(path);
             let (get_status, get_headers, get_body) =
-                call_file_route(&sync_dir, Method::GET, &uri).await;
+                call_file_route(&sync_dir, Method::GET, &uri, &[]).await;
             let (head_status, head_headers, head_body) =
-                call_file_route(&sync_dir, Method::HEAD, &uri).await;
+                call_file_route(&sync_dir, Method::HEAD, &uri, &[]).await;
 
             assert_eq!(get_status, expected, "GET {path}");
             assert_eq!(head_status, get_status, "HEAD {path}");
@@ -928,6 +951,8 @@ mod tests {
                 header::CONTENT_TYPE,
                 header::CONTENT_LENGTH,
                 header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                header::ETAG,
+                header::ACCEPT_RANGES,
                 revision_header.clone(),
             ] {
                 assert_eq!(
@@ -949,6 +974,127 @@ mod tests {
             }
         }
 
+        // A file's strong ETag is its content hash, and a single byte range gets 206 with just
+        // that part, as an inclusive, open-ended, or suffix range. Several ranges, a range on a
+        // HEAD, or an If-Range naming another version get the whole file.
+        let uri = file_uri("data/hello.txt");
+        let etag = format!("\"{}\"", util::hasher::hash_buffer(b"Hello"));
+        let (_, headers, _) = call_file_route(&sync_dir, Method::GET, &uri, &[]).await;
+        assert_eq!(headers.get(header::ETAG).unwrap(), etag.as_str());
+        assert_eq!(headers.get(header::ACCEPT_RANGES).unwrap(), "bytes");
+        let exposed: Vec<_> = headers
+            .get_all(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        for name in [
+            &header::CONTENT_RANGE,
+            &header::ACCEPT_RANGES,
+            &header::ETAG,
+        ] {
+            assert!(exposed.contains(&name.as_str()), "{name} in {exposed:?}");
+        }
+        for (sent, content_range, part) in [
+            (vec![(header::RANGE, "bytes=1-3")], "bytes 1-3/5", "ell"),
+            (vec![(header::RANGE, "bytes=2-")], "bytes 2-4/5", "llo"),
+            (vec![(header::RANGE, "bytes=-2")], "bytes 3-4/5", "lo"),
+            (vec![(header::RANGE, "bytes=3-99")], "bytes 3-4/5", "lo"),
+            (
+                vec![
+                    (header::RANGE, "bytes=1-3"),
+                    (header::IF_RANGE, etag.as_str()),
+                ],
+                "bytes 1-3/5",
+                "ell",
+            ),
+        ] {
+            let (status, headers, body) =
+                call_file_route(&sync_dir, Method::GET, &uri, &sent).await;
+            assert_eq!(status, StatusCode::PARTIAL_CONTENT, "{sent:?}");
+            assert_eq!(
+                headers.get(header::CONTENT_RANGE).unwrap(),
+                content_range,
+                "{sent:?}"
+            );
+            assert_eq!(
+                headers.get(header::CONTENT_LENGTH).unwrap(),
+                part.len().to_string().as_str()
+            );
+            assert_eq!(
+                headers.get(header::ETAG).unwrap(),
+                etag.as_str(),
+                "{sent:?}"
+            );
+            assert_eq!(body, part, "{sent:?}");
+        }
+        for (method, sent) in [
+            (Method::GET, vec![(header::RANGE, "bytes=0-0,2-2")]),
+            (Method::GET, vec![(header::RANGE, "bytes=3-1")]),
+            (
+                Method::GET,
+                vec![
+                    (header::RANGE, "bytes=1-3"),
+                    (header::IF_RANGE, "\"another\""),
+                ],
+            ),
+            (
+                Method::GET,
+                vec![
+                    (header::RANGE, "bytes=1-3"),
+                    (header::IF_RANGE, "Wed, 21 Oct 2015 07:28:00 GMT"),
+                ],
+            ),
+            (Method::HEAD, vec![(header::RANGE, "bytes=1-3")]),
+            (Method::GET, vec![(header::IF_NONE_MATCH, "\"another\"")]),
+        ] {
+            let (status, headers, body) =
+                call_file_route(&sync_dir, method.clone(), &uri, &sent).await;
+            assert_eq!(status, StatusCode::OK, "{method} {sent:?}");
+            assert_eq!(
+                headers.get(header::CONTENT_LENGTH).unwrap(),
+                "5",
+                "{method} {sent:?}"
+            );
+            assert!(
+                !headers.contains_key(header::CONTENT_RANGE),
+                "{method} {sent:?}"
+            );
+            let whole = if method == Method::HEAD { "" } else { "Hello" };
+            assert_eq!(body, whole, "{method} {sent:?}");
+        }
+        let (status, headers, body) =
+            call_file_route(&sync_dir, Method::GET, &uri, &[(header::RANGE, "bytes=5-")]).await;
+        assert_eq!(
+            status,
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            "a range past the end"
+        );
+        assert_eq!(headers.get(header::CONTENT_RANGE).unwrap(), "bytes */5");
+        assert!(body.is_empty(), "a 416 carries no part: {body:?}");
+
+        // A copy that is still current revalidates with a 304 and no body, on GET and HEAD, and
+        // whatever Range the request also sends. A weak tag for the same content matches too.
+        let weak = format!("W/{etag}");
+        for method in [Method::GET, Method::HEAD] {
+            for sent in [
+                vec![(header::IF_NONE_MATCH, etag.as_str())],
+                vec![
+                    (header::IF_NONE_MATCH, weak.as_str()),
+                    (header::RANGE, "bytes=1-3"),
+                ],
+                vec![(header::IF_NONE_MATCH, "*")],
+            ] {
+                let (status, headers, body) =
+                    call_file_route(&sync_dir, method.clone(), &uri, &sent).await;
+                assert_eq!(status, StatusCode::NOT_MODIFIED, "{method} {sent:?}");
+                assert_eq!(
+                    headers.get(header::ETAG).unwrap(),
+                    etag.as_str(),
+                    "{method} {sent:?}"
+                );
+                assert!(body.is_empty(), "{method} {sent:?} sent {body:?}");
+            }
+        }
+
         // Through a workspace, a file edited there is served as staged, not as committed.
         let workspace = repositories::workspaces::create(&repo, &commit, "edit-hello", true)?;
         let edited_file = workspace.workspace_repo.path.join("data/hello.txt");
@@ -957,9 +1103,9 @@ mod tests {
         // The workspace's repositories hold LMDB envs open, which the cleanup at the end refuses.
         drop(workspace);
         let uri = format!("/oxen/{namespace}/{repo_name}/file/edit-hello/data/hello.txt");
-        let (get_status, _, get_body) = call_file_route(&sync_dir, Method::GET, &uri).await;
+        let (get_status, _, get_body) = call_file_route(&sync_dir, Method::GET, &uri, &[]).await;
         let (head_status, head_headers, head_body) =
-            call_file_route(&sync_dir, Method::HEAD, &uri).await;
+            call_file_route(&sync_dir, Method::HEAD, &uri, &[]).await;
         assert_eq!((get_status, head_status), (StatusCode::OK, StatusCode::OK));
         assert_eq!(get_body, "Hello again");
         assert_eq!(
@@ -983,9 +1129,17 @@ mod tests {
                     &sync_dir,
                     Method::GET,
                     &file_uri(&format!("{path}?width=1&height=1")),
+                    &[(header::RANGE, "bytes=0-0")],
                 )
                 .await;
+                // A resized image is not the stored file's bytes, so it ignores Range and sends
+                // neither the stored file's ETag nor Accept-Ranges.
                 assert_eq!(status, StatusCode::OK, "{path} {attempt}");
+                assert!(!headers.contains_key(header::ETAG), "{path} {attempt}");
+                assert!(
+                    !headers.contains_key(header::ACCEPT_RANGES),
+                    "{path} {attempt}"
+                );
                 let body_format = image::guess_format(&body)
                     .expect("a resized image should be in a known format");
                 assert_eq!(
@@ -1201,9 +1355,15 @@ mod tests {
         // GET and HEAD both answer 5xx and report the hash instead of a bare NotFound. This drops
         // the blob, so it runs last.
         repo.version_store().delete_version(&hash).await?;
+        // A copy the client revalidates gets the same 5xx, never a 304 that hides the loss.
         let uri = file_uri("data/hello.txt");
-        for method in [Method::GET, Method::HEAD] {
-            let (status, _, body) = call_file_route(&sync_dir, method.clone(), &uri).await;
+        let revalidate = [(header::IF_NONE_MATCH, "*")];
+        for (method, sent) in [
+            (Method::GET, &[][..]),
+            (Method::HEAD, &[][..]),
+            (Method::GET, &revalidate[..]),
+        ] {
+            let (status, _, body) = call_file_route(&sync_dir, method.clone(), &uri, sent).await;
             assert_eq!(
                 status,
                 StatusCode::INTERNAL_SERVER_ERROR,

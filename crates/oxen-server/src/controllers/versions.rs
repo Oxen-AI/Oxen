@@ -145,7 +145,26 @@ pub async fn clean(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
         (status = 200, description = "File content returned as a stream. Content-Type matches the file's MIME type (e.g., image/jpeg), or the resized image's MIME type.",
             body = Vec<u8>,
             headers(
+                ("oxen-revision-id" = String, description = "The commit ID of the file version"),
+                ("ETag" = String, description = "The stored file's content hash, quoted. Absent on a resized image or a video thumbnail"),
+                ("Accept-Ranges" = String, description = "`bytes` for the stored file. Absent on a resized image or a video thumbnail")
+            )
+        ),
+        (status = 206, description = "The one byte range the Range header asked for, from the stored file. A Range with several ranges, or one that does not parse, gets the whole file with a 200. An If-Range that does not name the file's ETag also gets a 200", body = Vec<u8>,
+            headers(
+                ("Content-Range" = String, description = "The part sent and the file's size, as in `bytes 0-1023/4096`"),
+                ("ETag" = String, description = "The stored file's content hash, quoted"),
                 ("oxen-revision-id" = String, description = "The commit ID of the file version")
+            )
+        ),
+        (status = 304, description = "If-None-Match names the stored file's ETag, so the client's copy is current. No body",
+            headers(
+                ("ETag" = String, description = "The stored file's content hash, quoted")
+            )
+        ),
+        (status = 416, description = "The Range header asks for bytes past the end of the file",
+            headers(
+                ("Content-Range" = String, description = "The file's size, as in `bytes */4096`")
             )
         ),
         (status = 400, description = "Width or height out of range"),
