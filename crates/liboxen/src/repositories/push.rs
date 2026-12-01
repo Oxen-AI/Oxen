@@ -633,15 +633,17 @@ mod tests {
                 );
 
                 // User C cannot push over a change the clone pushed after user C cloned, not even
-                // from a push that read the branch before the clone moved it, and a force push
-                // replaces the remote's history with user C's
+                // from a push that read the branch before the clone moved it, while a force push
+                // replaces the remote's head either way
                 let user_c_repo =
                     repositories::clone_url(&remote_repo.remote.url, &clones_dir.join("forces"))
                         .await?;
-                let read_by_user_c =
+                let remote_main = async || {
                     api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
-                        .await?
-                        .expect("main is on the remote");
+                        .await
+                        .map(|branch| branch.expect("main is on the remote"))
+                };
+                let read_by_user_c = remote_main().await?;
                 util::fs::write(&clone_file1_path, "Clone's second change")?;
                 repositories::add(&clone_repo, &clone_file1_path).await?;
                 let clone_commit =
@@ -651,22 +653,26 @@ mod tests {
                 util::fs::write(&user_c_file1_path, "User C's changes")?;
                 repositories::add(&user_c_repo, &user_c_file1_path).await?;
                 let user_c_commit = repositories::commit(&user_c_repo, "User C commit")?;
+                // User C's push of its commit from the head it read before the clone moved main
+                let push_from_user_c_read = async |opts: &PushOpts| {
+                    ProgressObserver::observe_while(None, |reporter| {
+                        push_to_existing_branch(
+                            &user_c_repo,
+                            &user_c_commit,
+                            &remote_repo,
+                            &read_by_user_c,
+                            opts,
+                            reporter,
+                        )
+                    })
+                    .await
+                };
                 let main_opts = PushOpts {
                     remote: DEFAULT_REMOTE_NAME.to_string(),
                     branch: DEFAULT_BRANCH_NAME.to_string(),
                     ..Default::default()
                 };
-                let overlapping = ProgressObserver::observe_while(None, |reporter| {
-                    push_to_existing_branch(
-                        &user_c_repo,
-                        &user_c_commit,
-                        &remote_repo,
-                        &read_by_user_c,
-                        &main_opts,
-                        reporter,
-                    )
-                })
-                .await;
+                let overlapping = push_from_user_c_read(&main_opts).await;
                 assert!(
                     matches!(
                         &overlapping,
@@ -675,12 +681,9 @@ mod tests {
                     ),
                     "a push whose branch moved after it was read is refused, got {overlapping:?}"
                 );
-                let remote_branch =
-                    api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
-                        .await?
-                        .expect("main is on the remote");
                 assert_eq!(
-                    remote_branch.commit_id, clone_commit.id,
+                    remote_main().await?.commit_id,
+                    clone_commit.id,
                     "the refused push leaves the clone's commit on main"
                 );
                 let behind = repositories::push(&user_c_repo).await;
@@ -692,18 +695,22 @@ mod tests {
                     ),
                     "a push that sees the remote ahead is refused before uploading, got {behind:?}"
                 );
-                let opts = PushOpts {
-                    remote: DEFAULT_REMOTE_NAME.to_string(),
-                    branch: DEFAULT_BRANCH_NAME.to_string(),
+                let force_opts = PushOpts {
                     force: true,
-                    ..Default::default()
+                    ..main_opts
                 };
-                repositories::push::push_remote_branch(&user_c_repo, &opts, None).await?;
-                let remote_branch =
-                    api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
-                        .await?
-                        .expect("main is on the remote");
-                assert_eq!(remote_branch.commit_id, user_c_commit.id);
+                push_from_user_c_read(&force_opts).await?;
+                assert_eq!(
+                    remote_main().await?.commit_id,
+                    user_c_commit.id,
+                    "a force push replaces a branch that moved after it was read"
+                );
+                repositories::push::push_remote_branch(&clone_repo, &force_opts, None).await?;
+                assert_eq!(
+                    remote_main().await?.commit_id,
+                    clone_commit.id,
+                    "a force push from a clone that diverged from the remote replaces its head"
+                );
 
                 Ok(())
             })
