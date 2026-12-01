@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use aws_config::BehaviorVersion;
 use aws_config::timeout::TimeoutConfig;
 use aws_sdk_s3::error::SdkError;
-use aws_sdk_s3::operation::get_object::GetObjectError;
+use aws_sdk_s3::operation::get_object::{GetObjectError, GetObjectOutput};
 use aws_sdk_s3::operation::head_object::HeadObjectError;
 use aws_sdk_s3::presigning::PresigningConfig;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart, Delete, ObjectIdentifier};
@@ -394,6 +394,53 @@ impl S3VersionStore {
 
         Ok(())
     }
+
+    /// Bytes `first..=last` of `key` in parts of `range_part_size`, yielded in order, with at most
+    /// `RANGE_READS_IN_FLIGHT` downloading at once. `opened` is the open ranged GET of the first
+    /// part, and the rest are ranged GETs. Dropping the stream aborts the parts still downloading.
+    fn read_parts(
+        &self,
+        client: Arc<Client>,
+        key: String,
+        first: u64,
+        last: u64,
+        opened: GetObjectOutput,
+    ) -> BoxedByteStream {
+        let part_size = self.range_part_size;
+        let first_key = key.clone();
+        let first_end = last.min(first + part_size - 1);
+        let first_part = async move {
+            let read = async {
+                Ok(opened
+                    .body
+                    .collect()
+                    .await
+                    .map_err(io::Error::other)?
+                    .into_bytes())
+            };
+            within_range_deadline(read, &first_key, first, first_end).await
+        }
+        .boxed();
+        let bucket = self.bucket.clone();
+        let other_parts = (1..(last - first + 1).div_ceil(part_size)).map(move |i| {
+            let start = first + i * part_size;
+            let end = last.min(start + part_size - 1);
+            read_range(Arc::clone(&client), bucket.clone(), key.clone(), start, end).boxed()
+        });
+        // Each part downloads in a task of its own at S3's pace. The first part's response is
+        // already open, so its task starts now: a caller that holds the stream before reading it
+        // would otherwise leave that response unread, and a connection left unread for minutes
+        // can be reset. The other parts start while the stream is read, after the caller's span
+        // stops being current, so each task carries the span this ran in.
+        let span = Span::current();
+        let spawn = move |part: BoxFuture<'static, io::Result<Bytes>>| {
+            let task = AbortOnDropHandle::new(tasks::spawn(part.instrument(span.clone())));
+            async move { task.await.map_err(io::Error::other)? }.boxed()
+        };
+        let first = spawn(first_part);
+        let spawned = iter::once(first).chain(other_parts.map(spawn));
+        Box::new(stream::iter(spawned).buffered(RANGE_READS_IN_FLIGHT))
+    }
 }
 
 /// Verify the S3 bucket named in `opts` exists and is reachable with the server's configured
@@ -775,42 +822,33 @@ impl VersionStore for S3VersionStore {
             return Ok(VersionStream::new(size, Box::new(body)));
         }
 
-        // The first part is the response already open and the rest come from ranged GETs, all
-        // yielded in order.
-        let first_key = key.clone();
-        let first_part = async move {
-            let read = async {
-                Ok(resp
-                    .body
-                    .collect()
-                    .await
-                    .map_err(io::Error::other)?
-                    .into_bytes())
-            };
-            within_range_deadline(read, &first_key, 0, part_size - 1).await
+        let parts = self.read_parts(client, key, 0, size - 1, resp);
+        Ok(VersionStream::new(size, parts))
+    }
+
+    async fn get_version_range_stream(
+        &self,
+        hash: MerkleHash,
+        first: u64,
+        last: u64,
+    ) -> Result<BoxedByteStream, OxenError> {
+        let client = self.client().await;
+        let hash = hash.to_string();
+        let key = self.generate_key(&hash);
+        let first_end = last.min(first + self.range_part_size - 1);
+        let resp = client
+            .get_object()
+            .bucket(&self.bucket)
+            .key(&key)
+            .range(format!("bytes={first}-{first_end}"))
+            .send()
+            .await
+            .map_err(|err| object_read_error(&hash, &key, err))?;
+        if first_end == last {
+            // The first response holds the whole range.
+            return Ok(Box::new(ByteStreamAdapter { inner: resp.body }));
         }
-        .boxed();
-        let bucket = self.bucket.clone();
-        let other_parts = (1..size.div_ceil(part_size)).map(move |i| {
-            let start = i * part_size;
-            let end = size.min(start + part_size) - 1;
-            read_range(Arc::clone(&client), bucket.clone(), key.clone(), start, end).boxed()
-        });
-        // Each part downloads in a task of its own at S3's pace, and dropping the stream aborts
-        // the parts still running. The first part's response is already open, so its task starts
-        // now: a caller that holds the stream before reading it would otherwise leave that
-        // response unread, and a connection left unread for minutes can be reset. The other parts
-        // start while the stream is read, after the caller's span stops being current, so each
-        // task carries the span `get_version_stream` ran in.
-        let span = Span::current();
-        let spawn = move |part: BoxFuture<'static, io::Result<Bytes>>| {
-            let task = AbortOnDropHandle::new(tasks::spawn(part.instrument(span.clone())));
-            async move { task.await.map_err(io::Error::other)? }.boxed()
-        };
-        let first = spawn(first_part);
-        let spawned = iter::once(first).chain(other_parts.map(spawn));
-        let parts = stream::iter(spawned).buffered(RANGE_READS_IN_FLIGHT);
-        Ok(VersionStream::new(size, Box::new(parts)))
+        Ok(self.read_parts(client, key, first, last, resp))
     }
 
     async fn get_version_derived_stream(
@@ -1434,6 +1472,7 @@ pub(crate) mod tests {
 
     use aws_sdk_s3::config::retry::RetryConfig;
     use std::net::SocketAddr;
+    use std::str::FromStr;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::net::TcpListener;
 
@@ -1812,6 +1851,24 @@ pub(crate) mod tests {
 
         let contents = tokio::fs::read(&dest_path).await.unwrap();
         assert_eq!(contents, data);
+
+        // A range that starts and ends inside parts, one inside a single part, and one that ends
+        // at the file's last byte.
+        let merkle_hash = MerkleHash::from_str(&hash).unwrap();
+        for (first, last) in [(3, 13), (5, 6), (20, 22)] {
+            let part: Vec<Bytes> = store
+                .get_version_range_stream(merkle_hash, first, last)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(
+                part.concat(),
+                data[first as usize..=last as usize],
+                "bytes {first} to {last}"
+            );
+        }
         let actual_mtime = std::fs::metadata(&dest_path).unwrap().modified().unwrap();
         assert_eq!(actual_mtime, mtime);
 
@@ -2340,6 +2397,12 @@ pub(crate) mod tests {
 
         let stream = store.get_version_stream(hash).await.err();
         assert!(missing(&stream), "get_version_stream: got {stream:?}");
+
+        let range = store
+            .get_version_range_stream(MerkleHash::from_str(hash).unwrap(), 0, 7)
+            .await
+            .err();
+        assert!(missing(&range), "get_version_range_stream: got {range:?}");
 
         let chunk = store.get_version_chunk(hash, 0, 8).await.err();
         assert!(missing(&chunk), "get_version_chunk: got {chunk:?}");

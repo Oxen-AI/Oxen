@@ -5,9 +5,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use actix_multipart::Field;
-use actix_web::http::{Method, header};
+use actix_web::http::header::{
+    self, ContentRange, ContentRangeSpec, ETag, EntityTag, IfNoneMatch, IfRange, Range,
+};
+use actix_web::http::{Method, StatusCode};
 use actix_web::web::{Bytes, BytesMut, Payload};
-use actix_web::{HttpRequest, HttpResponse, HttpResponseBuilder};
+use actix_web::{HttpMessage, HttpRequest, HttpResponse, HttpResponseBuilder};
 use bytesize::ByteSize;
 use futures_util::TryStreamExt as _;
 use futures_util::stream::{self, StreamExt as _};
@@ -98,6 +101,9 @@ pub fn expose_content_length(builder: &mut HttpResponseBuilder) {
     expose_response_header(builder, header::CONTENT_LENGTH);
 }
 
+/// The header naming the last commit that changed a served file.
+const REVISION_HEADER: &str = "oxen-revision-id";
+
 pub fn file_stream_response(
     mime_type: &str,
     last_commit_id: &str,
@@ -108,35 +114,134 @@ pub fn file_stream_response(
     if let Some(content_length) = content_length {
         response.no_chunking(content_length);
     }
-    response.insert_header(("oxen-revision-id", last_commit_id));
+    response.insert_header((REVISION_HEADER, last_commit_id));
     expose_content_length(&mut response);
     response
 }
 
-/// The response that serves `file`'s stored bytes, or for a HEAD its headers alone.
+/// The response that serves `file`'s stored bytes, or for a HEAD its headers alone, with the
+/// file's content hash as its strong ETag. A matching `If-None-Match` gets 304, and on a GET, one
+/// byte range in `Range` gets 206 with that part, or 416 when it lies past the end of the file.
 pub(crate) async fn stored_file_response(
     req: &HttpRequest,
     version_store: &dyn VersionStore,
     file: &FileNode,
 ) -> Result<HttpResponse, OxenHttpError> {
-    let hash = file.hash().to_string();
+    let hash = *file.hash();
+    let size = file.num_bytes();
     let last_commit_id = file.last_commit_id().to_string();
-    let mut response =
-        file_stream_response(file.mime_type(), &last_commit_id, Some(file.num_bytes()));
+    let etag = EntityTag::new_strong(hash.to_string());
 
-    // HTTP/1 actix still polls a HEAD response's body to the end and discards it, so streaming
-    // the blob here would read the whole file (a full object download on S3) for nothing. Check
-    // the blob exists instead, so a missing one is the same error GET returns, and answer with
-    // GET's headers over an empty body.
-    if req.method() == Method::HEAD {
-        if !version_store.version_exists(&hash).await? {
-            return Err(OxenError::VersionStoreBlobMissing { hash }.into());
-        }
-        return Ok(response.streaming(stream::empty::<Result<Bytes, io::Error>>()));
+    // RFC 9110 evaluates If-None-Match before Range, and compares its tags weakly.
+    let unchanged = match req.get_header::<IfNoneMatch>() {
+        Some(IfNoneMatch::Any) => true,
+        Some(IfNoneMatch::Items(tags)) => tags.iter().any(|tag| tag.weak_eq(&etag)),
+        None => false,
+    };
+    if unchanged {
+        return Ok(HttpResponse::NotModified()
+            .insert_header(ETag(etag))
+            .insert_header((REVISION_HEADER, last_commit_id))
+            .finish());
     }
 
-    let stream = version_store.get_version_stream(&hash).await?;
-    Ok(response.streaming(stream))
+    // RFC 9110 has a server ignore `Range` on a HEAD.
+    let head = req.method() == Method::HEAD;
+    let answer = if head {
+        RangeAnswer::Whole
+    } else {
+        range_answer(req, &etag, size)
+    };
+    match answer {
+        RangeAnswer::Unsatisfiable => {
+            let mut response = HttpResponse::RangeNotSatisfiable();
+            add_validators(&mut response, etag);
+            let range = ContentRangeSpec::Bytes {
+                range: None,
+                instance_length: Some(size),
+            };
+            Ok(response.insert_header(ContentRange(range)).finish())
+        }
+        RangeAnswer::Part { first, last } => {
+            let part = version_store
+                .get_version_range_stream(hash, first, last)
+                .await?;
+            let mut response =
+                file_stream_response(file.mime_type(), &last_commit_id, Some(last - first + 1));
+            add_validators(&mut response, etag);
+            let range = ContentRangeSpec::Bytes {
+                range: Some((first, last)),
+                instance_length: Some(size),
+            };
+            Ok(response
+                .status(StatusCode::PARTIAL_CONTENT)
+                .insert_header(ContentRange(range))
+                .streaming(part))
+        }
+        RangeAnswer::Whole => {
+            let mut response = file_stream_response(file.mime_type(), &last_commit_id, Some(size));
+            add_validators(&mut response, etag);
+            let hash = hash.to_string();
+            if head {
+                // HTTP/1 actix still polls a HEAD response's body to the end and discards it, so
+                // streaming the blob here would read the whole file (a full object download on
+                // S3) for nothing. Check the blob exists instead, so a missing one is the same
+                // error GET returns, and answer with GET's headers over an empty body.
+                if !version_store.version_exists(&hash).await? {
+                    return Err(OxenError::VersionStoreBlobMissing { hash }.into());
+                }
+                return Ok(response.streaming(stream::empty::<Result<Bytes, io::Error>>()));
+            }
+            let stream = version_store.get_version_stream(&hash).await?;
+            Ok(response.streaming(stream))
+        }
+    }
+}
+
+/// Adds the headers a client checks its copy of a stored file against and asks for part of it
+/// with: `ETag`, `Accept-Ranges`, and both exposed to browser scripts with `Content-Range`.
+fn add_validators(response: &mut HttpResponseBuilder, etag: EntityTag) {
+    response
+        .insert_header(ETag(etag))
+        .insert_header((header::ACCEPT_RANGES, "bytes"));
+    for name in [header::ACCEPT_RANGES, header::CONTENT_RANGE, header::ETAG] {
+        expose_response_header(response, name);
+    }
+}
+
+/// What part of a stored file a GET's `Range` asks for.
+enum RangeAnswer {
+    /// No range, or none this server serves: the whole file with a 200.
+    Whole,
+    /// Bytes `first..=last`, with a 206.
+    Part { first: u64, last: u64 },
+    /// A range that starts past the end of the file, with a 416.
+    Unsatisfiable,
+}
+
+/// What part of a file `size` bytes long, whose ETag is `etag`, the request's `Range` asks for.
+fn range_answer(req: &HttpRequest, etag: &EntityTag, size: u64) -> RangeAnswer {
+    // A malformed `Range`, or one with several ranges, gets the whole file, as RFC 9110 allows.
+    let Some(Range::Bytes(specs)) = req.get_header::<Range>() else {
+        return RangeAnswer::Whole;
+    };
+    let [spec] = specs.as_slice() else {
+        return RangeAnswer::Whole;
+    };
+    // `If-Range` asks for the part only if the file is still the one it names, compared strongly,
+    // so bytes of two versions never get spliced together. This server sends no Last-Modified, so
+    // a date never matches.
+    let names_this_file = match req.get_header::<IfRange>() {
+        Some(IfRange::EntityTag(tag)) => tag.strong_eq(etag),
+        Some(IfRange::Date(_)) | None => false,
+    };
+    if req.headers().contains_key(header::IF_RANGE) && !names_this_file {
+        return RangeAnswer::Whole;
+    }
+    match spec.to_satisfiable_range(size) {
+        Some((first, last)) => RangeAnswer::Part { first, last },
+        None => RangeAnswer::Unsatisfiable,
+    }
 }
 
 /// Interval between newline keep-alive bytes emitted while a long operation runs.

@@ -74,7 +74,26 @@ pub struct WorkspaceFileQueryParams {
         (status = 200, description = "File content returned as a stream. Content-Type varies: matches the file's MIME type for regular files, the format the path's extension names for image resizes, or 'image/jpeg' for video thumbnails",
             body = Vec<u8>,
             headers(
+                ("oxen-revision-id" = String, description = "The commit ID of the file version"),
+                ("ETag" = String, description = "The stored file's content hash, quoted. Absent on a resized image or a video thumbnail"),
+                ("Accept-Ranges" = String, description = "`bytes` for the stored file. Absent on a resized image or a video thumbnail")
+            )
+        ),
+        (status = 206, description = "The one byte range the Range header asked for, from the stored file. A Range with several ranges, or one that does not parse, gets the whole file with a 200. An If-Range that does not name the file's ETag also gets a 200", body = Vec<u8>,
+            headers(
+                ("Content-Range" = String, description = "The part sent and the file's size, as in `bytes 0-1023/4096`"),
+                ("ETag" = String, description = "The stored file's content hash, quoted"),
                 ("oxen-revision-id" = String, description = "The commit ID of the file version")
+            )
+        ),
+        (status = 304, description = "If-None-Match names the stored file's ETag, so the client's copy is current. No body",
+            headers(
+                ("ETag" = String, description = "The stored file's content hash, quoted")
+            )
+        ),
+        (status = 416, description = "The Range header asks for bytes past the end of the file",
+            headers(
+                ("Content-Range" = String, description = "The file's size, as in `bytes */4096`")
             )
         ),
         (status = 404, description = "Workspace or File not found"),
@@ -744,6 +763,22 @@ mod tests {
         // Drain the body to close the streamed file handle before cleanup; on NFS an
         // unlinked-but-still-open file lingers as .nfsXXXX and the rmdir fails with ENOTEMPTY.
         actix_http::body::to_bytes(resp.into_body()).await.unwrap();
+
+        // A workspace file serves byte ranges as a committed one does.
+        let req = actix_web::test::TestRequest::get()
+            .uri(&uri)
+            .insert_header((header::RANGE, "bytes=1-3"))
+            .to_request();
+        let resp = actix_web::test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 1-3/5"
+        );
+        assert_eq!(
+            actix_http::body::to_bytes(resp.into_body()).await.unwrap(),
+            "ell"
+        );
 
         // A resized image's Content-Type is the format it was encoded in, not the source's.
         let uri = format!(

@@ -437,6 +437,15 @@ pub trait VersionStore: Debug + Send + Sync + 'static {
     /// * `hash` - The content hash of the version to retrieve
     async fn get_version_stream(&self, hash: &str) -> Result<VersionStream, OxenError>;
 
+    /// Bytes `first..=last` of a version file as a stream. The caller keeps the range within the
+    /// file: `first <= last < size`.
+    async fn get_version_range_stream(
+        &self,
+        hash: MerkleHash,
+        first: u64,
+        last: u64,
+    ) -> Result<BoxedByteStream, OxenError>;
+
     /// Get the size in bytes of a derived file (e.g., resized image, video thumbnail).
     ///
     /// Returns the content length of the derived artifact on disk.
@@ -779,6 +788,15 @@ impl VersionStore for UnconfiguredS3VersionStore {
     }
 
     async fn get_version_stream(&self, _hash: &str) -> Result<VersionStream, OxenError> {
+        Err(OxenError::S3BackendMissingServerOpts)
+    }
+
+    async fn get_version_range_stream(
+        &self,
+        _hash: MerkleHash,
+        _first: u64,
+        _last: u64,
+    ) -> Result<BoxedByteStream, OxenError> {
         Err(OxenError::S3BackendMissingServerOpts)
     }
 

@@ -1,7 +1,7 @@
 use std;
 use std::collections::{HashMap, HashSet};
 use std::fs::metadata as sync_metadata;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -25,8 +25,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use tokio::fs::{self, File, metadata};
-use tokio::io::AsyncReadExt;
 use tokio::io::BufReader;
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 
@@ -261,6 +261,24 @@ impl VersionStore for LocalVersionStore {
         let stream = ReaderStream::new(BufReader::new(file));
 
         Ok(VersionStream::new(size, Box::new(stream)))
+    }
+
+    async fn get_version_range_stream(
+        &self,
+        hash: MerkleHash,
+        first: u64,
+        last: u64,
+    ) -> Result<BoxedByteStream, OxenError> {
+        let hash = hash.to_string();
+        let path = self.version_path(&hash);
+        let mut file = File::open(&path)
+            .await
+            .map_err(|source| version_read_error(&hash, &path, source))?;
+        file.seek(SeekFrom::Start(first))
+            .await
+            .map_err(|source| version_read_error(&hash, &path, source))?;
+        let part = BufReader::new(file).take(last - first + 1);
+        Ok(Box::new(ReaderStream::new(part)))
     }
 
     async fn get_version_derived_stream(
@@ -781,7 +799,9 @@ impl VersionUpload for LocalVersionUpload {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::TryStreamExt;
     use std::io::Cursor;
+    use std::str::FromStr;
     use tempfile::TempDir;
 
     async fn setup() -> (TempDir, LocalVersionStore) {
@@ -818,6 +838,22 @@ mod tests {
         // Get and verify the data
         let retrieved = store.get_version(&hash).await.unwrap();
         assert_eq!(retrieved, data);
+
+        let merkle_hash = MerkleHash::from_str(&hash).unwrap();
+        for (first, last) in [(2, 6), (8, 8), (0, 8)] {
+            let part: Vec<Bytes> = store
+                .get_version_range_stream(merkle_hash, first, last)
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            assert_eq!(
+                part.concat(),
+                data[first as usize..=last as usize],
+                "bytes {first} to {last}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -998,6 +1034,17 @@ mod tests {
     #[tokio::test]
     async fn test_get_nonexistent_version() {
         let (_temp_dir, store) = setup().await;
+        let absent = "deadbeefdeadbeefdeadbeefdeadbeef";
+        let absent_hash = MerkleHash::from_str(absent).unwrap();
+        let range = store
+            .get_version_range_stream(absent_hash, 0, 0)
+            .await
+            .err();
+        assert!(
+            matches!(&range, Some(OxenError::VersionStoreBlobMissing { hash }) if hash == absent),
+            "a ranged read of an absent version file: got {range:?}"
+        );
+
         let hash = "nonexistent";
 
         match store.get_version(hash).await {
