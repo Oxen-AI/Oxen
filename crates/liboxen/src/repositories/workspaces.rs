@@ -2,6 +2,7 @@ use crate::config::RepositoryConfig;
 use crate::constants::OXEN_HIDDEN_DIR;
 use crate::core;
 use crate::core::db::data_frames::df_db;
+use crate::core::repo_locks::{self, WorkspaceGuard};
 use crate::core::staged::staged_db_manager::get_staged_db_manager;
 use crate::core::workspaces::workspace_name_index;
 use crate::error::OxenError;
@@ -456,9 +457,21 @@ impl std::ops::Deref for TemporaryWorkspace {
 
 impl Drop for TemporaryWorkspace {
     fn drop(&mut self) {
-        if let Err(e) = delete(&self.workspace) {
-            log::error!("Failed to delete temporary workspace: {e}");
+        // A drop can run on an async worker, which must not wait for the lock. An edit that still
+        // holds it, such as a commit whose caller stopped waiting, leaves the delete to a thread
+        // that waits for the edit to finish.
+        if let Some(guard) = repo_locks::try_lock_workspace(&self.workspace) {
+            if let Err(e) = delete_locked(&self.workspace, &guard) {
+                log::error!("Failed to delete temporary workspace: {e}");
+            }
+            return;
         }
+        let workspace = self.workspace.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = delete(&workspace) {
+                log::error!("Failed to delete temporary workspace: {e}");
+            }
+        });
     }
 }
 
@@ -556,7 +569,18 @@ pub fn get_non_editable_by_commit_id(
     ))
 }
 
+/// Delete `workspace`, waiting for its lock. Takes the lock without loading the workspace again,
+/// so a workspace whose config is unreadable or missing still deletes.
 pub fn delete(workspace: &Workspace) -> Result<(), OxenError> {
+    let guard = repo_locks::take_workspace_lock(workspace);
+    delete_locked(workspace, &guard)
+}
+
+/// [`delete`] for a caller that holds `workspace`'s lock.
+pub(crate) fn delete_locked(
+    workspace: &Workspace,
+    _guard: &WorkspaceGuard,
+) -> Result<(), OxenError> {
     let workspace_id = workspace.id.to_string();
     let workspace_dir = workspace.dir();
     if !workspace_dir.exists() {
@@ -621,7 +645,18 @@ pub fn clear(repo: &LocalRepository) -> Result<(), OxenError> {
     removed
 }
 
+/// Point `workspace` at `new_commit_id`, waiting for its lock.
 pub fn update_commit(workspace: &Workspace, new_commit_id: &str) -> Result<(), OxenError> {
+    let (guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
+    update_commit_locked(&workspace, new_commit_id, &guard)
+}
+
+/// [`update_commit`] for a caller that holds `workspace`'s lock.
+pub(crate) fn update_commit_locked(
+    workspace: &Workspace,
+    new_commit_id: &str,
+    _guard: &WorkspaceGuard,
+) -> Result<(), OxenError> {
     let workspace_dir = workspace.dir();
     let Some(config_path) = Workspace::existing_config_path_from_dir(&workspace_dir) else {
         log::error!("Workspace config not found in {workspace_dir:?}");
@@ -895,6 +930,9 @@ mod tests {
             .await?;
             #[cfg(not(windows))]
             case_temporary_workspace_cleanup(&repo).await?;
+            case_edits_wait_only_for_their_own_workspace(&repo).await?;
+            case_edits_reach_a_workspace_whose_config_lacks_its_id(&repo).await?;
+            case_delete_removes_a_workspace_whose_config_is_gone(&repo).await?;
             case_commit_leaves_a_held_staged_db_handle_usable(&repo).await?;
             case_delete_keeps_the_workspace_while_the_staged_db_is_held(&repo).await?;
             case_concurrent_create_with_name_exactly_one_succeeds(&repo).await?;
@@ -1094,6 +1132,7 @@ mod tests {
     #[cfg(not(windows))]
     async fn case_temporary_workspace_cleanup(repo: &LocalRepository) -> Result<(), OxenError> {
         use crate::constants::WORKSPACE_NAME_INDEX_DIR;
+        use std::time::{Duration as StdDuration, Instant};
 
         // Write a test file and commit it
         let test_file = repo.path.join("cleanup").join("test.txt");
@@ -1133,6 +1172,122 @@ mod tests {
             "the temporary workspace's directory should be gone after cleanup"
         );
 
+        // A temporary workspace dropped while an edit holds its lock is deleted once the edit
+        // releases it.
+        let temp_workspace = create_temporary(repo, &commit).await?;
+        let temp_dir = temp_workspace.dir();
+        let lock = repo_locks::lock_workspace(&temp_workspace).await?;
+        drop(temp_workspace);
+        assert!(
+            temp_dir.exists(),
+            "the drop should leave the workspace to the edit holding its lock"
+        );
+        drop(lock);
+        let deadline = Instant::now() + StdDuration::from_secs(10);
+        while temp_dir.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the workspace should be deleted once its lock is released"
+            );
+            tokio::time::sleep(StdDuration::from_millis(2)).await;
+        }
+
+        Ok(())
+    }
+
+    /// An edit to a workspace waits while another edit holds that workspace's lock, and edits to
+    /// other workspaces of the repository go ahead.
+    async fn case_edits_wait_only_for_their_own_workspace(
+        repo: &LocalRepository,
+    ) -> Result<(), OxenError> {
+        let head = repositories::commits::head_commit(repo)?;
+        let locked_workspace = create_with_name(repo, &head, "wid-locked", None, true).await?;
+        let other_workspace = create_with_name(repo, &head, "wid-unlocked", None, true).await?;
+        let path = Path::new("locks").join("edit.txt");
+        for workspace in [&locked_workspace, &other_workspace] {
+            util::fs::write_to_path(workspace.dir().join(&path), "edited")?;
+        }
+
+        let lock = repo_locks::lock_workspace(&locked_workspace).await?;
+        repositories::workspaces::files::add(&other_workspace, other_workspace.dir().join(&path))
+            .await?;
+        let waiting_add = {
+            let (workspace, file) = (locked_workspace.clone(), locked_workspace.dir().join(&path));
+            tasks::spawn(
+                async move { repositories::workspaces::files::add(&workspace, file).await },
+            )
+        };
+        repo_locks::wait_for_lock_waiter(&locked_workspace).await;
+        assert!(
+            !repositories::workspaces::files::exists(&locked_workspace, &path)?,
+            "an add waiting on the lock should not have staged anything"
+        );
+        drop(lock);
+        waiting_add.await??;
+        assert!(repositories::workspaces::files::exists(
+            &locked_workspace,
+            &path
+        )?);
+
+        // A sync edit waits on the lock too.
+        let lock = repo_locks::lock_workspace(&locked_workspace).await?;
+        let waiting_unstage = {
+            let (workspace, path) = (locked_workspace.clone(), path.clone());
+            tasks::spawn_blocking(move || {
+                repositories::workspaces::files::unstage(&workspace, path)
+            })
+        };
+        repo_locks::wait_for_lock_waiter(&locked_workspace).await;
+        assert!(repositories::workspaces::files::exists(
+            &locked_workspace,
+            &path
+        )?);
+        drop(lock);
+        waiting_unstage.await??;
+        assert!(!repositories::workspaces::files::exists(
+            &locked_workspace,
+            &path
+        )?);
+
+        Ok(())
+    }
+
+    // A workspace whose config does not record its id, as older versions wrote it, takes edits under
+    // its lock.
+    async fn case_edits_reach_a_workspace_whose_config_lacks_its_id(
+        repo: &LocalRepository,
+    ) -> Result<(), OxenError> {
+        let head = repositories::commits::head_commit(repo)?;
+        let dir = create(repo, &head, "wid-no-id", true)?.dir();
+        let mut config = read_config(&dir)?.expect("a new workspace has a config");
+        config.workspace_id = None;
+        write_config(&dir, &config)?;
+        let loaded = get_by_dir(repo, &dir)?.expect("the workspace loads without its id");
+        let added = loaded.workspace_repo.path.join("no-id.txt");
+        util::fs::write_to_path(&added, "added")?;
+        repositories::workspaces::files::add(&loaded, &added).await?;
+        assert!(
+            repositories::workspaces::files::exists(&loaded, Path::new("no-id.txt"))?,
+            "an add to a workspace whose config lacks its id should stage the file"
+        );
+        Ok(())
+    }
+
+    // A workspace whose config is gone still deletes.
+    async fn case_delete_removes_a_workspace_whose_config_is_gone(
+        repo: &LocalRepository,
+    ) -> Result<(), OxenError> {
+        let head = repositories::commits::head_commit(repo)?;
+        let configless = create(repo, &head, "wid-no-config", true)?;
+        let dir = configless.dir();
+        let config_path =
+            Workspace::existing_config_path_from_dir(&dir).expect("a new workspace has a config");
+        util::fs::remove_file(&config_path)?;
+        delete(&configless)?;
+        assert!(
+            !dir.exists(),
+            "a workspace whose config is gone should still delete"
+        );
         Ok(())
     }
 

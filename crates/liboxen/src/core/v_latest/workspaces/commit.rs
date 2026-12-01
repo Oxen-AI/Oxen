@@ -10,6 +10,7 @@ use crate::constants::STAGED_DIR;
 use crate::core;
 use crate::core::db::data_frames::df_db::{self, with_df_db_manager};
 use crate::core::refs::with_ref_manager;
+use crate::core::repo_locks::{self, WorkspaceGuard};
 use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::core::v_latest::workspaces;
@@ -34,12 +35,6 @@ use filetime::FileTime;
 use indicatif::ProgressBar;
 
 type LockRegistry<K> = StdMutex<HashMap<K, Arc<TokioMutex<()>>>>;
-
-// Serializes commits of the same workspace so two concurrent commits can't
-// tear each other's data-frame export mid-read or both commit the same staged entries.
-// Keyed by the workspace repo path; in-process, and entries are dropped once
-// no commit holds or waits on the lock.
-static COMMIT_LOCKS: LazyLock<LockRegistry<PathBuf>> = LazyLock::new(Default::default);
 
 // Serializes workspace commits to the same branch, so each one checks for conflicts against and
 // builds on the head the one before it moved the branch to. Keyed by the base repo path and branch
@@ -68,7 +63,7 @@ fn cleanup_lock<K: Eq + Hash>(locks: &LockRegistry<K>, key: &K) {
 
 /// The workspace and branch locks one commit holds until it has landed or failed.
 struct CommitGuard {
-    _workspace: OwnedMutexGuard<()>,
+    workspace: WorkspaceGuard,
     _branch: OwnedMutexGuard<()>,
 }
 
@@ -77,25 +72,39 @@ pub async fn commit(
     new_commit: &NewCommitBody,
     branch_name: impl AsRef<str>,
 ) -> Result<Commit, OxenError> {
-    let branch_name = branch_name.as_ref();
-    let workspace_key = workspace.workspace_repo.path.clone();
+    let (guard, workspace) = repo_locks::lock_workspace(workspace).await?;
+    commit_locked(&workspace, new_commit, branch_name.as_ref(), guard).await
+}
+
+/// [`commit`] for a caller that holds `workspace`'s lock and loaded `workspace` under it, as
+/// [`repo_locks::lock_workspace`] does. The commit keeps the lock until it has landed or failed.
+pub(crate) async fn commit_locked(
+    workspace: &Workspace,
+    new_commit: &NewCommitBody,
+    branch_name: &str,
+    workspace_guard: WorkspaceGuard,
+) -> Result<Commit, OxenError> {
     let branch_key = (workspace.base_repo.path.clone(), branch_name.to_string());
-    let workspace_lock = lock_for(&COMMIT_LOCKS, &workspace_key);
     let branch_lock = lock_for(&BRANCH_LOCKS, &branch_key);
     let result = {
-        // Every commit takes the workspace lock before the branch lock. Each blocking task holds
-        // a clone of the guard, so the locks outlive a caller that stops waiting.
-        let workspace_guard = Arc::clone(&workspace_lock).lock_owned().await;
+        // Every commit takes the workspace lock before the branch lock. The commit runs as a task
+        // of its own that keeps both, so they outlive a caller that stops waiting.
         let branch_guard = Arc::clone(&branch_lock).lock_owned().await;
         let guard = Arc::new(CommitGuard {
-            _workspace: workspace_guard,
+            workspace: workspace_guard,
             _branch: branch_guard,
         });
-        commit_inner(workspace, new_commit, branch_name, guard).await
+        let (workspace, new_commit, branch_name) = (
+            workspace.clone(),
+            new_commit.clone(),
+            branch_name.to_string(),
+        );
+        tasks::spawn(
+            async move { commit_inner(&workspace, &new_commit, &branch_name, guard).await },
+        )
+        .await?
     };
-    drop(workspace_lock);
     drop(branch_lock);
-    cleanup_lock(&COMMIT_LOCKS, &workspace_key);
     cleanup_lock(&BRANCH_LOCKS, &branch_key);
 
     // The commit is what makes the workspace's version files referenced, so the recorded size
@@ -129,15 +138,6 @@ async fn commit_inner(
         );
         tasks::spawn_blocking(move || {
             let _commit_guard = commit_guard;
-            // Reload under the lock: a commit that held it may have moved this workspace's base
-            // commit.
-            let Some(workspace) = repositories::workspaces::get_by_dir(
-                &workspace.base_repo,
-                &workspace.workspace_repo.path,
-            )?
-            else {
-                return Err(OxenError::WorkspaceNotFound(workspace.id.as_str().into()));
-            };
             let repo = &workspace.base_repo;
             let branch = match repositories::branches::get_by_name(repo, &branch_name) {
                 Ok(branch) => branch,
@@ -181,7 +181,7 @@ async fn commit_inner(
     );
     tasks::spawn_blocking(move || {
         // Held until the write finishes, even when the caller stops waiting for it.
-        let _commit_guard = commit_guard;
+        let commit_guard = commit_guard;
         let commit = repositories::commits::commit_writer::commit_dir_entries(
             &workspace.base_repo,
             dir_entries,
@@ -226,12 +226,18 @@ async fn commit_inner(
         if workspace.name.is_some() {
             // Named workspaces aren't deleted on commit, instead we
             // update the workspace config to point to the new commit
-            repositories::workspaces::update_commit(&workspace, &commit_id)?;
+            repositories::workspaces::update_commit_locked(
+                &workspace,
+                &commit_id,
+                &commit_guard.workspace,
+            )?;
         } else {
             // Unnamed workspaces are deleted on commit. The commit has already landed at this
             // point: a delete that cannot run yet leaves the directory for a later delete to
             // remove.
-            if let Err(err) = repositories::workspaces::delete(&workspace) {
+            if let Err(err) =
+                repositories::workspaces::delete_locked(&workspace, &commit_guard.workspace)
+            {
                 tracing::error!(
                     oxen.workspace_id = %workspace.id,
                     exception.message = ?err,
@@ -430,7 +436,7 @@ async fn export_tabular_data_frames(
                         log::warn!(
                             "workspace commit recovering stale staged data frame {node_path:?} before export"
                         );
-                        repositories::workspaces::data_frames::reindex_preserving_rows(
+                        core::v_latest::workspaces::data_frames::reindex_preserving_rows(
                             workspace, &node_path,
                         )
                         .await?;
@@ -693,11 +699,14 @@ mod tests {
 
     #[tokio::test]
     async fn test_commit_lock_registry_shares_and_cleans_up() -> Result<(), OxenError> {
-        let key = PathBuf::from("test-commit-lock-registry");
+        let key = (
+            PathBuf::from("test-commit-lock-registry"),
+            "main".to_string(),
+        );
 
         // Two lookups for the same key must return the same underlying mutex.
-        let lock_a = lock_for(&COMMIT_LOCKS, &key);
-        let lock_b = lock_for(&COMMIT_LOCKS, &key);
+        let lock_a = lock_for(&BRANCH_LOCKS, &key);
+        let lock_b = lock_for(&BRANCH_LOCKS, &key);
         let guard = lock_a.lock().await;
         assert!(
             lock_b.try_lock().is_err(),
@@ -708,8 +717,11 @@ mod tests {
 
         // A different key gets an independent mutex.
         let other = lock_for(
-            &COMMIT_LOCKS,
-            &PathBuf::from("test-commit-lock-registry-other"),
+            &BRANCH_LOCKS,
+            &(
+                PathBuf::from("test-commit-lock-registry-other"),
+                "main".to_string(),
+            ),
         );
         let _guard = lock_a.lock().await;
         assert!(other.try_lock().is_ok());
@@ -718,8 +730,8 @@ mod tests {
         drop(_guard);
         drop(lock_a);
         drop(lock_b);
-        cleanup_lock(&COMMIT_LOCKS, &key);
-        let registry = COMMIT_LOCKS.lock().unwrap();
+        cleanup_lock(&BRANCH_LOCKS, &key);
+        let registry = BRANCH_LOCKS.lock().unwrap();
         assert!(!registry.contains_key(&key));
 
         Ok(())
@@ -789,11 +801,11 @@ mod tests {
                 );
             }
 
-            // A file staged, or a staged file uploaded again, after a commit has read the staged
-            // entries is not part of that commit and stays staged for the next one. That next
-            // commit is requested while the first is in flight, with the workspace as loaded
-            // before the first commit moved its base, and must not report the file the first
-            // commit changed and that was uploaded again since as a conflict.
+            // A file staged, or a staged file uploaded again, while a commit runs waits for the
+            // commit to finish, so it is not part of that commit and stays staged for the next
+            // one. That next commit uses the workspace as loaded before the first commit moved its
+            // base, and must not report the file the first commit changed and that was uploaded
+            // again since as a conflict.
             let workspace = repositories::workspaces::get(&repo, &workspace.id)?
                 .expect("named workspace should survive its commit");
             let stage = |name: &'static str, content: &'static str| {
@@ -810,57 +822,31 @@ mod tests {
 
             let workspace_path = &workspace.workspace_repo.path;
             let (reached, resume) = pause_commit_at(PausePoint::AfterStagedRead, workspace_path);
-            let (start_next, next_started) = oneshot::channel();
             let paused_commit =
                 commit_then_clear_pause(PausePoint::AfterStagedRead, &workspace, &body_one);
             let stage_mid_commit = async {
                 if reached.await.is_err() {
-                    return Ok(());
+                    return Ok(false);
                 }
-                stage("uploads/staged_mid_commit.txt", "staged mid-commit").await?;
-                stage("file2.txt", "second upload").await?;
-                start_next
-                    .send(())
-                    .expect("the next commit should be waiting to start");
-                // Resume only once the next commit waits on the lock the paused one holds: the
-                // registry's handle, plus two per commit (its handle, and the one its guard or
-                // pending lock call holds).
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while COMMIT_LOCKS
-                    .lock()
-                    .expect("no test should panic while holding the commit lock registry")
-                    .get(workspace_path)
-                    .map_or(0, Arc::strong_count)
-                    < 5
-                {
-                    assert!(
-                        Instant::now() < deadline,
-                        "the next commit should be waiting on the paused commit's lock"
-                    );
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-                resume
-                    .send(())
-                    .expect("the paused commit should be waiting to resume");
-                Ok::<_, OxenError>(())
+                let staging = async {
+                    stage("uploads/staged_mid_commit.txt", "staged mid-commit").await?;
+                    stage("file2.txt", "second upload").await
+                };
+                let (staged, ()) =
+                    tokio::join!(staging, resume_once_an_edit_waits(&workspace, resume));
+                staged.map(|_| true)
             };
-            let next_commit = async {
-                match next_started.await {
-                    Ok(()) => commit(&workspace, &body_two, "main").await.map(Some),
-                    Err(_) => Ok(None),
-                }
-            };
-            let (paused_commit, staged, next_commit) =
-                tokio::join!(paused_commit, stage_mid_commit, next_commit);
+            let (paused_commit, staged) = tokio::join!(paused_commit, stage_mid_commit);
             let paused_commit = paused_commit?;
-            staged?;
-            let next_commit = next_commit?
-                .expect("the paused commit should reach its pause after reading staged entries");
+            assert!(
+                staged?,
+                "the paused commit should reach its pause after reading staged entries"
+            );
+            let next_commit = commit(&workspace, &body_two, "main").await?;
             assert!(
                 repositories::tree::get_file_by_path(&repo, &paused_commit, staged_mid_commit)?
                     .is_none(),
-                "a file staged after the commit's read should not be in it, or this test no \
-                 longer stages inside the window between the commit's read and its unstaging"
+                "a file staged while the commit runs should not be in it"
             );
             let first_upload =
                 repositories::tree::get_file_by_path(&repo, &paused_commit, reuploaded)?
@@ -1100,11 +1086,19 @@ mod tests {
         .await
     }
 
-    /// A restore that rebuilds a data frame's index after a commit wrote the data frame out, and
-    /// before the commit records the file it wrote, discards the rows the commit carries, so the
-    /// rebuilt index must not count as the committed file's.
+    /// Resume the commit paused through `resume` once an edit waits on `workspace`'s lock, which the
+    /// paused commit holds.
+    async fn resume_once_an_edit_waits(workspace: &Workspace, resume: oneshot::Sender<()>) {
+        repo_locks::wait_for_lock_waiter(workspace).await;
+        resume
+            .send(())
+            .expect("the paused commit should be waiting to resume");
+    }
+
+    /// A restore that arrives while a commit writes a data frame out waits for the commit, then
+    /// rebuilds the index from the file the commit wrote, which the workspace points at by then.
     #[tokio::test]
-    async fn test_restore_during_commit_leaves_rebuilt_index_unrecorded() -> Result<(), OxenError> {
+    async fn test_restore_during_commit_indexes_the_committed_file() -> Result<(), OxenError> {
         // Skip duckdb if on windows
         if std::env::consts::OS == "windows" {
             return Ok(());
@@ -1136,15 +1130,16 @@ mod tests {
             );
             let paused_commit =
                 commit_then_clear_pause(PausePoint::BeforeIndexSources, &workspace, &body);
+            // The restore holds the workspace as loaded before the commit moved it.
             let restore = async {
                 reached
                     .await
                     .expect("the commit should write the data frame out");
-                repositories::workspaces::data_frames::restore(&repo, &workspace, &path).await?;
-                resume
-                    .send(())
-                    .expect("the paused commit should be waiting to resume");
-                Ok::<_, OxenError>(())
+                let (restored, ()) = tokio::join!(
+                    repositories::workspaces::data_frames::restore(&repo, &workspace, &path),
+                    resume_once_an_edit_waits(&workspace, resume),
+                );
+                restored
             };
             let (committed, restored) = tokio::join!(paused_commit, restore);
             let committed = committed?;
@@ -1158,10 +1153,13 @@ mod tests {
             let workspace = repositories::workspaces::get(&repo, &workspace.id)?
                 .expect("a named workspace outlives its commit");
             assert_eq!(
+                workspace.commit.id, committed.id,
+                "the commit moves the workspace to it"
+            );
+            assert_eq!(
                 repositories::workspaces::data_frames::index_status(&workspace, &path)?,
-                IndexStatus::OtherFile,
-                "the index the restore rebuilt lacks the committed row, so it is not the \
-                 committed file's"
+                IndexStatus::Current,
+                "the restore rebuilds the index from the committed file, not the one before it"
             );
 
             Ok(())
@@ -1169,11 +1167,10 @@ mod tests {
         .await
     }
 
-    /// A row edit that lands while a commit is in flight, before the commit moves the workspace to
-    /// the commit it wrote, stages the file from before it. The index still matches that file, so
-    /// the data frame stays indexed and the next commit carries the edit.
+    /// A row edit that arrives while a commit is in flight waits for the commit, so the commit leaves
+    /// it out, then lands on the data frame the commit left indexed, for the next commit to carry.
     #[tokio::test]
-    async fn test_edit_during_commit_keeps_data_frame_indexed() -> Result<(), OxenError> {
+    async fn test_edit_during_commit_lands_after_it() -> Result<(), OxenError> {
         // Skip duckdb if on windows
         if std::env::consts::OS == "windows" {
             return Ok(());
@@ -1209,30 +1206,39 @@ mod tests {
             let first_body = body("Add a row");
             let paused_commit =
                 commit_then_clear_pause(PausePoint::BeforeRefUpdate, &workspace, &first_body);
+            // The edit holds the workspace as loaded before the commit moved it. It waits for the
+            // lock on a thread of its own, since the paused commit runs on this test's thread.
             let edit = async {
                 reached
                     .await
                     .expect("the commit should reach the branch update");
-                repositories::workspaces::data_frames::rows::add(
-                    &repo,
-                    &workspace,
-                    &path,
-                    &row("images/during.jpg"),
-                )?;
-                resume
-                    .send(())
-                    .expect("the paused commit should be waiting to resume");
+                let adding = {
+                    let (repo, workspace, path) = (repo.clone(), workspace.clone(), path.clone());
+                    let during = row("images/during.jpg");
+                    tasks::spawn_blocking(move || {
+                        repositories::workspaces::data_frames::rows::add(
+                            &repo, &workspace, &path, &during,
+                        )
+                    })
+                };
+                let (added, ()) = tokio::join!(adding, resume_once_an_edit_waits(&workspace, resume));
+                added??;
                 Ok::<_, OxenError>(())
             };
             let (committed, edited) = tokio::join!(paused_commit, edit);
-            committed?;
+            let committed = committed?;
             edited?;
 
+            assert_eq!(
+                committed_rows(&repo, &committed, &path)?,
+                7,
+                "the commit carries the row added before it and not the one added during it"
+            );
             let workspace = repositories::workspaces::get(&repo, &workspace.id)?
                 .expect("a named workspace outlives its commit");
             assert!(
                 repositories::workspaces::data_frames::is_indexed(&workspace, &path)?,
-                "an edit made during the commit keeps the data frame indexed"
+                "the edit that waited for the commit leaves the data frame indexed"
             );
             let next = commit(&workspace, &body("Commit the edit made during the commit"), "main")
                 .await?;
@@ -1240,6 +1246,60 @@ mod tests {
                 committed_rows(&repo, &next, &path)?,
                 8,
                 "the next commit carries both added rows on the fixture's 6"
+            );
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// An edit that arrives while the commit of an unnamed workspace is in flight waits for it, and
+    /// the commit deletes the workspace, so the edit is refused and leaves nothing behind.
+    #[tokio::test]
+    async fn test_edit_during_unnamed_workspace_commit_is_refused() -> Result<(), OxenError> {
+        test::run_one_commit_local_repo_test_async(|repo| async move {
+            let head = repositories::commits::head_commit(&repo)?;
+            let workspace = repositories::workspaces::create(
+                &repo,
+                &head,
+                uuid::Uuid::new_v4().to_string(),
+                true,
+            )?;
+            let staged = workspace.workspace_repo.path.join("staged.txt");
+            util::fs::write_to_path(&staged, "committed")?;
+            repositories::workspaces::files::add(&workspace, &staged).await?;
+            let late = workspace.workspace_repo.path.join("late.txt");
+            util::fs::write_to_path(&late, "staged while the commit runs")?;
+
+            let body = NewCommitBody {
+                author: "author".to_string(),
+                email: "email".to_string(),
+                message: "Commit an unnamed workspace".to_string(),
+            };
+            let (reached, resume) =
+                pause_commit_at(PausePoint::AfterStagedRead, &workspace.workspace_repo.path);
+            let paused_commit =
+                commit_then_clear_pause(PausePoint::AfterStagedRead, &workspace, &body);
+            let edit = async {
+                reached
+                    .await
+                    .expect("the commit should read the staged entries");
+                let (added, ()) = tokio::join!(
+                    repositories::workspaces::files::add(&workspace, &late),
+                    resume_once_an_edit_waits(&workspace, resume),
+                );
+                added
+            };
+            let (committed, added) = tokio::join!(paused_commit, edit);
+            committed?;
+
+            assert!(
+                matches!(added, Err(OxenError::WorkspaceNotFound(_))),
+                "an edit to the workspace its commit deleted should be refused, got {added:?}"
+            );
+            assert!(
+                !workspace.dir().exists(),
+                "the refused edit should not bring back the deleted workspace's directory"
             );
 
             Ok(())

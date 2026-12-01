@@ -20,6 +20,7 @@ use url::{Host, Url};
 use zip::ZipArchive;
 
 use crate::core;
+use crate::core::repo_locks::{self, WorkspaceGuard};
 use crate::core::staged::staged_db_manager::{
     StagedWriteBatch, get_staged_db_manager, read_from_db, staged_entries_under,
 };
@@ -52,8 +53,19 @@ const MAX_COMPRESSION_RATIO: u64 = 100; // Maximum allowed
 
 // TODO: Do we depreciate this, if we always upload to version store?
 pub async fn add(workspace: &Workspace, filepath: impl AsRef<Path>) -> Result<PathBuf, OxenError> {
-    let filepath = filepath.as_ref();
+    let filepath = filepath.as_ref().to_path_buf();
+    repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
+        add_locked(&workspace, &filepath, &guard).await
+    })
+    .await
+}
 
+/// [`add`] for a caller that holds `workspace`'s lock.
+pub(crate) async fn add_locked(
+    workspace: &Workspace,
+    filepath: &Path,
+    _guard: &WorkspaceGuard,
+) -> Result<PathBuf, OxenError> {
     // Stage the file using the repositories::add method
     p_add_file(workspace, filepath).await?;
 
@@ -70,6 +82,7 @@ pub async fn rm(workspace: &Workspace, paths: &[PathBuf]) -> Result<Vec<ErrorFil
     // Staging a removal reads the committed tree (a directory's whole subtree) and writes the
     // staged db, all synchronously, so every path goes through one blocking hop off the worker.
     tasks::spawn_blocking(move || {
+        let (_guard, workspace) = repo_locks::lock_workspace_blocking(&workspace)?;
         let mut err_files = vec![];
         for path in &paths {
             err_files.extend(p_rm(&workspace, path)?);
@@ -101,6 +114,21 @@ pub(crate) async fn add_stored_version_file(
     file_hash: MerkleHash,
     size: u64,
     lines: Option<LineCounts>,
+) -> Result<PathBuf, OxenError> {
+    let dst_path = dst_path.to_path_buf();
+    repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
+        add_stored_version_file_locked(&workspace, &dst_path, file_hash, size, lines, &guard).await
+    })
+    .await
+}
+
+async fn add_stored_version_file_locked(
+    workspace: &Workspace,
+    dst_path: &Path,
+    file_hash: MerkleHash,
+    size: u64,
+    lines: Option<LineCounts>,
+    _guard: &WorkspaceGuard,
 ) -> Result<PathBuf, OxenError> {
     let inspect = |dst_path| inspect_stored_version(workspace, dst_path, file_hash, size, lines);
     let committed = CommittedFiles::load(workspace).await?;
@@ -350,6 +378,17 @@ pub async fn add_version_files(
     workspace: &Workspace,
     files: Vec<VersionFileToStage>,
 ) -> Result<(Vec<PathBuf>, Vec<ErrorFileInfo>), OxenError> {
+    repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
+        add_version_files_locked(&workspace, files, &guard).await
+    })
+    .await
+}
+
+async fn add_version_files_locked(
+    workspace: &Workspace,
+    files: Vec<VersionFileToStage>,
+    _guard: &WorkspaceGuard,
+) -> Result<(Vec<PathBuf>, Vec<ErrorFileInfo>), OxenError> {
     let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
     let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
 
@@ -377,7 +416,7 @@ pub async fn add_version_files(
     Ok((staged_paths, err_files))
 }
 
-pub fn track_modified_data_frame(
+pub(crate) fn track_modified_data_frame(
     workspace: &Workspace,
     filepath: impl AsRef<Path>,
 ) -> Result<PathBuf, OxenError> {
@@ -396,26 +435,36 @@ pub async fn remove_files_from_staged_db(
     workspace: &Workspace,
     paths: Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>, OxenError> {
-    let mut err_files = vec![];
-
-    for path in paths {
-        match unstage(workspace, &path) {
-            Ok(_) => {}
-            Err(e) => {
+    let workspace = workspace.clone();
+    tasks::spawn_blocking(move || {
+        let (guard, workspace) = repo_locks::lock_workspace_blocking(&workspace)?;
+        // The paths that could not be unstaged.
+        let mut err_files = vec![];
+        for path in paths {
+            if let Err(e) = unstage_locked(&workspace, &path, &guard) {
                 log::debug!("Error removing file path {path:?}: {e:?}");
                 err_files.push(path);
             }
         }
-    }
-
-    Ok(err_files)
+        Ok(err_files)
+    })
+    .await?
 }
 
 /// Discard the workspace's staged changes for `path`, including the staged edits held in a data
 /// frame's DuckDB index. Editing the path again re-indexes it from the committed file.
 pub fn unstage(workspace: &Workspace, path: impl AsRef<Path>) -> Result<(), OxenError> {
+    let (guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
+    unstage_locked(&workspace, path.as_ref(), &guard)
+}
+
+fn unstage_locked(
+    workspace: &Workspace,
+    path: &Path,
+    _guard: &WorkspaceGuard,
+) -> Result<(), OxenError> {
     let workspace_repo = &workspace.workspace_repo;
-    let path = util::fs::path_relative_to_dir(path.as_ref(), &workspace_repo.path)?;
+    let path = util::fs::path_relative_to_dir(path, &workspace_repo.path)?;
     // Drop the index first: a failure here leaves the path staged and indexed, which is coherent,
     // where dropping the entry first would leave the discarded edits waiting to be re-staged.
     unindex_if_staged_table(workspace, &path)?;
@@ -1278,7 +1327,7 @@ pub(crate) fn unindex_if_staged_table(workspace: &Workspace, path: &Path) -> Res
             oxen.file_path = %path.display(),
             "Dropping the staged index of a data frame"
         );
-        repositories::workspaces::data_frames::unindex(workspace, path)?;
+        repositories::workspaces::data_frames::drop_staged_table(workspace, path)?;
     }
     Ok(())
 }
@@ -1375,7 +1424,11 @@ pub async fn mv(workspace: &Workspace, path: &Path, new_path: &Path) -> Result<(
     let workspace = workspace.clone();
     let path = util::fs::validate_and_normalize_path(path)?;
     let new_path = util::fs::validate_and_normalize_path(new_path)?;
-    tasks::spawn_blocking(move || mv_sync(&workspace, &path, &new_path)).await?
+    tasks::spawn_blocking(move || {
+        let (_guard, workspace) = repo_locks::lock_workspace_blocking(&workspace)?;
+        mv_sync(&workspace, &path, &new_path)
+    })
+    .await?
 }
 
 /// The sync core of [`mv`]: Merkle reads and staged-db writes, all under one blocking hop.
@@ -1445,6 +1498,19 @@ pub enum Copied {
 /// staged for removal, a destination that is a directory or sits beneath a file, and a file at
 /// `new_path` unless `if_exists` is [`IfExists::Replace`].
 pub async fn copy(
+    workspace: &Workspace,
+    path: &Path,
+    new_path: &Path,
+    if_exists: IfExists,
+) -> Result<Copied, OxenError> {
+    let (path, new_path) = (path.to_path_buf(), new_path.to_path_buf());
+    repo_locks::with_workspace_lock(workspace, move |workspace, _| async move {
+        copy_locked(&workspace, &path, &new_path, if_exists).await
+    })
+    .await
+}
+
+async fn copy_locked(
     workspace: &Workspace,
     path: &Path,
     new_path: &Path,

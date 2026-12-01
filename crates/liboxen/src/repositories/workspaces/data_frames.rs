@@ -12,6 +12,7 @@ use crate::core;
 use crate::core::db::data_frames::df_db::{with_df_db_manager, with_hardened_query_conn};
 use crate::core::db::data_frames::{DataFrameError, df_db};
 use crate::core::df::sql;
+use crate::core::repo_locks;
 use crate::error::OxenError;
 use crate::model::{
     Branch, Commit, EntryDataType, LocalRepository, MerkleHash, NewCommitBody, Workspace,
@@ -161,18 +162,32 @@ pub async fn index(
     workspace: &Workspace,
     path: impl AsRef<Path>,
 ) -> Result<(), OxenError> {
-    core::v_latest::workspaces::data_frames::index(workspace, path.as_ref()).await
+    let path = path.as_ref().to_path_buf();
+    repo_locks::with_workspace_lock(workspace, move |workspace, _| async move {
+        core::v_latest::workspaces::data_frames::index(&workspace, &path).await
+    })
+    .await
 }
 
 /// Rebuild a staged data frame left by an older version of oxen from its own
 /// rows, preserving the staged edits rather than discarding them. See
 /// [`core::v_latest::workspaces::data_frames::reindex_preserving_rows`].
 pub async fn reindex_preserving_rows(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
-    core::v_latest::workspaces::data_frames::reindex_preserving_rows(workspace, path).await
+    let path = path.to_path_buf();
+    repo_locks::with_workspace_lock(workspace, move |workspace, _| async move {
+        core::v_latest::workspaces::data_frames::reindex_preserving_rows(&workspace, &path).await
+    })
+    .await
 }
 
-pub fn unindex(workspace: &Workspace, path: impl AsRef<Path>) -> Result<(), DataFrameError> {
-    let path = path.as_ref();
+pub fn unindex(workspace: &Workspace, path: impl AsRef<Path>) -> Result<(), OxenError> {
+    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
+    Ok(drop_staged_table(&workspace, path.as_ref())?)
+}
+
+/// Drop the DuckDB table holding `workspace`'s staged edits to `path`, for a caller that holds
+/// the workspace's lock.
+pub(crate) fn drop_staged_table(workspace: &Workspace, path: &Path) -> Result<(), DataFrameError> {
     let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
 
     with_df_db_manager(&db_path, |manager| {
@@ -184,21 +199,22 @@ pub fn unindex(workspace: &Workspace, path: impl AsRef<Path>) -> Result<(), Data
 }
 
 pub async fn restore(
-    repo: &LocalRepository,
+    _repo: &LocalRepository,
     workspace: &Workspace,
     path: impl AsRef<Path>,
 ) -> Result<(), OxenError> {
-    // Unstage and then restage the df
-    {
-        let workspace = workspace.clone();
-        let path = path.as_ref().to_path_buf();
-        tasks::spawn_blocking(move || unindex(&workspace, path)).await??;
-    }
+    let path = path.as_ref().to_path_buf();
+    repo_locks::with_workspace_lock(workspace, move |workspace, _| async move {
+        // Unstage and then restage the df
+        {
+            let (workspace, path) = (workspace.clone(), path.clone());
+            tasks::spawn_blocking(move || drop_staged_table(&workspace, &path)).await??;
+        }
 
-    // TODO: we could do this more granularly without a full reset
-    index(repo, workspace, path.as_ref()).await?;
-
-    Ok(())
+        // TODO: we could do this more granularly without a full reset
+        core::v_latest::workspaces::data_frames::index(&workspace, &path).await
+    })
+    .await
 }
 
 pub fn count(workspace: &Workspace, path: &Path) -> Result<usize, DataFrameError> {
@@ -499,13 +515,22 @@ pub async fn set_media_render_metadata_if_applicable(
             }
         });
 
-        repositories::workspaces::data_frames::columns::add_column_metadata(
-            repo,
-            workspace,
+        // Waits for the workspace's lock and writes DuckDB, so it runs off the async worker.
+        let (repo, workspace, output_path) = (
+            repo.clone(),
+            workspace.clone(),
             output_path.as_ref().to_path_buf(),
-            "file_path".to_string(),
-            &render_metadata,
-        )?;
+        );
+        tasks::spawn_blocking(move || {
+            repositories::workspaces::data_frames::columns::add_column_metadata(
+                &repo,
+                &workspace,
+                output_path,
+                "file_path".to_string(),
+                &render_metadata,
+            )
+        })
+        .await??;
     }
 
     Ok(())

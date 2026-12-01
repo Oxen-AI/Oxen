@@ -1,7 +1,9 @@
 use crate::constants::TABLE_NAME;
+use crate::core;
 use crate::core::db::data_frames::df_db::{self, with_df_db_manager};
+use crate::core::repo_locks;
 use crate::error::OxenError;
-use crate::model::{Schema, Workspace};
+use crate::model::{LocalRepository, Schema, Workspace};
 use crate::repositories;
 
 use std::path::Path;
@@ -15,5 +17,17 @@ pub fn get_by_path(workspace: &Workspace, path: impl AsRef<Path>) -> Result<Sche
     Ok(df_schema)
 }
 
-pub use crate::core::v_latest::workspaces::data_frames::schemas::add_schema_metadata;
-pub use crate::core::v_latest::workspaces::data_frames::schemas::update_schema;
+/// Stage `metadata` as `file_path`'s schema metadata, waiting for `workspace`'s lock.
+pub fn add_schema_metadata(
+    repo: &LocalRepository,
+    workspace: &Workspace,
+    file_path: &Path,
+    metadata: &serde_json::Value,
+) -> Result<Schema, OxenError> {
+    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
+    core::v_latest::workspaces::data_frames::schemas::add_schema_metadata(
+        repo, &workspace, file_path, metadata,
+    )
+}
+
+pub(crate) use crate::core::v_latest::workspaces::data_frames::schemas::update_schema;

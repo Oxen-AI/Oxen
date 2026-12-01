@@ -6,7 +6,6 @@ use crate::constants::{
     OXEN_HIDDEN_DIR, WORKSPACE_CONFIG, WORKSPACE_CONFIG_LEGACY, WORKSPACES_DIR,
 };
 use crate::model::{Commit, LocalRepository};
-use crate::util;
 
 use utoipa::ToSchema;
 
@@ -49,10 +48,10 @@ impl Workspace {
         Self::workspaces_dir(repo).join(workspace_id_hash)
     }
 
-    /// Returns the path to the workspace directory
+    /// Returns the path to the workspace directory, which `workspace_repo` is opened at, also for a
+    /// workspace whose config does not record its id.
     pub fn dir(&self) -> PathBuf {
-        let workspace_id_hash = util::hasher::hash_str_sha256(&self.id);
-        Self::workspace_dir(&self.base_repo, &workspace_id_hash)
+        self.workspace_repo.path.clone()
     }
 
     /// Where a workspace's config is written.

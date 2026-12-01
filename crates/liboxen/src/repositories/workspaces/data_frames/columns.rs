@@ -1,4 +1,5 @@
 use crate::core;
+use crate::core::repo_locks;
 use crate::error::OxenError;
 use crate::model::{LocalRepository, Schema, Workspace};
 
@@ -14,7 +15,12 @@ pub fn add(
     file_path: impl AsRef<Path>,
     new_column: &NewColumn,
 ) -> Result<DataFrame, OxenError> {
-    core::v_latest::workspaces::data_frames::columns::add(workspace, file_path.as_ref(), new_column)
+    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
+    core::v_latest::workspaces::data_frames::columns::add(
+        &workspace,
+        file_path.as_ref(),
+        new_column,
+    )
 }
 
 pub fn update(
@@ -23,8 +29,9 @@ pub fn update(
     file_path: impl AsRef<Path>,
     column_to_update: &ColumnToUpdate,
 ) -> Result<DataFrame, OxenError> {
+    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
     core::v_latest::workspaces::data_frames::columns::update(
-        workspace,
+        &workspace,
         file_path.as_ref(),
         column_to_update,
     )
@@ -36,8 +43,9 @@ pub fn delete(
     file_path: impl AsRef<Path>,
     column_to_delete: &ColumnToDelete,
 ) -> Result<DataFrame, OxenError> {
+    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
     core::v_latest::workspaces::data_frames::columns::delete(
-        workspace,
+        &workspace,
         file_path.as_ref(),
         column_to_delete,
     )
@@ -50,8 +58,9 @@ pub fn add_column_metadata(
     column: String,
     metadata: &serde_json::Value,
 ) -> Result<Schema, OxenError> {
+    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
     core::v_latest::workspaces::data_frames::columns::add_column_metadata(
-        repo, workspace, &file_path, &column, metadata,
+        repo, &workspace, &file_path, &column, metadata,
     )
 }
 
