@@ -14,6 +14,7 @@ use liboxen::model::diff::DiffResult;
 use liboxen::model::diff::diff_entry_status::DiffEntryStatus;
 use liboxen::model::diff::dir_diff_summary::{DirDiffSummary, DirDiffSummaryImpl};
 use liboxen::model::diff::generic_diff_summary::GenericDiffSummary;
+use liboxen::model::merkle_tree::node::FileNode;
 use liboxen::model::{Commit, CommitEntry, DataFrameSize, LocalRepository, Schema};
 use liboxen::opts::df_opts::DFOptsView;
 use liboxen::opts::{DFOpts, SliceRange};
@@ -31,7 +32,7 @@ use liboxen::view::{
 };
 use liboxen::{constants, repositories, util};
 
-use crate::helpers::{get_repo, get_repo_async};
+use crate::helpers::get_repo_async;
 use crate::params::{
     DFOptsQuery, PageNumQuery, app_data, df_opts_query, parse_base_head, parse_two_dot, path_param,
     resolve_base_head, resolve_diff_base,
@@ -449,7 +450,7 @@ pub async fn create_df_diff(
     let namespace = path_param(&req, "namespace")?.to_string();
     let name = path_param(&req, "repo_name")?.to_string();
 
-    let repository = get_repo(app_data, namespace, name)?;
+    let repository = get_repo_async(app_data, &namespace, &name).await?;
     let _write = repo_locks::begin_write(&repository)?;
 
     let data: Result<TabularCompareBody, serde_json::Error> = serde_json::from_str(&body);
@@ -471,21 +472,12 @@ pub async fn create_df_diff(
 
     let compare_id = data.compare_id.clone();
 
-    let commit_1 = repositories::revisions::get(&repository, &data.left.version)?
-        .ok_or_else(|| OxenError::RevisionNotFound(data.left.version.into()))?;
-
-    let commit_2 = repositories::revisions::get(&repository, &data.right.version)?
-        .ok_or_else(|| OxenError::RevisionNotFound(data.right.version.into()))?;
-
-    let node_1 =
-        repositories::entries::get_file(&repository, &commit_1, &resource_1)?.ok_or_else(|| {
-            OxenError::ResourceNotFound(format!("{}@{}", resource_1.display(), commit_1).into())
-        })?;
-
-    let node_2 =
-        repositories::entries::get_file(&repository, &commit_2, &resource_2)?.ok_or_else(|| {
-            OxenError::ResourceNotFound(format!("{}@{}", resource_2.display(), commit_2).into())
-        })?;
+    let (node_1, node_2) = resolve_compared_files(
+        &repository,
+        (data.left.version, resource_1),
+        (data.right.version, resource_2),
+    )
+    .await?;
 
     // TODO: Remove the next two lines when we want to allow mapping
     // different keys and targets from left and right file.
@@ -512,7 +504,8 @@ pub async fn create_df_diff(
         entry_1,
         entry_2,
         &diff_result,
-    )?;
+    )
+    .await?;
 
     let mut messages: Vec<OxenMessage> = vec![];
 
@@ -557,7 +550,7 @@ pub async fn update_df_diff(
     let namespace = path_param(&req, "namespace")?.to_string();
     let name = path_param(&req, "repo_name")?.to_string();
     let compare_id = path_param(&req, "compare_id")?.to_string();
-    let repository = get_repo(app_data, namespace, name)?;
+    let repository = get_repo_async(app_data, &namespace, &name).await?;
     let _write = repo_locks::begin_write(&repository)?;
 
     let data: Result<TabularCompareBody, serde_json::Error> = serde_json::from_str(&body);
@@ -581,19 +574,12 @@ pub async fn update_df_diff(
 
     log::debug!("display by col is {display_by_column:?}");
 
-    let commit_1 = repositories::revisions::get(&repository, &data.left.version)?
-        .ok_or_else(|| OxenError::RevisionNotFound(data.left.version.into()))?;
-    let commit_2 = repositories::revisions::get(&repository, &data.right.version)?
-        .ok_or_else(|| OxenError::RevisionNotFound(data.right.version.into()))?;
-
-    let node_1 =
-        repositories::entries::get_file(&repository, &commit_1, &resource_1)?.ok_or_else(|| {
-            OxenError::ResourceNotFound(format!("{}@{}", resource_1.display(), commit_1).into())
-        })?;
-    let node_2 =
-        repositories::entries::get_file(&repository, &commit_2, &resource_2)?.ok_or_else(|| {
-            OxenError::ResourceNotFound(format!("{}@{}", resource_2.display(), commit_2).into())
-        })?;
+    let (node_1, node_2) = resolve_compared_files(
+        &repository,
+        (data.left.version, resource_1),
+        (data.right.version, resource_2),
+    )
+    .await?;
 
     // TODO: Remove the next two lines when we want to allow mapping
     // different keys and targets from left and right file.
@@ -619,7 +605,8 @@ pub async fn update_df_diff(
         entry_1,
         entry_2,
         &diff_result,
-    )?;
+    )
+    .await?;
 
     let mut messages: Vec<OxenMessage> = vec![];
 
@@ -675,22 +662,21 @@ pub async fn get_df_diff(
     let (left, right) = parse_two_dot(base_head)?;
     let (left_commit, right_commit) = resolve_base_head(&repository, &left, &right).await?;
 
-    let left_entry = repositories::entries::get_commit_entry(
-        &repository,
-        &left_commit,
-        &PathBuf::from(data.left.path.clone()),
-    )?
-    .ok_or_else(|| {
-        OxenError::ResourceNotFound(format!("{}@{}", data.left.path, left_commit).into())
-    })?;
-    let right_entry = repositories::entries::get_commit_entry(
-        &repository,
-        &right_commit,
-        &PathBuf::from(data.right.path.clone()),
-    )?
-    .ok_or_else(|| {
-        OxenError::ResourceNotFound(format!("{}@{}", data.right.path, right_commit).into())
-    })?;
+    let (left_entry, right_entry) = {
+        let repository = repository.clone();
+        tasks::spawn_blocking(move || -> Result<_, OxenError> {
+            let entry = |commit: &Commit, path: String| {
+                repositories::entries::get_commit_entry(&repository, commit, Path::new(&path))?
+                    .ok_or_else(|| OxenError::ResourceNotFound(format!("{path}@{commit}").into()))
+            };
+            Ok((
+                entry(&left_commit, data.left.path)?,
+                entry(&right_commit, data.right.path)?,
+            ))
+        })
+        .await
+        .map_err(OxenError::from)??
+    };
 
     let maybe_cached_diff = repositories::diffs::get_cached_diff(
         &repository,
@@ -745,10 +731,10 @@ pub async fn delete_df_diff(req: HttpRequest) -> Result<HttpResponse, OxenHttpEr
     let namespace = path_param(&req, "namespace")?.to_string();
     let repo_name = path_param(&req, "repo_name")?.to_string();
     let compare_id = path_param(&req, "compare_id")?.to_string();
-    let repo = get_repo(app_data, namespace, repo_name)?;
+    let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
     let _write = repo_locks::begin_write(&repo)?;
 
-    repositories::diffs::delete_df_diff(&repo, &compare_id)?;
+    repositories::diffs::delete_df_diff(&repo, &compare_id).await?;
 
     Ok(HttpResponse::Ok().json(StatusMessage::resource_deleted()))
 }
@@ -778,7 +764,7 @@ pub async fn get_derived_df(
     let app_data = app_data(&req)?;
     let namespace = path_param(&req, "namespace")?.to_string();
     let repo_name = path_param(&req, "repo_name")?.to_string();
-    let repo = get_repo(app_data, namespace, repo_name)?;
+    let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
     let compare_id = path_param(&req, "compare_id")?.to_string();
     // let base_head = path_param(&req, "base_head")?.to_string();
 
@@ -927,6 +913,27 @@ async fn parse_base_head_resource(
     let base_commit = resolve_diff_base(repo, base_commit, &head_commit, three_dot).await?;
 
     Ok((base_commit, head_commit, resource))
+}
+
+/// The file nodes a data frame comparison reads, each given as a revision and a path, resolved off
+/// the async worker.
+async fn resolve_compared_files(
+    repository: &LocalRepository,
+    left: (String, PathBuf),
+    right: (String, PathBuf),
+) -> Result<(FileNode, FileNode), OxenError> {
+    let repository = repository.clone();
+    tasks::spawn_blocking(move || {
+        let file = |(revision, path): (String, PathBuf)| {
+            let commit = repositories::revisions::get(&repository, &revision)?
+                .ok_or_else(|| OxenError::RevisionNotFound(revision.into()))?;
+            repositories::entries::get_file(&repository, &commit, &path)?.ok_or_else(|| {
+                OxenError::ResourceNotFound(format!("{}@{}", path.display(), commit).into())
+            })
+        };
+        Ok((file(left)?, file(right)?))
+    })
+    .await?
 }
 
 fn get_display_by_columns(display: Vec<TabularCompareTargetBody>) -> Vec<String> {
