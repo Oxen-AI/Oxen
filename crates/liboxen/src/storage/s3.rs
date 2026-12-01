@@ -1134,7 +1134,7 @@ impl VersionStore for S3VersionStore {
         log::debug!("combine_version_chunks found {} chunks", offsets.len());
 
         let client = self.client().await;
-        let key = self.generate_key(parse_version_hash(hash)?);
+        let key = self.generate_key(digest);
 
         // 2. Create multipart upload
         let upload = client
@@ -1216,10 +1216,10 @@ impl VersionStore for S3VersionStore {
 
             // The reassembled file must hash to its key; on mismatch we fall to the abort below and
             // commit nothing.
-            let computed = format!("{:x}", hasher.digest128());
-            if computed != hash {
+            let computed = MerkleHash::new(hasher.digest128());
+            if computed != digest {
                 return Err(OxenError::upload(&format!(
-                    "combine_version_chunks hash mismatch: expected {hash}, computed {computed}"
+                    "combine_version_chunks hash mismatch: expected {digest}, computed {computed}"
                 )));
             }
             Ok(())
@@ -2265,9 +2265,10 @@ pub(crate) mod tests {
             .await
             .expect("store chunk 20480");
 
-        // Combine
+        // Combine, through an uppercase spelling of the same hash, so the content check compares
+        // hashes rather than the strings they were declared with.
         store
-            .combine_version_chunks(&hash)
+            .combine_version_chunks(&hash.to_uppercase())
             .await
             .expect("combine_version_chunks should succeed");
 
