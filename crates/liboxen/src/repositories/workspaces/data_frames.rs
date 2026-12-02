@@ -695,7 +695,9 @@ mod tests {
 
     use super::*;
     use crate::config::UserConfig;
-    use crate::constants::{DEFAULT_BRANCH_NAME, DIFF_STATUS_COL, INDEX_META_TABLE, OXEN_ID_COL};
+    use crate::constants::{
+        DEFAULT_BRANCH_NAME, DIFF_STATUS_COL, INDEX_META_TABLE, INDEX_SOURCE_TABLE, OXEN_ID_COL,
+    };
     use crate::core::df::tabular::{read_version_df, write_df_arrow};
     use crate::core::staged::get_staged_db_manager;
     use crate::error::OxenError;
@@ -2477,7 +2479,7 @@ mod tests {
             let forget_source = |workspace: &Workspace, path: &Path| {
                 with_df_db_manager(&duckdb_path(workspace, path), |manager| {
                     manager.with_conn(|conn| {
-                        conn.execute_batch("DROP TABLE \"_oxen_index_source\";")?;
+                        conn.execute_batch(&format!("DROP TABLE \"{INDEX_SOURCE_TABLE}\";"))?;
                         Ok(())
                     })
                 })
