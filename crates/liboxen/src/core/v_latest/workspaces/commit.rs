@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
@@ -272,40 +272,11 @@ async fn commit_inner(
 /// Takes the workspace's lock, so it never interleaves with an edit or a commit of the workspace.
 /// A branch that moves after the rebase read its head leaves the workspace behind again.
 pub async fn rebase(workspace: &Workspace, branch_name: &str) -> Result<Workspace, OxenError> {
-    if !workspace.is_editable {
-        return Err(OxenError::WorkspaceNotEditable(workspace.id.clone()));
-    }
-    // Compared before the lock is taken, since the comparison can read many directories.
-    let compared = {
-        let (workspace, branch_name) = (workspace.clone(), branch_name.to_string());
-        tasks::spawn_blocking(move || {
-            let head =
-                repositories::branches::get_by_name(&workspace.base_repo, &branch_name)?.commit_id;
-            let changed = repositories::workspaces::data_frames::files_changed_for_indexes(
-                &workspace, &head,
-            )?;
-            Ok::<_, OxenError>(Compared {
-                base: workspace.commit.id,
-                head,
-                changed,
-            })
-        })
-        .await??
-    };
     let branch_name = branch_name.to_string();
     repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
-        tasks::spawn_blocking(move || rebase_locked(&workspace, &branch_name, compared, &guard))
-            .await?
+        tasks::spawn_blocking(move || rebase_locked(&workspace, &branch_name, &guard)).await?
     })
     .await
-}
-
-/// The files that differ between a workspace's base `base` and the branch head `head`, as a rebase
-/// compared them before it took the workspace's lock.
-struct Compared {
-    base: String,
-    head: String,
-    changed: HashSet<PathBuf>,
 }
 
 /// The body of [`rebase`], for a caller that holds `workspace`'s lock and loaded `workspace` under
@@ -313,7 +284,6 @@ struct Compared {
 fn rebase_locked(
     workspace: &Workspace,
     branch_name: &str,
-    compared: Compared,
     guard: &WorkspaceGuard,
 ) -> Result<Workspace, OxenError> {
     // A read-only workspace is found by the commit it indexes, so it stays on that commit.
@@ -331,17 +301,7 @@ fn rebase_locked(
     if !list_conflicts(workspace, &dir_entries, &branch)?.is_empty() {
         return Err(OxenError::WorkspaceBehind(Box::new(workspace.clone())));
     }
-    // A commit that landed while the rebase waited, or a branch that moved, needs the comparison
-    // made again for the commits the base actually moves between.
-    let changed = if compared.base == workspace.commit.id && compared.head == branch.commit_id {
-        compared.changed
-    } else {
-        repositories::workspaces::data_frames::files_changed_for_indexes(
-            workspace,
-            &branch.commit_id,
-        )?
-    };
-    repositories::workspaces::update_commit_locked(workspace, &branch.commit_id, &changed, guard)?;
+    repositories::workspaces::update_commit_locked(workspace, &branch.commit_id, guard)?;
     repositories::workspaces::get_by_dir(&workspace.base_repo, workspace.dir())?
         .ok_or_else(|| OxenError::WorkspaceNotFound(workspace.id.as_str().into()))
 }

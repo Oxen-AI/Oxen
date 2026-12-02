@@ -27,7 +27,7 @@ pub mod upload;
 pub use df::df;
 pub use upload::upload;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
 use tokio::sync::Mutex as TokioMutex;
@@ -648,21 +648,18 @@ pub fn clear(repo: &LocalRepository) -> Result<(), OxenError> {
 /// Point `workspace` at `new_commit_id`, waiting for its lock.
 pub fn update_commit(workspace: &Workspace, new_commit_id: &str) -> Result<(), OxenError> {
     let (guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    let changed = data_frames::files_changed_for_indexes(&workspace, new_commit_id)?;
-    update_commit_locked(&workspace, new_commit_id, &changed, &guard)
+    update_commit_locked(&workspace, new_commit_id, &guard)
 }
 
-/// [`update_commit`] for a caller that holds `workspace`'s lock, where `changed` holds the files
-/// that differ between the workspace's commit and `new_commit_id`, as
-/// [`data_frames::files_changed_for_indexes`] finds them. A caller may leave out files the
-/// workspace changed itself, whose indexes record their source.
+/// [`update_commit`] for a caller that holds `workspace`'s lock, retiring the data frame indexes
+/// the move leaves out of date before it records the new commit.
 pub(crate) fn update_commit_locked(
     workspace: &Workspace,
     new_commit_id: &str,
-    changed: &HashSet<PathBuf>,
     guard: &WorkspaceGuard,
 ) -> Result<(), OxenError> {
-    data_frames::retire_indexes(workspace, changed)?;
+    let changed = data_frames::files_changed_for_indexes(workspace, new_commit_id)?;
+    data_frames::retire_indexes(workspace, &changed)?;
     write_commit_id_locked(workspace, new_commit_id, guard)
 }
 
