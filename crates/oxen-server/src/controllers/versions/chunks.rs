@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::errors::OxenHttpError;
-use crate::helpers::get_repo;
+use crate::helpers::get_repo_async;
 use crate::params::{app_data, path_param, request_relative_path};
 
 use actix_web::{HttpRequest, HttpResponse, web};
@@ -25,13 +25,13 @@ pub async fn upload(
     mut body: web::Payload,
 ) -> Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
-    let namespace = path_param(&req, "namespace")?.to_string();
-    let repo_name = path_param(&req, "repo_name")?.to_string();
+    let namespace = path_param(&req, "namespace")?;
+    let repo_name = path_param(&req, "repo_name")?;
     let version_id = path_param(&req, "version_id")?.to_string();
 
     let offset = query.offset.unwrap_or(0);
 
-    let repo = get_repo(app_data, namespace, repo_name)?;
+    let repo = get_repo_async(app_data, namespace, repo_name).await?;
     let _write = repo_locks::begin_write(&repo)?;
 
     log::debug!(
@@ -59,10 +59,10 @@ pub async fn upload(
 
 pub async fn complete(req: HttpRequest, body: String) -> Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
-    let namespace = path_param(&req, "namespace")?.to_string();
-    let repo_name = path_param(&req, "repo_name")?.to_string();
+    let namespace = path_param(&req, "namespace")?;
+    let repo_name = path_param(&req, "repo_name")?;
     let version_id = path_param(&req, "version_id")?.to_string();
-    let repo = get_repo(app_data, namespace, repo_name)?;
+    let repo = get_repo_async(app_data, namespace, repo_name).await?;
     let _write = repo_locks::begin_write(&repo)?;
 
     log::debug!("/complete version chunk upload to repo: {:?}", repo.path);
@@ -109,7 +109,8 @@ pub async fn complete(req: HttpRequest, body: String) -> Result<HttpResponse, Ox
 
         // If the workspace id is provided, stage the file
         if let Some(workspace_id) = request.workspace_id {
-            let Some(workspace) = repositories::workspaces::get(&repo, &workspace_id)? else {
+            let Some(workspace) = repositories::workspaces::get_async(&repo, &workspace_id).await?
+            else {
                 return Ok(HttpResponse::NotFound().json(StatusMessage::error(format!(
                     "Workspace not found: {workspace_id}"
                 ))));
