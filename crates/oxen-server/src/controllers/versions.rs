@@ -1239,7 +1239,7 @@ mod tests {
         let mut exported = Vec::new();
         for index in 0..zip.len() {
             let mut entry = zip.by_index(index).expect("the entry opens");
-            let path = entry.name().to_string();
+            let path = entry.name().expect("the entry's name is UTF-8").to_string();
             let mut bytes = Vec::new();
             entry
                 .read_to_end(&mut bytes)
