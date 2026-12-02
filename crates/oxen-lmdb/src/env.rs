@@ -61,6 +61,11 @@ impl Env {
     /// Open the env in `path`, creating the directory if missing, or share the env already open
     /// there. Fails with `ConfigMismatch` if that env was opened with a different `config`, and
     /// on Unix with `Replaced` if its directory was deleted or replaced since it opened.
+    ///
+    /// Envs are shared by canonical path, which resolves symlinks but not bind mounts. A process
+    /// must not open one directory through two bind mounts: each mount path gets its own env on
+    /// the same files, which LMDB forbids, since closing one releases the file locks the other
+    /// still relies on, and writes through both can corrupt the store.
     pub fn open(path: &Path, config: Config) -> Result<Env, Error> {
         // LMDB fails an unaligned map size with a bare EINVAL.
         let config = Config {
