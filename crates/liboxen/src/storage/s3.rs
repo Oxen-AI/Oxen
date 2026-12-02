@@ -890,7 +890,14 @@ impl VersionStore for S3VersionStore {
             )));
         }
         if first_end == last {
-            // The first response holds the whole range.
+            // The first response holds the whole range, and its length has to be the range's.
+            let expected = i64::try_from(last - first + 1).ok();
+            if resp.content_length() != expected {
+                return Err(OxenError::internal_error(format!(
+                    "S3 sent Content-Length {:?} for bytes {first}-{first_end} of key {key}",
+                    resp.content_length()
+                )));
+            }
             return Ok(Box::new(ByteStreamAdapter { inner: resp.body }));
         }
         Ok(self.read_parts(client, key, first, last, resp))
