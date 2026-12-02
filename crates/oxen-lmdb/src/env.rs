@@ -63,9 +63,10 @@ impl Env {
     /// on Unix with `Replaced` if its directory was deleted or replaced since it opened.
     ///
     /// Envs are shared by canonical path, which resolves symlinks but not bind mounts. A process
-    /// must not open one directory through two bind mounts: each mount path gets its own env on
-    /// the same files, which LMDB forbids, since closing one releases the file locks the other
-    /// still relies on, and writes through both can corrupt the store.
+    /// must not reach one directory through two paths, whether two bind mounts or a rename while
+    /// its env is open: each path gets its own env on the same files, which LMDB forbids, since
+    /// closing one releases the file locks the other still relies on, and writes through both can
+    /// corrupt the store.
     pub fn open(path: &Path, config: Config) -> Result<Env, Error> {
         // LMDB fails an unaligned map size with a bare EINVAL.
         let config = Config {
