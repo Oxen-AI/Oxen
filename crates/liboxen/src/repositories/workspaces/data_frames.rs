@@ -2546,6 +2546,25 @@ mod tests {
                 "a commit that lands the branch's edit should retire the index it leaves out of date"
             );
 
+            // A commit whose comparison fails is refused before the branch moves.
+            let refused = named("committed-with-an-unreadable-index").await?;
+            let unreadable = duckdb_indexes_dir(&refused.dir()).join("unreadable");
+            util::fs::create_dir_all(&unreadable)?;
+            util::fs::write_to_path(unreadable.join("db"), "not a database")?;
+            let staged = refused.dir().join("refused.txt");
+            util::fs::write_to_path(&staged, "Staged in the workspace")?;
+            workspaces::files::add(&refused, &staged).await?;
+            let head = branches::get_by_name(&repo, DEFAULT_BRANCH_NAME)?.commit_id;
+            let result =
+                workspaces::commit(&refused, &body("Committing past an unreadable index"), DEFAULT_BRANCH_NAME)
+                    .await;
+            assert!(result.is_err(), "a commit whose comparison fails should be refused");
+            assert_eq!(
+                branches::get_by_name(&repo, DEFAULT_BRANCH_NAME)?.commit_id,
+                head,
+                "a refused commit should leave the branch where it was"
+            );
+
             Ok(())
         })
         .await

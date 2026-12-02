@@ -204,6 +204,15 @@ async fn commit_inner(
         // commits that moved it since fails this commit rather than being discarded.
         let commit_id = commit.id.to_owned();
         let parent_id = commit.parent_ids.first().map(String::as_str);
+        // Retire the indexes a named workspace's base move leaves out of date before the branch
+        // moves, so a failure refuses the commit instead of failing it after it lands.
+        if workspace.name.is_some() {
+            let changed = repositories::workspaces::data_frames::files_changed_for_indexes(
+                &workspace,
+                parent_id.unwrap_or(&commit_id),
+            )?;
+            repositories::workspaces::data_frames::retire_indexes(&workspace, &changed)?;
+        }
         with_ref_manager(&workspace.base_repo, |manager| {
             manager.compare_and_swap_branch_commit_id(&branch_name, parent_id, &commit_id)
         })?;
@@ -225,17 +234,10 @@ async fn commit_inner(
 
         if workspace.name.is_some() {
             // Named workspaces aren't deleted on commit, instead we
-            // update the workspace config to point to the new commit. The files it changed beyond
-            // what the workspace committed are the ones other writers changed on the branch before
-            // the head the commit was built on.
-            let changed = repositories::workspaces::data_frames::files_changed_for_indexes(
-                &workspace,
-                parent_id.unwrap_or(&commit_id),
-            )?;
-            repositories::workspaces::update_commit_locked(
+            // update the workspace config to point to the new commit.
+            repositories::workspaces::write_commit_id_locked(
                 &workspace,
                 &commit_id,
-                &changed,
                 &commit_guard.workspace,
             )?;
         } else {

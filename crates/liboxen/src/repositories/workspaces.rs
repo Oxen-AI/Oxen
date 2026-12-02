@@ -660,9 +660,19 @@ pub(crate) fn update_commit_locked(
     workspace: &Workspace,
     new_commit_id: &str,
     changed: &HashSet<PathBuf>,
-    _guard: &WorkspaceGuard,
+    guard: &WorkspaceGuard,
 ) -> Result<(), OxenError> {
     data_frames::retire_indexes(workspace, changed)?;
+    write_commit_id_locked(workspace, new_commit_id, guard)
+}
+
+/// Records `new_commit_id` as `workspace`'s base commit, for a caller that holds its lock and has
+/// already called [`data_frames::retire_indexes`] for the files the move changes.
+pub(crate) fn write_commit_id_locked(
+    workspace: &Workspace,
+    new_commit_id: &str,
+    _guard: &WorkspaceGuard,
+) -> Result<(), OxenError> {
     let workspace_dir = workspace.dir();
     let Some(config_path) = Workspace::existing_config_path_from_dir(&workspace_dir) else {
         log::error!("Workspace config not found in {workspace_dir:?}");
