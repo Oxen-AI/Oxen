@@ -47,11 +47,27 @@ pub async fn download_chunk(
         .await?
         .ok_or(OxenHttpError::NotFound)?;
 
+    let file_size = file_node.num_bytes();
+    let chunk_end = chunk_start
+        .checked_add(chunk_size)
+        .filter(|end| *end <= file_size)
+        .ok_or_else(|| {
+            OxenHttpError::BadRequest(
+                format!(
+                    "chunk at {chunk_start} of {chunk_size} bytes runs past the end of the \
+                     {file_size}-byte file"
+                )
+                .into(),
+            )
+        })?;
+    if chunk_size == 0 {
+        return Ok(HttpResponse::Ok().finish());
+    }
     let chunk = version_store
-        .get_version_chunk(&file_node.hash().to_string(), chunk_start, chunk_size)
+        .get_version_range_stream(*file_node.hash(), chunk_start, chunk_end - 1)
         .await?;
 
-    Ok(HttpResponse::Ok().body(chunk))
+    Ok(HttpResponse::Ok().no_chunking(chunk_size).streaming(chunk))
 }
 
 pub async fn list_tabular(

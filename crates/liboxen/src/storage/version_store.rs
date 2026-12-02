@@ -384,19 +384,6 @@ pub trait VersionStore: Debug + Send + Sync + 'static {
         derived_data: Bytes,
     ) -> Result<(), OxenError>;
 
-    /// Retrieve a chunk of a version file
-    ///
-    /// # Arguments
-    /// * `hash` - The content hash that identifies this version
-    /// * `offset` - The starting byte position of the chunk
-    /// * `size` - The chunk size
-    async fn get_version_chunk(
-        &self,
-        hash: &str,
-        offset: u64,
-        size: u64,
-    ) -> Result<Vec<u8>, OxenError>;
-
     /// List all chunks for a version file.
     ///
     /// Returns the byte offsets of each chunk within the original file, sorted in
@@ -463,8 +450,9 @@ pub trait VersionStore: Debug + Send + Sync + 'static {
     /// * `hash` - The content hash of the version to retrieve
     async fn get_version_stream(&self, hash: &str) -> Result<VersionStream, OxenError>;
 
-    /// Bytes `first..=last` of a version file as a stream. The caller keeps the range within the
-    /// file: `first <= last < size`.
+    /// Bytes `first..=last` of a version file as a stream, which yields exactly those bytes or
+    /// ends in an error. The caller keeps the range within the file, `first <= last < size`, and a
+    /// range outside it is refused.
     async fn get_version_range_stream(
         &self,
         hash: MerkleHash,
@@ -765,15 +753,6 @@ impl VersionStore for UnconfiguredS3VersionStore {
         _derived_filename: &str,
         _derived_data: Bytes,
     ) -> Result<(), OxenError> {
-        Err(OxenError::S3BackendMissingServerOpts)
-    }
-
-    async fn get_version_chunk(
-        &self,
-        _hash: &str,
-        _offset: u64,
-        _size: u64,
-    ) -> Result<Vec<u8>, OxenError> {
         Err(OxenError::S3BackendMissingServerOpts)
     }
 

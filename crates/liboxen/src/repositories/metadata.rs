@@ -301,16 +301,24 @@ impl StoredBytes {
 
     /// What [`StoredBytes::fetch`] gives, without blocking.
     async fn fetch_chunk(&self, offset: u64, len: u64) -> Result<Bytes, OxenError> {
-        let chunk = self
+        let end = offset
+            .checked_add(len)
+            .filter(|end| len > 0 && *end <= self.size)
+            .ok_or_else(|| {
+                OxenError::internal_error(format!(
+                    "{len} bytes at {offset} do not lie within the {}-byte version file",
+                    self.size
+                ))
+            })?;
+        let mut stream = self
             .store
-            .get_version_chunk(&self.hash.to_string(), offset, len)
+            .get_version_range_stream(self.hash, offset, end - 1)
             .await?;
-        if chunk.is_empty() {
-            return Err(OxenError::internal_error(
-                "the version store returned no bytes before the file's end",
-            ));
+        let mut chunk = BytesMut::with_capacity(len as usize);
+        while let Some(part) = stream.next().await {
+            chunk.extend_from_slice(&part?);
         }
-        Ok(Bytes::from(chunk))
+        Ok(chunk.freeze())
     }
 
     /// What [`StoredVersion::fetch_head`] gives, blocking while it fetches.

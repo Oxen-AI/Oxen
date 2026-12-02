@@ -31,6 +31,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::Semaphore;
 use tokio_util::io::ReaderStream;
 
+/// The most bytes one read of a ranged version file stream fills, 1 MiB.
+const RANGE_READ_CAPACITY: usize = 1024 * 1024;
+
 /// Classifies a failed read of a version file. An absent file means the store holds no data for
 /// `hash`. Every other cause names the blob and the kind of I/O failure, with the full path logged
 /// rather than returned, so a failure identifies the blob behind it rather than surfacing as a
@@ -280,11 +283,28 @@ impl VersionStore for LocalVersionStore {
         let mut file = File::open(&path)
             .await
             .map_err(|source| version_read_error(&hash, &path, source))?;
+        let size = file
+            .metadata()
+            .await
+            .map_err(|source| version_read_error(&hash, &path, source))?
+            .len();
+        if first > last || last >= size {
+            return Err(OxenError::internal_error(format!(
+                "bytes {first}-{last} lie outside the {size}-byte version file {hash}"
+            )));
+        }
         file.seek(SeekFrom::Start(first))
             .await
             .map_err(|source| version_read_error(&hash, &path, source))?;
-        let part = BufReader::new(file).take(last - first + 1);
-        Ok(Box::new(ReaderStream::new(part)))
+        let len = last - first + 1;
+        // Each read fills up to 1 MiB, so a 10 MiB `/chunk` download takes a handful of reads on
+        // the blocking pool rather than one per 4 KiB.
+        let capacity =
+            usize::try_from(len).map_or(RANGE_READ_CAPACITY, |len| len.min(RANGE_READ_CAPACITY));
+        Ok(Box::new(ReaderStream::with_capacity(
+            file.take(len),
+            capacity,
+        )))
     }
 
     async fn get_version_derived_stream(
@@ -445,41 +465,6 @@ impl VersionStore for LocalVersionStore {
         tasks::spawn_blocking(move || AtomicFile::new(&chunk_path).write(&data)).await??;
 
         Ok(())
-    }
-
-    async fn get_version_chunk(
-        &self,
-        hash: &str,
-        offset: u64,
-        size: u64,
-    ) -> Result<Vec<u8>, OxenError> {
-        let version_file_path = self.version_path(parse_version_hash(hash)?);
-
-        let mut file = File::open(&version_file_path)
-            .await
-            .map_err(|source| version_read_error(hash, &version_file_path, source))?;
-        let metadata = file.metadata().await?;
-        let file_len = metadata.len();
-
-        if offset >= file_len || offset + size > file_len {
-            return Err(OxenError::IO(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "beyond end of file",
-            )));
-        }
-
-        let read_len = std::cmp::min(size, file_len - offset);
-        if read_len > usize::MAX as u64 {
-            return Err(OxenError::basic_str("requested chunk too large"));
-        }
-
-        use tokio::io::{AsyncSeekExt, SeekFrom};
-        file.seek(SeekFrom::Start(offset)).await?;
-
-        let mut buffer = vec![0u8; read_len as usize];
-        file.read_exact(&mut buffer).await?;
-
-        Ok(buffer)
     }
 
     async fn list_version_chunks(&self, hash: &str) -> Result<Vec<u64>, OxenError> {
@@ -861,6 +846,15 @@ mod tests {
                 "bytes {first} to {last}"
             );
         }
+        for (first, last) in [(2, 9), (9, 9), (5, 4)] {
+            assert!(
+                store
+                    .get_version_range_stream(merkle_hash, first, last)
+                    .await
+                    .is_err(),
+                "bytes {first} to {last} lie outside the 9-byte file"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1122,31 +1116,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_store_and_get_version_chunk() {
-        let (_temp_dir, store) = setup().await;
-        let data = b"test chunk data";
-        let hash = hasher::hash_buffer(data);
-        let offset = 0;
-        let size = data.len() as u64;
-
-        // Store the chunk
-        store
-            .store_version(&hash, Bytes::from_static(data))
-            .await
-            .unwrap();
-
-        // Verify the file exists with correct structure
-        let digest: MerkleHash = hash.parse().expect("a version file hash");
-        let file_path = store.version_path(digest);
-        assert!(file_path.exists());
-        assert_eq!(file_path.parent().unwrap(), store.version_dir(digest));
-
-        // Get and verify the data
-        let retrieved = store.get_version_chunk(&hash, offset, size).await.unwrap();
-        assert_eq!(retrieved, data);
-    }
-
-    #[tokio::test]
     async fn test_combine_version_chunks_reassembles_and_removes_chunks_dir() {
         let (_temp_dir, store) = setup().await;
         let data = b"chunk-zero-byteschunk-one-bytes";
@@ -1219,24 +1188,6 @@ mod tests {
         assert!(!store.version_exists(&wrong).await.expect("version exists"));
         let after_complete = upload.upload_part(1, Bytes::from_static(b"x")).await;
         assert!(after_complete.is_err(), "the mismatched upload has ended");
-    }
-
-    #[tokio::test]
-    async fn test_get_nonexistent_chunk() {
-        let (_temp_dir, store) = setup().await;
-        let hash = "abcdef1234567890";
-        let offset = 0;
-        let size = 100;
-
-        match store.get_version_chunk(hash, offset, size).await {
-            Ok(_) => panic!("Expected error when getting non-existent chunk"),
-            Err(OxenError::VersionStoreBlobMissing { hash: missing }) => {
-                assert_eq!(missing, hash);
-            }
-            Err(e) => {
-                panic!("Unexpected error when getting non-existent chunk: {e:?}");
-            }
-        }
     }
 
     #[tokio::test]

@@ -107,8 +107,22 @@ async fn read_range(
             .send()
             .await
             .map_err(|e| io::Error::other(format!("S3 get_object failed for key {key}: {e}")))?;
-        let body = resp.body.collect().await.map_err(io::Error::other)?;
-        Ok(body.into_bytes())
+        let body = resp
+            .body
+            .collect()
+            .await
+            .map_err(io::Error::other)?
+            .into_bytes();
+        if body.len() as u64 != end - start + 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "S3 returned {} bytes for bytes {start}-{end} of key {key}",
+                    body.len()
+                ),
+            ));
+        }
+        Ok(body)
     };
     within_range_deadline(read, &key, start, end).await
 }
@@ -412,12 +426,22 @@ impl S3VersionStore {
         let first_end = last.min(first + part_size - 1);
         let first_part = async move {
             let read = async {
-                Ok(opened
+                let body = opened
                     .body
                     .collect()
                     .await
                     .map_err(io::Error::other)?
-                    .into_bytes())
+                    .into_bytes();
+                if body.len() as u64 != first_end - first + 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "S3 returned {} bytes for bytes {first}-{first_end} of key {first_key}",
+                            body.len()
+                        ),
+                    ));
+                }
+                Ok(body)
             };
             within_range_deadline(read, &first_key, first, first_end).await
         }
@@ -968,47 +992,6 @@ impl VersionStore for S3VersionStore {
             .await?;
 
         Ok(())
-    }
-
-    async fn get_version_chunk(
-        &self,
-        hash: &str,
-        offset: u64,
-        size: u64,
-    ) -> Result<Vec<u8>, OxenError> {
-        let digest = parse_version_hash(hash)?;
-        if size == 0 {
-            return Ok(Vec::new());
-        }
-
-        let client = self.client().await;
-        let key = self.generate_key(digest);
-
-        // HTTP Range is inclusive on both ends: bytes=start-end means bytes [start..=end]
-        let end = offset.checked_add(size - 1).ok_or_else(|| {
-            OxenError::basic_str("get_version_chunk: offset + size overflows u64")
-        })?;
-        let range = format!("bytes={offset}-{end}");
-
-        let resp = client
-            .get_object()
-            .bucket(&self.bucket)
-            .key(&key)
-            .range(&range)
-            .send()
-            .await
-            .map_err(|e| object_read_error(hash, &key, e))?;
-
-        let bytes = resp
-            .body
-            .collect()
-            .await
-            .map_err(|e| {
-                OxenError::basic_str(format!("get_version_chunk: body collect failed: {e}"))
-            })?
-            .into_bytes();
-
-        Ok(bytes.to_vec())
     }
 
     async fn list_version_chunks(&self, hash: &str) -> Result<Vec<u64>, OxenError> {
@@ -2183,66 +2166,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn test_get_version_chunk_mid_file() {
-        let (store, _tmp, _server) = setup().await;
-        let data: Vec<u8> = (0..100u8).collect();
-        let hash = hasher::hash_buffer(&data);
-        let hash = hash.as_str();
-        store
-            .store_version(hash, Bytes::copy_from_slice(&data))
-            .await
-            .unwrap();
-
-        let chunk = store.get_version_chunk(hash, 10, 20).await.unwrap();
-        assert_eq!(chunk, data[10..30]);
-    }
-
-    #[tokio::test]
-    async fn test_get_version_chunk_from_start() {
-        let (store, _tmp, _server) = setup().await;
-        let data = b"hello world!";
-        let hash = hasher::hash_buffer(data);
-        let hash = hash.as_str();
-        store
-            .store_version(hash, Bytes::from_static(data))
-            .await
-            .unwrap();
-
-        let chunk = store.get_version_chunk(hash, 0, 5).await.unwrap();
-        assert_eq!(&chunk[..], b"hello");
-    }
-
-    #[tokio::test]
-    async fn test_get_version_chunk_zero_size() {
-        let (store, _tmp, _server) = setup().await;
-        let hash = "abcdef1234567890abcdef1234567890";
-        // Note: no store_version call — zero-size must not require the object to exist
-        let chunk = store.get_version_chunk(hash, 0, 0).await.unwrap();
-        assert!(chunk.is_empty());
-        assert!(
-            store.get_version_chunk("not-a-hash", 0, 0).await.is_err(),
-            "a zero-size read of a malformed hash is still refused"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_get_version_chunk_past_eof_errors() {
-        let (store, _tmp, _server) = setup().await;
-        let hash = hasher::hash_buffer(b"small");
-        let hash = hash.as_str();
-        store
-            .store_version(hash, Bytes::from_static(b"small"))
-            .await
-            .unwrap();
-
-        let result = store.get_version_chunk(hash, 1000, 10).await;
-        assert!(
-            result.is_err(),
-            "expected error for offset past EOF, got {result:?}"
-        );
-    }
-
-    #[tokio::test]
     async fn test_combine_version_chunks() {
         let (store, _tmp, _server) = setup().await;
 
@@ -2416,9 +2339,6 @@ pub(crate) mod tests {
             .await
             .err();
         assert!(missing(&range), "get_version_range_stream: got {range:?}");
-
-        let chunk = store.get_version_chunk(hash, 0, 8).await.err();
-        assert!(missing(&chunk), "get_version_chunk: got {chunk:?}");
 
         let derived_size = store
             .get_version_derived_size(hash, "100x100.png")
