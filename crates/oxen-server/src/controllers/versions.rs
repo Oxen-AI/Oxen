@@ -12,8 +12,6 @@ use crate::tasks;
 use actix_multipart::Multipart;
 use actix_web::{HttpRequest, HttpResponse, web};
 use async_compression::tokio::write::GzipEncoder;
-use async_zip::base::write::ZipFileWriter;
-use async_zip::{Compression, ZipEntryBuilder};
 use bytes::{Bytes, BytesMut};
 use flate2::read::GzDecoder;
 use futures_util::{Stream, StreamExt, TryStreamExt as _, stream};
@@ -29,16 +27,18 @@ use liboxen::view::{ErrorFileInfo, ErrorFilesResponse, FileWithHash, StatusMessa
 use std::io;
 use std::io::Cursor;
 use std::io::Read as StdRead;
-use std::sync::Arc;
-use tokio::io::{AsyncWriteExt, DuplexStream};
+use std::io::Write as _;
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt, DuplexStream};
 use tokio::sync::oneshot;
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::{JoinError, JoinSet, yield_now};
 use tokio_tar::Builder;
-use tokio_util::compat::{Compat, FuturesAsyncWriteCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::either::Either;
 use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::task::AbortOnDropHandle;
 use utoipa::ToSchema;
+use zip::write::{SimpleFileOptions, StreamWriter};
+use zip::{CompressionMethod, ZipWriter};
 
 const DOWNLOAD_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 
@@ -413,16 +413,27 @@ impl ArchiveWriter for TarGzArchive {
     }
 }
 
-/// A directory export's zip, with each file's entry at its path in the directory.
-struct ZipArchive(ZipFileWriter<Compat<DuplexStream>>);
+/// The most of a version file a zip entry deflates at a time: 64 KiB.
+const ZIP_DEFLATE_STEP: usize = 64 * 1024;
+
+/// A directory export's zip, with each file's entry at its path in the directory, deflated as its
+/// bytes arrive.
+struct ZipArchive {
+    zip: ZipWriter<StreamWriter<ZipOutput>>,
+    /// Bytes `zip` has written that have not yet been sent to `out`.
+    output: ZipOutput,
+    out: DuplexStream,
+}
 
 impl ArchiveWriter for ZipArchive {
     type Item = FileWithHash;
 
     const CONTENT_TYPE: &str = "application/zip";
 
-    fn new(writer: DuplexStream) -> Self {
-        ZipArchive(ZipFileWriter::new(writer.compat_write()))
+    fn new(out: DuplexStream) -> Self {
+        let output = ZipOutput::default();
+        let zip = ZipWriter::new_stream(output.clone());
+        ZipArchive { zip, output, out }
     }
 
     fn file_hash(file: &FileWithHash) -> String {
@@ -440,27 +451,63 @@ impl ArchiveWriter for ZipArchive {
                 file.path.display()
             ))
         })?;
-        let entry = ZipEntryBuilder::new(path.into(), Compression::Deflate)
-            .uncompressed_size(fetched.size())
+        let options = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
             .unix_permissions(0o644)
-            .build();
-        let mut entry_writer = self
-            .0
-            .write_entry_stream(entry)
-            .await
-            .map_err(io::Error::other)?
-            .compat_write();
-        tokio::io::copy_buf(&mut fetched.into_reader(), &mut entry_writer).await?;
-        entry_writer
-            .into_inner()
-            .close()
-            .await
-            .map_err(io::Error::other)?;
+            // Zip64 sizes on every entry, since deflate can take a file just under 4 GiB past it.
+            .large_file(true);
+        self.zip
+            .start_file(path, options)
+            .map_err(io::Error::from)?;
+        let mut reader = fetched.into_reader();
+        loop {
+            let bytes = reader.fill_buf().await?;
+            if bytes.is_empty() {
+                break;
+            }
+            // Deflate at most a step before sending what it produced and yielding, so neither
+            // `output` nor one stretch of deflating on this worker grows with the file.
+            let step = bytes.len().min(ZIP_DEFLATE_STEP);
+            self.zip.write_all(&bytes[..step])?;
+            reader.consume(step);
+            self.out.write_all(&self.output.take()).await?;
+            yield_now().await;
+        }
         Ok(())
     }
 
-    async fn finish(self) -> Result<(), OxenError> {
-        self.0.close().await.map_err(io::Error::other)?;
+    async fn finish(mut self) -> Result<(), OxenError> {
+        self.zip.finish().map_err(io::Error::from)?;
+        self.out.write_all(&self.output.take()).await?;
+        self.out.shutdown().await?;
+        Ok(())
+    }
+}
+
+/// The bytes a [`ZipArchive`]'s writer has written that have not yet been sent to the response.
+#[derive(Clone, Default)]
+struct ZipOutput(Arc<Mutex<BytesMut>>);
+
+impl ZipOutput {
+    /// Take every byte written since the last call.
+    fn take(&self) -> BytesMut {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .split()
+    }
+}
+
+impl io::Write for ZipOutput {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }
