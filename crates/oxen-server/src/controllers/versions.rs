@@ -27,8 +27,8 @@ use liboxen::util;
 use liboxen::view::versions::{CleanCorruptedVersionsResponse, VersionFile, VersionFileResponse};
 use liboxen::view::{ErrorFileInfo, ErrorFilesResponse, FileWithHash, StatusMessage};
 use std::io;
-use std::io::ErrorKind;
 use std::io::Read as StdRead;
+use std::io::{Cursor, ErrorKind};
 use std::sync::Arc;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -36,6 +36,7 @@ use tokio::task::{JoinError, JoinSet};
 use tokio_tar::Builder;
 use tokio_util::compat::FuturesAsyncWriteCompatExt;
 use tokio_util::compat::TokioAsyncWriteCompatExt;
+use tokio_util::either::Either;
 use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::task::AbortOnDropHandle;
 use utoipa::ToSchema;
@@ -271,19 +272,20 @@ pub async fn batch_download(
     stream_versions_tar_gz(&repo, file_hashes).await
 }
 
-/// How many files a batch download fetches at once, in order, ahead of the archive it writes: 32.
-const BATCH_DOWNLOAD_FETCHES_IN_FLIGHT: usize = 32;
+/// How many files an archive (a batch download's tarball or a directory export's zip) fetches at
+/// once, in order, ahead of the one it is writing: 32.
+const ARCHIVE_FETCHES_IN_FLIGHT: usize = 32;
 
-/// The largest file a batch download reads into memory while it waits its turn: 4 MiB, one ranged
-/// read of an S3 version file. With [`BATCH_DOWNLOAD_FETCHES_IN_FLIGHT`] fetches, a batch download
-/// holds at most 128 MiB of files ahead of its archive.
-const BATCH_DOWNLOAD_MAX_READ_AHEAD_BYTES: u64 = 4 * 1024 * 1024;
+/// The largest file an archive reads into memory while it waits its turn: 4 MiB, one ranged read
+/// of an S3 version file. With [`ARCHIVE_FETCHES_IN_FLIGHT`] fetches, an archive holds at most
+/// 128 MiB of files ahead of the one it is writing.
+const ARCHIVE_MAX_READ_AHEAD_BYTES: u64 = 4 * 1024 * 1024;
 
-/// A version file a batch download has fetched for its archive.
+/// A version file fetched for an archive.
 enum FetchedVersion {
     /// The whole file, read into memory.
     Read(Bytes),
-    /// A file over [`BATCH_DOWNLOAD_MAX_READ_AHEAD_BYTES`], opened and not yet read.
+    /// A file over [`ARCHIVE_MAX_READ_AHEAD_BYTES`], opened and not yet read.
     Unread(VersionStream),
 }
 
@@ -294,6 +296,14 @@ impl FetchedVersion {
             FetchedVersion::Unread(stream) => stream.size(),
         }
     }
+
+    /// The file's bytes, from memory or from its stream.
+    fn into_reader(self) -> Either<Cursor<Bytes>, StreamReader<VersionStream, Bytes>> {
+        match self {
+            FetchedVersion::Read(bytes) => Either::Left(Cursor::new(bytes)),
+            FetchedVersion::Unread(stream) => Either::Right(StreamReader::new(stream)),
+        }
+    }
 }
 
 /// Open the version file `file_hash`, reading it into memory when it is small enough to hold.
@@ -302,7 +312,7 @@ async fn fetch_version(
     file_hash: String,
 ) -> Result<FetchedVersion, OxenError> {
     let mut stream = version_store.get_version_stream(&file_hash).await?;
-    if stream.size() > BATCH_DOWNLOAD_MAX_READ_AHEAD_BYTES {
+    if stream.size() > ARCHIVE_MAX_READ_AHEAD_BYTES {
         return Ok(FetchedVersion::Unread(stream));
     }
     let mut bytes = BytesMut::with_capacity(stream.size() as usize);
@@ -310,6 +320,41 @@ async fn fetch_version(
         bytes.extend_from_slice(&chunk?);
     }
     Ok(FetchedVersion::Read(bytes.freeze()))
+}
+
+/// Fetch the version file of each of `items`, whose hash `hash` gives, yielding each item with its
+/// file in order, up to [`ARCHIVE_FETCHES_IN_FLIGHT`] ahead of the one the caller is writing. Each
+/// fetch runs in a task of its own, so the files after the one being written keep arriving while
+/// it is written, and dropping the stream aborts the fetches still running. A failed fetch's error
+/// is an [`OxenError::VersionFetchFailed`] naming its hash: by then the archive's 200 has gone out,
+/// so the error at the end of its body is the only way the client, and logs upstream, can tell
+/// which version file could not be served.
+fn fetch_versions_ahead<T: Send + 'static>(
+    version_store: Arc<dyn VersionStore>,
+    items: Vec<T>,
+    hash: fn(&T) -> String,
+) -> impl Stream<Item = (T, Result<FetchedVersion, OxenError>)> {
+    stream::iter(items)
+        .map(move |item| {
+            let file_hash = hash(&item);
+            let fetch = fetch_version(Arc::clone(&version_store), file_hash.clone());
+            let task = AbortOnDropHandle::new(tasks::spawn(fetch));
+            async move {
+                let fetched = task
+                    .await
+                    .map_err(|cause| OxenError::JoinError {
+                        context: "version fetch task failed: ".to_string(),
+                        cause,
+                    })
+                    .flatten()
+                    .map_err(|e| OxenError::VersionFetchFailed {
+                        file_hash,
+                        source: Box::new(e),
+                    });
+                (item, fetched)
+            }
+        })
+        .buffered(ARCHIVE_FETCHES_IN_FLIGHT)
 }
 
 pub async fn stream_versions_tar_gz(
@@ -343,38 +388,16 @@ pub async fn stream_versions_tar_gz(
         let enc = GzipEncoder::new(writer);
         let mut tar = Builder::new(enc);
 
-        // Each fetch runs in a task of its own, so the files after the one being written keep
-        // arriving while it is appended, and dropping `fetches` aborts the fetches still running.
-        let mut fetches = stream::iter(file_hashes)
-            .map(|file_hash| {
-                let fetch = fetch_version(Arc::clone(&version_store), file_hash.clone());
-                let task = AbortOnDropHandle::new(tasks::spawn(fetch));
-                async move { (file_hash, task.await) }
-            })
-            .buffered(BATCH_DOWNLOAD_FETCHES_IN_FLIGHT);
+        let mut fetches = fetch_versions_ahead(version_store, file_hashes, String::clone);
 
         let mut had_error = false;
         let mut client_gone = false;
         while let Some((file_hash, fetched)) = fetches.next().await {
-            let fetched = fetched
-                .map_err(|join_err| {
-                    OxenError::internal_error(format!("version fetch task failed: {join_err}"))
-                })
-                .flatten();
             let fetched = match fetched {
                 Ok(fetched) => fetched,
                 Err(e) => {
                     tracing::error!(oxen.file_hash = %file_hash, exception.message = %e, "Failed to get version");
-                    // Wrap with the hash so the streaming-response error names the specific
-                    // content blob that couldn't be served. The HTTP 200 has already been sent
-                    // by the time we reach this branch, so this is the only way the client side
-                    // (and server logs further upstream) can identify the failing object.
-                    error_tx
-                        .send(OxenError::VersionFetchFailed {
-                            file_hash,
-                            source: Box::new(e),
-                        })
-                        .ok();
+                    error_tx.send(e).ok();
                     had_error = true;
                     break;
                 }
@@ -397,12 +420,7 @@ pub async fn stream_versions_tar_gz(
             header.set_gid(0);
             header.set_cksum();
 
-            let appended = match fetched {
-                FetchedVersion::Read(bytes) => tar.append(&header, &bytes[..]).await,
-                FetchedVersion::Unread(stream) => {
-                    tar.append(&header, StreamReader::new(stream)).await
-                }
-            };
+            let appended = tar.append(&header, fetched.into_reader()).await;
             if let Err(e) = appended {
                 if is_client_disconnect(&e) {
                     log::debug!("Client stopped reading at version {file_hash}");
@@ -478,9 +496,6 @@ pub async fn stream_versions_zip(
     let version_store = repo.version_store();
     let (writer, reader) = tokio::io::duplex(DOWNLOAD_BUFFER_SIZE);
 
-    let version_store_clone = version_store.clone();
-    let files_clone = files.clone();
-
     let (error_tx, error_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let writer_task = async move {
@@ -488,88 +503,64 @@ pub async fn stream_versions_zip(
         let mut zip_writer = ZipFileWriter::new(compat_writer);
         let mut had_error = false;
 
-        for file in files_clone.iter() {
-            let path = file.path.to_str();
-            let path = match path.map(|s| s.to_string()) {
-                Some(path) => path,
-                None => {
-                    let err = "Invalid UTF-8 in path".to_string();
-                    error_tx.send(OxenError::basic_str(err)).ok();
+        let mut fetches = fetch_versions_ahead(version_store, files, |file| file.hash.clone());
+        while let Some((file, fetched)) = fetches.next().await {
+            let Some(path) = file.path.to_str() else {
+                tracing::error!(oxen.file_path = %file.path.display(), "A directory export's path is not valid UTF-8");
+                error_tx
+                    .send(OxenError::basic_str("Invalid UTF-8 in path"))
+                    .ok();
+                had_error = true;
+                break;
+            };
+            let hash = file.hash;
+
+            let fetched = match fetched {
+                Ok(fetched) => fetched,
+                Err(e) => {
+                    tracing::error!(oxen.file_hash = %hash, exception.message = %e, "Could not fetch a version file for a directory export");
+                    error_tx.send(e).ok();
                     had_error = true;
                     break;
                 }
             };
 
-            let hash = &file.hash;
-
-            let file_size = match version_store_clone.get_version_size(hash).await {
-                Ok(size) => size,
+            let zip_entry = async_zip::ZipEntryBuilder::new(path.into(), Compression::Deflate)
+                .uncompressed_size(fetched.size())
+                .unix_permissions(0o644)
+                .build();
+            let entry_writer = match zip_writer.write_entry_stream(zip_entry).await {
+                Ok(writer) => writer,
                 Err(e) => {
-                    log::error!("Failed to get version file size for {hash}: {e}");
-                    error_tx
-                        .send(OxenError::VersionFetchFailed {
-                            file_hash: hash.clone(),
-                            source: Box::new(e),
-                        })
-                        .ok();
+                    tracing::error!(oxen.file_hash = %hash, exception.message = %e, "Could not start a zip entry for a version file");
+                    error_tx.send(OxenError::IO(std::io::Error::other(e))).ok();
                     had_error = true;
                     break;
                 }
             };
 
-            match version_store_clone.get_version_stream(hash).await {
-                Ok(data) => {
-                    let mut reader = StreamReader::new(data);
-
-                    let compression = Compression::Deflate;
-                    let zip_entry_builder =
-                        async_zip::ZipEntryBuilder::new(path.into(), compression)
-                            .uncompressed_size(file_size as u64)
-                            .unix_permissions(0o644);
-
-                    let zip_entry = zip_entry_builder.build();
-
-                    let entry_writer = match zip_writer.write_entry_stream(zip_entry).await {
-                        Ok(writer) => writer,
-                        Err(e) => {
-                            log::error!("Failed to append {hash} to zip: {e}");
-                            error_tx.send(OxenError::IO(std::io::Error::other(e))).ok();
-                            had_error = true;
-                            break;
-                        }
-                    };
-
-                    let mut compat_writer = entry_writer.compat_write();
-                    if let Err(e) = tokio::io::copy(&mut reader, &mut compat_writer).await {
-                        log::error!("Failed to stream data for {hash} into zip: {e}");
-                        error_tx.send(OxenError::IO(std::io::Error::other(e))).ok();
-                        had_error = true;
-                        break;
-                    }
-
-                    let entry_writer = compat_writer.into_inner();
-                    if let Err(e) = entry_writer.close().await {
-                        log::error!("Failed to close zip entry for {hash}: {e}");
-                        error_tx.send(OxenError::IO(std::io::Error::other(e))).ok();
-                        had_error = true;
-                        break;
-                    }
-
-                    log::debug!("Successfully appended data to zip for hash: {hash}");
-                }
-                Err(e) => {
-                    log::error!("Failed to get version {hash}: {e}");
-                    error_tx
-                        .send(OxenError::VersionFetchFailed {
-                            file_hash: hash.clone(),
-                            source: Box::new(e),
-                        })
-                        .ok();
-                    had_error = true;
-                    break;
-                }
+            let mut compat_writer = entry_writer.compat_write();
+            if let Err(e) =
+                tokio::io::copy_buf(&mut fetched.into_reader(), &mut compat_writer).await
+            {
+                tracing::error!(oxen.file_hash = %hash, exception.message = %e, "Could not write a version file into its zip entry");
+                error_tx.send(OxenError::IO(std::io::Error::other(e))).ok();
+                had_error = true;
+                break;
             }
+
+            let entry_writer = compat_writer.into_inner();
+            if let Err(e) = entry_writer.close().await {
+                tracing::error!(oxen.file_hash = %hash, exception.message = %e, "Could not close a version file's zip entry");
+                error_tx.send(OxenError::IO(std::io::Error::other(e))).ok();
+                had_error = true;
+                break;
+            }
+
+            tracing::debug!(oxen.file_hash = %hash, "Wrote a version file into the directory export's zip");
         }
+        // Stop the fetches still running before finishing the archive.
+        drop(fetches);
 
         if let Err(e) = zip_writer.close().await {
             log::error!("Failed to finish zip file: {e}");
@@ -780,9 +771,10 @@ mod tests {
     use liboxen::repositories;
     use liboxen::util;
     use liboxen::util::fs::AtomicFile;
-    use liboxen::view::{ErrorFilesResponse, StatusMessageDescription};
+    use liboxen::view::{ErrorFilesResponse, FileWithHash, StatusMessageDescription};
     use mime;
     use std::io::{Read, Write};
+    use std::path::PathBuf;
 
     #[actix_web::test]
     async fn test_a_writer_failure_after_the_last_chunk_still_reaches_the_caller() {
@@ -1242,11 +1234,53 @@ mod tests {
             entry.read_to_end(&mut bytes)?;
             downloaded.push((path, bytes));
         }
-        let expected: Vec<(String, Vec<u8>)> = batch_hashes.into_iter().zip(files).collect();
+        let expected: Vec<(String, Vec<u8>)> = batch_hashes
+            .iter()
+            .cloned()
+            .zip(files.iter().cloned())
+            .collect();
         assert!(
             downloaded == expected,
             "the archive holds each file asked for, in order: got {:?}",
             downloaded.iter().map(|(path, _)| path).collect::<Vec<_>>()
+        );
+
+        // A directory export writes the same files into a zip in the order asked, each under its
+        // path and with the size its entry header gives.
+        let export: Vec<FileWithHash> = batch_hashes
+            .iter()
+            .enumerate()
+            .map(|(i, hash)| FileWithHash {
+                path: PathBuf::from(format!("dir/file{i}.bin")),
+                hash: hash.clone(),
+            })
+            .collect();
+        let resp = controllers::versions::stream_versions_zip(&repo, export)
+            .await
+            .expect("the export starts");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = actix_http::body::to_bytes(resp.into_body()).await.unwrap();
+        let mut zip =
+            zip::ZipArchive::new(std::io::Cursor::new(body)).expect("the export is a zip");
+        let mut exported = Vec::new();
+        for index in 0..zip.len() {
+            let mut entry = zip.by_index(index).expect("the entry opens");
+            let path = entry.name().to_string();
+            let mut bytes = Vec::new();
+            entry
+                .read_to_end(&mut bytes)
+                .expect("the entry reads back with a matching CRC");
+            assert_eq!(entry.size(), bytes.len() as u64, "{path}");
+            exported.push((path, bytes));
+        }
+        let expected: Vec<(String, Vec<u8>)> = (0..files.len())
+            .map(|i| format!("dir/file{i}.bin"))
+            .zip(files)
+            .collect();
+        assert!(
+            exported == expected,
+            "the zip holds each file asked for, in order: got {:?}",
+            exported.iter().map(|(path, _)| path).collect::<Vec<_>>()
         );
 
         test::cleanup_repo_and_sync_dir(repo, &sync_dir)?;
