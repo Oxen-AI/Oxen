@@ -40,10 +40,7 @@ pub mod schemas;
 /// file the workspace has at `path`: a table of another file, such as one a rebase or an upload
 /// moved the workspace past, would take the edit, and the next commit would write that file's rows
 /// over the one at the path.
-pub(crate) fn staged_table_for_edit(
-    workspace: &Workspace,
-    path: &Path,
-) -> Result<PathBuf, OxenError> {
+fn staged_table_for_edit(workspace: &Workspace, path: &Path) -> Result<PathBuf, OxenError> {
     if !repositories::workspaces::data_frames::is_indexed(workspace, path)? {
         return Err(OxenError::WorkspaceStaleStagedIndex(
             format!(

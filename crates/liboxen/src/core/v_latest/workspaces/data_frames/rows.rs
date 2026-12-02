@@ -19,7 +19,7 @@ pub(crate) fn add(
     path: &Path,
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
-    let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
+    let db_path = super::staged_table_for_edit(workspace, path)?;
 
     let df = tabular::parse_json_to_df(data)?;
     log::debug!("add() df: {df:?}");
@@ -39,7 +39,7 @@ pub(crate) fn delete(
     row_id: &str,
 ) -> Result<DataFrame, OxenError> {
     log::debug!("delete() row_id: {row_id} from path: {path:?}");
-    let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
+    let db_path = super::staged_table_for_edit(workspace, path)?;
 
     let deleted_row = with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| rows::delete_row(conn, row_id))
@@ -57,7 +57,7 @@ pub(crate) fn update(
     row_id: &str,
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
-    let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
+    let db_path = super::staged_table_for_edit(workspace, path)?;
 
     let mut df = tabular::parse_json_to_df(data)?;
     let result = with_df_db_manager(&db_path, |manager| {
@@ -81,7 +81,7 @@ pub(crate) fn batch_update(
     path: &Path,
     data: &Value,
 ) -> Result<Vec<UpdateResult>, OxenError> {
-    let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
+    let db_path = super::staged_table_for_edit(workspace, path)?;
 
     let Some(array) = data.as_array() else {
         return Err(OxenError::basic_str("Data is not an array"));
