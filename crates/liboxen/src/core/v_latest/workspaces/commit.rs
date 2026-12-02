@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
@@ -225,10 +225,17 @@ async fn commit_inner(
 
         if workspace.name.is_some() {
             // Named workspaces aren't deleted on commit, instead we
-            // update the workspace config to point to the new commit
+            // update the workspace config to point to the new commit. The files it changed beyond
+            // what the workspace committed are the ones other writers changed on the branch before
+            // the head the commit was built on.
+            let changed = repositories::workspaces::data_frames::files_changed_for_indexes(
+                &workspace,
+                parent_id.unwrap_or(&commit_id),
+            )?;
             repositories::workspaces::update_commit_locked(
                 &workspace,
                 &commit_id,
+                &changed,
                 &commit_guard.workspace,
             )?;
         } else {
@@ -249,6 +256,92 @@ async fn commit_inner(
         Ok(commit)
     })
     .await?
+}
+
+/// Moves `workspace`'s base commit to the head of the branch `branch_name` without committing,
+/// and returns the workspace as it stands afterwards. Everything staged stays staged, and a path
+/// the workspace has not staged matches the branch head.
+///
+/// Fails with `WorkspaceBehind`, leaving the base commit and the staged entries as they were, when
+/// the branch changed a staged path since the base commit, as a commit to the branch would. Fails
+/// with `BranchNotFound` rather than creating a missing branch, and with `WorkspaceNotEditable`
+/// for a workspace that holds a read-only index of its commit.
+///
+/// Takes the workspace's lock, so it never interleaves with an edit or a commit of the workspace.
+/// A branch that moves after the rebase read its head leaves the workspace behind again.
+pub async fn rebase(workspace: &Workspace, branch_name: &str) -> Result<Workspace, OxenError> {
+    if !workspace.is_editable {
+        return Err(OxenError::WorkspaceNotEditable(workspace.id.clone()));
+    }
+    // Compared before the lock is taken, since the comparison can read many directories.
+    let compared = {
+        let (workspace, branch_name) = (workspace.clone(), branch_name.to_string());
+        tasks::spawn_blocking(move || {
+            let head =
+                repositories::branches::get_by_name(&workspace.base_repo, &branch_name)?.commit_id;
+            let changed = repositories::workspaces::data_frames::files_changed_for_indexes(
+                &workspace, &head,
+            )?;
+            Ok::<_, OxenError>(Compared {
+                base: workspace.commit.id,
+                head,
+                changed,
+            })
+        })
+        .await??
+    };
+    let branch_name = branch_name.to_string();
+    repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
+        tasks::spawn_blocking(move || rebase_locked(&workspace, &branch_name, compared, &guard))
+            .await?
+    })
+    .await
+}
+
+/// The files that differ between a workspace's base `base` and the branch head `head`, as a rebase
+/// compared them before it took the workspace's lock.
+struct Compared {
+    base: String,
+    head: String,
+    changed: HashSet<PathBuf>,
+}
+
+/// The body of [`rebase`], for a caller that holds `workspace`'s lock and loaded `workspace` under
+/// it.
+fn rebase_locked(
+    workspace: &Workspace,
+    branch_name: &str,
+    compared: Compared,
+    guard: &WorkspaceGuard,
+) -> Result<Workspace, OxenError> {
+    // A read-only workspace is found by the commit it indexes, so it stays on that commit.
+    if !workspace.is_editable {
+        return Err(OxenError::WorkspaceNotEditable(workspace.id.clone()));
+    }
+    let branch = repositories::branches::get_by_name(&workspace.base_repo, branch_name)?;
+    if branch.commit_id == workspace.commit.id {
+        return Ok(workspace.clone());
+    }
+    let (dir_entries, _) = core::v_latest::status::read_staged_entries_with_staged_db_manager(
+        &workspace.workspace_repo,
+        &ProgressBar::hidden(),
+    )?;
+    if !list_conflicts(workspace, &dir_entries, &branch)?.is_empty() {
+        return Err(OxenError::WorkspaceBehind(Box::new(workspace.clone())));
+    }
+    // A commit that landed while the rebase waited, or a branch that moved, needs the comparison
+    // made again for the commits the base actually moves between.
+    let changed = if compared.base == workspace.commit.id && compared.head == branch.commit_id {
+        compared.changed
+    } else {
+        repositories::workspaces::data_frames::files_changed_for_indexes(
+            workspace,
+            &branch.commit_id,
+        )?
+    };
+    repositories::workspaces::update_commit_locked(workspace, &branch.commit_id, &changed, guard)?;
+    repositories::workspaces::get_by_dir(&workspace.base_repo, workspace.dir())?
+        .ok_or_else(|| OxenError::WorkspaceNotFound(workspace.id.as_str().into()))
 }
 
 pub fn mergeability(
@@ -313,6 +406,10 @@ fn list_conflicts(
     dir_entries: &HashMap<PathBuf, Vec<StagedMerkleTreeNode>>,
     branch: &Branch,
 ) -> Result<Vec<PathBuf>, OxenError> {
+    // Nothing staged conflicts with anything, so neither commit's directories need reading.
+    if dir_entries.is_empty() {
+        return Ok(vec![]);
+    }
     let workspace_commit = &workspace.commit;
     let Some(branch_commit) =
         repositories::commits::get_by_id(&workspace.base_repo, &branch.commit_id)?

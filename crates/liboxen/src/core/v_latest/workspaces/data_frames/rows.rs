@@ -10,7 +10,6 @@ use crate::core::v_latest::workspaces;
 use crate::error::OxenError;
 use crate::model::Workspace;
 use crate::model::data_frame::update_result::UpdateResult;
-use crate::repositories;
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -21,7 +20,7 @@ pub(crate) fn add(
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
     let path = path.as_ref();
-    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
+    let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
 
     let df = tabular::parse_json_to_df(data)?;
     log::debug!("add() df: {df:?}");
@@ -42,7 +41,7 @@ pub(crate) fn delete(
 ) -> Result<DataFrame, OxenError> {
     log::debug!("delete() row_id: {row_id} from path: {:?}", path.as_ref());
     let path = path.as_ref();
-    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
+    let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
 
     let deleted_row = with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| rows::delete_row(conn, row_id))
@@ -61,7 +60,7 @@ pub(crate) fn update(
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
     let path = path.as_ref();
-    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
+    let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
 
     let mut df = tabular::parse_json_to_df(data)?;
     let result = with_df_db_manager(&db_path, |manager| {
@@ -87,7 +86,7 @@ pub(crate) fn batch_update(
 ) -> Result<Vec<UpdateResult>, OxenError> {
     let path = path.as_ref();
 
-    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
+    let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
 
     let Some(array) = data.as_array() else {
         return Err(OxenError::basic_str("Data is not an array"));

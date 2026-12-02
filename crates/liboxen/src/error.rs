@@ -114,8 +114,10 @@ pub enum OxenError {
     UpstreamMergeConflict(StringError),
 
     /// A workspace commit was attempted while a staged data frame is in a stale
-    /// format (indexed by an older version of oxen). The caller must re-index or
-    /// unstage it before committing — retrying as-is cannot succeed.
+    /// format (indexed by an older version of oxen), or an edit was attempted on a data
+    /// frame whose index holds another file's rows, such as one a rebase moved the
+    /// workspace past. The caller must re-index or unstage it first, since retrying as-is
+    /// cannot succeed.
     #[error("{0}")]
     WorkspaceStaleStagedIndex(StringError),
 
@@ -226,6 +228,11 @@ pub enum OxenError {
     /// A workspace with this name already exists.
     #[error("A workspace with the name '{0}' already exists")]
     WorkspaceAlreadyExists(String),
+
+    /// The operation needs an editable workspace, and this one holds a read-only index of the
+    /// commit it was created on.
+    #[error("Workspace '{0}' is not editable")]
+    WorkspaceNotEditable(String),
 
     /// An edit targeted a path the workspace has staged for removal. Removal is terminal until
     /// the path is unstaged, so the edit is refused rather than silently undoing the removal.
@@ -1173,6 +1180,7 @@ impl OxenError {
             OxenError::VersionsMissingOnServer { .. } => true,
             OxenError::TextDiffTooLarge(_) => true,
             OxenError::RemovalAlreadyStaged(_) => true,
+            OxenError::WorkspaceNotEditable(_) => true,
             OxenError::DestinationExists(_) => true,
             OxenError::RmWouldLoseChanges(_) => true,
             OxenError::RmWouldLoseStagedContent(_) => true,

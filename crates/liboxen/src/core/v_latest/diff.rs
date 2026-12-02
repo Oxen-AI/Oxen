@@ -6,14 +6,14 @@ use crate::model::diff::diff_entry_status::DiffEntryStatus;
 use crate::model::diff::diff_file_node::DiffFileNode;
 use crate::model::diff::generic_diff_summary::GenericDiffSummary;
 use crate::model::merkle_tree::node::{DirNodeWithPath, FileNode, FileNodeWithDir};
-use crate::model::{Commit, DiffEntry, LocalRepository, MerkleTreeNodeType};
+use crate::model::{Commit, DiffEntry, LocalRepository, MerkleHash, MerkleTreeNodeType};
 use crate::opts::DFOpts;
 use crate::repositories;
 use crate::tasks;
 use crate::util;
 use futures::{StreamExt, TryStreamExt, stream};
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub async fn list_diff_entries(
@@ -360,6 +360,47 @@ fn list_changed_dirs_sync(
     changed_dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
     Ok(changed_dirs)
+}
+
+/// The paths of the files that differ between `base_commit` and `head_commit`: added, removed, or
+/// changed. Reads only the directories whose hashes differ.
+pub(crate) fn list_changed_files(
+    repo: &LocalRepository,
+    base_commit: &Commit,
+    head_commit: &Commit,
+) -> Result<HashSet<PathBuf>, OxenError> {
+    let base_dirs = CommitMerkleTree::dir_hashes(repo, base_commit)?;
+    let head_dirs = CommitMerkleTree::dir_hashes(repo, head_commit)?;
+    let files_in = |commit: &Commit, dirs: &HashMap<PathBuf, MerkleHash>, dir: &Path| {
+        let Some(node) = repositories::tree::get_dir_with_children(repo, commit, dir, Some(dirs))?
+        else {
+            return Ok(HashMap::new());
+        };
+        Ok::<_, OxenError>(
+            CommitMerkleTree::dir_entries(&node)?
+                .into_iter()
+                .map(|file| (dir.join(file.name()), *file.hash()))
+                .collect(),
+        )
+    };
+    let mut changed = HashSet::new();
+    for dir in differing_keys(&base_dirs, &head_dirs) {
+        let before = files_in(base_commit, &base_dirs, dir)?;
+        let after = files_in(head_commit, &head_dirs, dir)?;
+        changed.extend(differing_keys(&before, &after).into_iter().cloned());
+    }
+    Ok(changed)
+}
+
+/// The keys whose values differ between `a` and `b`, counting a key only one of them has.
+fn differing_keys<'a>(
+    a: &'a HashMap<PathBuf, MerkleHash>,
+    b: &'a HashMap<PathBuf, MerkleHash>,
+) -> HashSet<&'a PathBuf> {
+    a.keys()
+        .chain(b.keys())
+        .filter(|key| a.get(*key) != b.get(*key))
+        .collect()
 }
 
 pub async fn get_dir_diff_entry_with_summary(

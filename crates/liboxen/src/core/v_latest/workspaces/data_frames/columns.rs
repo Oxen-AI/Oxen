@@ -20,7 +20,7 @@ pub(crate) fn add(
     new_column: &NewColumn,
 ) -> Result<DataFrame, OxenError> {
     let file_path = file_path.as_ref();
-    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, file_path);
+    let db_path = workspaces::data_frames::staged_table_for_edit(workspace, file_path)?;
     log::debug!("add_column() got db_path: {db_path:?}");
     let result = with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| columns::add_column(conn, new_column))
@@ -37,7 +37,7 @@ pub(crate) fn delete(
     column_to_delete: &ColumnToDelete,
 ) -> Result<DataFrame, OxenError> {
     let file_path = file_path.as_ref();
-    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, file_path);
+    let db_path = workspaces::data_frames::staged_table_for_edit(workspace, file_path)?;
     log::debug!("delete_column() got db_path: {db_path:?}");
     let result = with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| columns::delete_column(conn, column_to_delete))
@@ -54,7 +54,7 @@ pub(crate) fn update(
     column_to_update: &ColumnToUpdate,
 ) -> Result<DataFrame, OxenError> {
     let file_path = file_path.as_ref();
-    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, file_path);
+    let db_path = workspaces::data_frames::staged_table_for_edit(workspace, file_path)?;
     log::debug!("update_column() got db_path: {db_path:?}");
     let result = with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| {

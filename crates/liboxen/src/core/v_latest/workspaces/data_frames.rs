@@ -35,6 +35,29 @@ pub mod columns;
 pub mod rows;
 pub mod schemas;
 
+/// The DuckDB path of the staged table of the data frame at `path`, for an edit made under the
+/// workspace's lock. Fails with `WorkspaceStaleStagedIndex` unless the table is the table of the
+/// file the workspace has at `path`: a table of another file, such as one a rebase or an upload
+/// moved the workspace past, would take the edit, and the next commit would write that file's rows
+/// over the one at the path.
+pub(crate) fn staged_table_for_edit(
+    workspace: &Workspace,
+    path: &Path,
+) -> Result<PathBuf, OxenError> {
+    if !repositories::workspaces::data_frames::is_indexed(workspace, path)? {
+        return Err(OxenError::WorkspaceStaleStagedIndex(
+            format!(
+                "The data frame {path:?} is not indexed from the file the workspace has there \
+                 now. Index it again before editing it."
+            )
+            .into(),
+        ));
+    }
+    Ok(repositories::workspaces::data_frames::duckdb_path(
+        workspace, path,
+    ))
+}
+
 /// Stage an edit to a data frame's tabular schema, applying `mutate` to the
 /// schema on its staged file node. Returns the updated schema.
 pub(crate) fn stage_schema_metadata_update<F>(
