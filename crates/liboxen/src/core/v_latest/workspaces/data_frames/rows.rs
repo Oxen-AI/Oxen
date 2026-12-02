@@ -16,10 +16,9 @@ use std::path::Path;
 
 pub(crate) fn add(
     workspace: &Workspace,
-    path: impl AsRef<Path>,
+    path: &Path,
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
-    let path = path.as_ref();
     let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
 
     let df = tabular::parse_json_to_df(data)?;
@@ -36,11 +35,10 @@ pub(crate) fn add(
 
 pub(crate) fn delete(
     workspace: &Workspace,
-    path: impl AsRef<Path>,
+    path: &Path,
     row_id: &str,
 ) -> Result<DataFrame, OxenError> {
-    log::debug!("delete() row_id: {row_id} from path: {:?}", path.as_ref());
-    let path = path.as_ref();
+    log::debug!("delete() row_id: {row_id} from path: {path:?}");
     let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
 
     let deleted_row = with_df_db_manager(&db_path, |manager| {
@@ -55,11 +53,10 @@ pub(crate) fn delete(
 
 pub(crate) fn update(
     workspace: &Workspace,
-    path: impl AsRef<Path>,
+    path: &Path,
     row_id: &str,
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
-    let path = path.as_ref();
     let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
 
     let mut df = tabular::parse_json_to_df(data)?;
@@ -81,11 +78,9 @@ pub(crate) fn update(
 
 pub(crate) fn batch_update(
     workspace: &Workspace,
-    path: impl AsRef<Path>,
+    path: &Path,
     data: &Value,
 ) -> Result<Vec<UpdateResult>, OxenError> {
-    let path = path.as_ref();
-
     let db_path = workspaces::data_frames::staged_table_for_edit(workspace, path)?;
 
     let Some(array) = data.as_array() else {

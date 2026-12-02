@@ -16,10 +16,9 @@ use std::path::Path;
 
 pub(crate) fn add(
     workspace: &Workspace,
-    file_path: impl AsRef<Path>,
+    file_path: &Path,
     new_column: &NewColumn,
 ) -> Result<DataFrame, OxenError> {
-    let file_path = file_path.as_ref();
     let db_path = workspaces::data_frames::staged_table_for_edit(workspace, file_path)?;
     log::debug!("add_column() got db_path: {db_path:?}");
     let result = with_df_db_manager(&db_path, |manager| {
@@ -33,10 +32,9 @@ pub(crate) fn add(
 
 pub(crate) fn delete(
     workspace: &Workspace,
-    file_path: impl AsRef<Path>,
+    file_path: &Path,
     column_to_delete: &ColumnToDelete,
 ) -> Result<DataFrame, OxenError> {
-    let file_path = file_path.as_ref();
     let db_path = workspaces::data_frames::staged_table_for_edit(workspace, file_path)?;
     log::debug!("delete_column() got db_path: {db_path:?}");
     let result = with_df_db_manager(&db_path, |manager| {
@@ -50,10 +48,9 @@ pub(crate) fn delete(
 
 pub(crate) fn update(
     workspace: &Workspace,
-    file_path: impl AsRef<Path>,
+    file_path: &Path,
     column_to_update: &ColumnToUpdate,
 ) -> Result<DataFrame, OxenError> {
-    let file_path = file_path.as_ref();
     let db_path = workspaces::data_frames::staged_table_for_edit(workspace, file_path)?;
     log::debug!("update_column() got db_path: {db_path:?}");
     let result = with_df_db_manager(&db_path, |manager| {
