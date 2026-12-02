@@ -23,6 +23,7 @@ use std::path::Component;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use crate::constants::OXEN_HIDDEN_DIR;
 use crate::error::OxenError;
@@ -1257,23 +1258,39 @@ pub fn remove_paths(src: &Path) -> Result<(), OxenError> {
     }
 }
 
-/// Backing helper for [`crate::model::LocalRepository::is_modified_from_node_with_metadata`].
-/// Given the already-decided mtime equality verdict, applies the size / metadata-hash /
-/// content-hash checks. `path` is assumed to exist and `metadata` to be valid.
-pub(crate) fn classify_modified_from_node_with_metadata(
+/// How a file on disk compares with the node a commit has at its path.
+pub(crate) enum NodeComparison {
+    Unmodified,
+    /// Modified, with the file's content hash when the comparison had to read it.
+    Modified {
+        hash: Option<u128>,
+    },
+}
+
+impl NodeComparison {
+    pub(crate) fn is_modified(&self) -> bool {
+        matches!(self, NodeComparison::Modified { .. })
+    }
+}
+
+/// Compares the file at `path`, whose metadata is `metadata`, with `node`, given whether their
+/// mtimes match (see [`mtimes_match`]). A file whose size differs is modified, and one whose size
+/// and mtime match is not. Otherwise this compares metadata hashes, then reads and hashes the file.
+/// `path` is assumed to exist and `metadata` to be valid.
+pub(crate) fn compare_to_node(
     path: &Path,
     node: &FileNode,
     metadata: &std::fs::Metadata,
     mtime_matched: bool,
-) -> Result<bool, OxenError> {
+) -> Result<NodeComparison, OxenError> {
     // Size check first — different size means definitely modified, no hashing needed.
     if metadata.len() != node.num_bytes() {
-        return Ok(true);
+        return Ok(NodeComparison::Modified { hash: None });
     }
 
     // Mtime equality + matching size is sufficient; trust the FS.
     if mtime_matched {
-        return Ok(false);
+        return Ok(NodeComparison::Unmodified);
     }
 
     // Mtime drifted but size matches — fall back to metadata hash, then content hash.
@@ -1287,12 +1304,25 @@ pub(crate) fn classify_modified_from_node_with_metadata(
         && file_metadata_hash.is_some()
         && *node_metadata_hash.unwrap() != MerkleHash::new(file_metadata_hash.unwrap())
     {
-        return Ok(true);
+        return Ok(NodeComparison::Modified { hash: None });
     }
 
-    let node_hash = node.hash().to_u128();
     let working_hash = util::hasher::get_hash_given_metadata(path, metadata)?;
-    Ok(node_hash != working_hash)
+    if working_hash == node.hash().to_u128() {
+        Ok(NodeComparison::Unmodified)
+    } else {
+        Ok(NodeComparison::Modified {
+            hash: Some(working_hash),
+        })
+    }
+}
+
+/// Whether the mtimes `disk` and `node` are equal, allowing for `tolerance`, the filesystem's
+/// rounding as [`crate::model::LocalRepository::mtime_tolerance`] measures it.
+pub(crate) fn mtimes_match(disk: FileTime, node: FileTime, tolerance: Duration) -> bool {
+    let nanos =
+        |t: FileTime| i128::from(t.unix_seconds()) * 1_000_000_000 + i128::from(t.nanoseconds());
+    nanos(disk).abs_diff(nanos(node)) <= tolerance.as_nanos()
 }
 
 // Calculate a node's last modified time
@@ -1476,6 +1506,39 @@ mod tests {
                 "{refused} is refused"
             );
         }
+    }
+
+    #[test]
+    fn test_mtimes_match() {
+        use filetime::FileTime;
+        use std::time::Duration;
+
+        let node = FileTime::from_unix_time(100, 500);
+        let two_seconds = Duration::from_secs(2);
+        assert!(util::fs::mtimes_match(node, node, Duration::ZERO));
+        assert!(!util::fs::mtimes_match(
+            FileTime::from_unix_time(100, 501),
+            node,
+            Duration::ZERO
+        ));
+        assert!(util::fs::mtimes_match(
+            FileTime::from_unix_time(102, 500),
+            node,
+            two_seconds
+        ));
+        assert!(!util::fs::mtimes_match(
+            FileTime::from_unix_time(102, 501),
+            node,
+            two_seconds
+        ));
+        assert!(
+            util::fs::mtimes_match(
+                FileTime::from_unix_time(-1, 0),
+                FileTime::from_unix_time(0, 500),
+                two_seconds
+            ),
+            "an mtime before 1970 compares without panicking"
+        );
     }
 
     #[test]

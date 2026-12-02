@@ -14,6 +14,7 @@ use crate::view::RepositoryView;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, SystemTime};
 use uuid::Uuid;
@@ -534,23 +535,8 @@ impl LocalRepository {
     /// as a no-op by one and as a unique local edit by the other, which is the bug behind a
     /// spurious `cannot_overwrite_files` from `oxen pull` after `oxen restore .`.
     pub async fn mtime_matches(&self, disk: filetime::FileTime, node: filetime::FileTime) -> bool {
-        if disk == node {
-            return true;
-        }
-        let tolerance = self.mtime_tolerance().await;
-        if tolerance.is_zero() {
-            return false;
-        }
-        let disk =
-            SystemTime::UNIX_EPOCH + Duration::new(disk.unix_seconds() as u64, disk.nanoseconds());
-        let node =
-            SystemTime::UNIX_EPOCH + Duration::new(node.unix_seconds() as u64, node.nanoseconds());
-        let diff = if disk >= node {
-            disk.duration_since(node).unwrap_or_default()
-        } else {
-            node.duration_since(disk).unwrap_or_default()
-        };
-        diff <= tolerance
+        // An exact match needs no tolerance, so it skips the probe the first lookup runs.
+        disk == node || util::fs::mtimes_match(disk, node, self.mtime_tolerance().await)
     }
 
     /// Async, tolerance-aware modification check. Routes the mtime comparison through
@@ -593,19 +579,17 @@ impl LocalRepository {
             .mtime_matches(file_last_modified, node_last_modified)
             .await;
         if mtime_matched || metadata.len() != node.num_bytes() {
-            return util::fs::classify_modified_from_node_with_metadata(
-                path,
-                node,
-                metadata,
-                mtime_matched,
+            return Ok(
+                util::fs::compare_to_node(path, node, metadata, mtime_matched)?.is_modified(),
             );
         }
         // The remaining checks read and hash the file.
         let (path, node, metadata) = (path.to_path_buf(), node.clone(), metadata.clone());
-        tasks::spawn_blocking(move || {
-            util::fs::classify_modified_from_node_with_metadata(&path, &node, &metadata, false)
+        let comparison = tasks::spawn_blocking(move || {
+            util::fs::compare_to_node(&path, &node, &metadata, false)
         })
-        .await?
+        .await??;
+        Ok(comparison.is_modified())
     }
 
     /// Override the mtime tolerance for this repo path in the per-process cache. Test-only
@@ -622,9 +606,15 @@ impl LocalRepository {
 
 /// Write a probe file inside `probe_dir`, set its mtime to a non-zero-nanosecond value,
 /// read the mtime back, and return a conservative tolerance. See `LocalRepository::mtime_tolerance`
-/// for the policy and rationale.
+/// for the policy and rationale. Each probe gets a file of its own, so probes running at once
+/// never reset each other's mtime.
 async fn probe_mtime_drift(probe_dir: &Path) -> Duration {
-    let probe_path = probe_dir.join(".oxen-mtime-probe");
+    static PROBE_COUNT: AtomicU64 = AtomicU64::new(0);
+    let probe_path = probe_dir.join(format!(
+        ".oxen-mtime-probe-{}-{}",
+        std::process::id(),
+        PROBE_COUNT.fetch_add(1, Ordering::Relaxed)
+    ));
     if tokio::fs::write(&probe_path, b"").await.is_err() {
         return Duration::ZERO;
     }
