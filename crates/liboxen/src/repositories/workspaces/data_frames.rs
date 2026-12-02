@@ -261,7 +261,7 @@ fn has_retirable_index(workspace: &Workspace) -> Result<bool, OxenError> {
     }
     for index_dir in std::fs::read_dir(&indexes_dir)? {
         let db_path = index_dir?.path().join("db");
-        if db_path.exists() && is_retirable(&sources_at(&db_path, false)?.0) {
+        if is_retirable(&sources_at(&db_path, false)?.0) {
             return Ok(true);
         }
     }
