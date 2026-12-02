@@ -36,8 +36,7 @@ use comfy_table::Table;
 use indicatif::ProgressBar;
 use serde_json::Value;
 use std::ffi::OsStr;
-use std::fmt::Display;
-use std::io::Cursor;
+use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
 use super::filter::{DFFilterExp, DFFilterOp, DFFilterVal};
@@ -120,6 +119,17 @@ fn lazy_jsonl_reader(sources: ScanSources) -> LazyJsonLineReader {
         .with_infer_schema_length(Some(JSON_INFER_SCHEMA_LENGTH))
 }
 
+/// The error a read of the JSON in `source` fails with for `err`, keeping a refusal over the cell
+/// limit as it is.
+fn json_read_error(source: &ByteSource, err: OxenError) -> OxenError {
+    match err {
+        OxenError::JsonCellsOverLimit { .. } => err,
+        err => {
+            OxenError::internal_error(format!("Could not read json data from {source:?}: {err}"))
+        }
+    }
+}
+
 /// Read a JSON array, which cannot be scanned lazily, so the whole array is read. Fails without
 /// decoding a document that would fill more than `constants::MAX_JSON_CELLS` cells.
 fn read_json(source: &ByteSource) -> Result<LazyFrame, OxenError> {
@@ -128,18 +138,12 @@ fn read_json(source: &ByteSource) -> Result<LazyFrame, OxenError> {
         ByteSource::Path(_) | ByteSource::Memory(_) => source.open()?,
     };
     let bytes = ReaderBytes::from(&mut reader);
-    let read_error = |e: &dyn Display| {
-        OxenError::internal_error(format!("Could not read json data from {source:?}: {e}"))
-    };
-    let json = remove_bom(&bytes).map_err(|e| read_error(&e))?;
-    json_cells::check(json).map_err(|e| match e {
-        OxenError::JsonCellsOverLimit { .. } => e,
-        e => read_error(&e),
-    })?;
+    let json = remove_bom(&bytes).map_err(|e| json_read_error(source, e.into()))?;
+    json_cells::check(json).map_err(|e| json_read_error(source, e))?;
     let df = JsonReader::new(Cursor::new(&*bytes))
         .infer_schema_len(Some(JSON_INFER_SCHEMA_LENGTH))
         .finish()
-        .map_err(|e| read_error(&e))?;
+        .map_err(|e| json_read_error(source, e.into()))?;
     Ok(df.lazy())
 }
 
@@ -1353,7 +1357,12 @@ fn scan_df_with_extension(
         "Scanning a data frame"
     );
     match extension {
-        Some("ndjson" | "jsonl") => scan_df_jsonl(source, n_rows),
+        Some("ndjson" | "jsonl") => {
+            // Polars decodes lines past the `n_rows` it returns, so every line is counted.
+            json_cells::check_lines(BufReader::with_capacity(1 << 20, source.open()?))
+                .map_err(|e| json_read_error(source, e))?;
+            scan_df_jsonl(source, n_rows)
+        }
         Some("json") => read_json(source),
         Some(extension @ ("csv" | "data" | "tsv")) => {
             scan_df_csv(source, CsvDialect::sniff(source, extension, opts)?, n_rows)
@@ -1959,6 +1968,28 @@ mod tests {
 └─────┴───────────┴──────────┘",
             format!("{df}")
         );
+
+        // A second line whose array of `side` objects has `side` distinct keys fills a cell more
+        // than `side` squared, so every read of the file is refused, however few rows it returns.
+        let side = MAX_JSON_CELLS.isqrt() + 1;
+        let elements = (0..side).map(|i| format!(r#"{{"k{i}": 0}}"#)).join(",");
+        let source = ByteSource::Memory(Bytes::from(format!(
+            "{{\"a\": []}}\n{{\"a\": [{elements}]}}\n"
+        )));
+        let mut first_row = DFOpts::empty();
+        first_row.slice = Some(SliceRange::new(0, 1)?);
+        for (opts, n_rows, read) in [
+            (DFOpts::empty(), None, "a read of every line"),
+            (first_row, None, "a page of the first row"),
+            (DFOpts::empty(), Some(1), "a scan of the first row"),
+        ] {
+            let refused = scan_df_with_extension(&source, Some("jsonl"), &opts, n_rows);
+            assert!(
+                matches!(refused, Err(OxenError::JsonCellsOverLimit { .. })),
+                "{read} is refused before it is decoded: {:?}",
+                refused.err()
+            );
+        }
 
         Ok(())
     }
