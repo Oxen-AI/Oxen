@@ -2497,14 +2497,16 @@ mod tests {
             forget_source(&committer, &changed)?;
             assert!(is_indexed(&rebased, &changed)?);
 
-            // The branch changes one data frame.
+            // The branch adds a column to one data frame.
             let writer = named("writer").await?;
             let edited = writer.dir().join(&changed);
-            let mut content = util::fs::read_from_path(repo.path.join(&changed))?;
-            if !content.ends_with('\n') {
-                content.push('\n');
+            let content = util::fs::read_from_path(repo.path.join(&changed))?;
+            let mut lines = content.lines().filter(|line| !line.is_empty());
+            let header = lines.next().expect("the fixture data frame has a header");
+            let mut content = format!("{header},added_on_branch\n");
+            for line in lines {
+                content.push_str(&format!("{line},x\n"));
             }
-            content.push_str("train/added.jpg,cat,1,2,3,4\n");
             util::fs::write_to_path(&edited, &content)?;
             workspaces::files::add(&writer, &edited).await?;
             let head = workspaces::commit(&writer, &body("Editing a data frame"), DEFAULT_BRANCH_NAME)
@@ -2531,6 +2533,17 @@ mod tests {
                     Err(OxenError::WorkspaceStaleStagedIndex(_))
                 ),
                 "an edit to an index of the file before the rebase should be refused"
+            );
+            let schema = columns::add_column_metadata(
+                &repo,
+                &recorded,
+                changed.clone(),
+                "added_on_branch".to_string(),
+                &json!({"note": "added on the branch"}),
+            )?;
+            assert!(
+                schema.fields.iter().any(|field| field.name == "added_on_branch"),
+                "column metadata should be set against the file at the path, not the old index"
             );
 
             let added = committer.dir().join("added.txt");

@@ -10,7 +10,7 @@ use crate::core::db::data_frames::df_db::{with_db_closed, with_df_db_manager};
 use crate::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
 use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::workspaces::files::current_committed_file;
-use crate::repositories::workspaces::data_frames::duckdb_path_in_dir;
+use crate::repositories::workspaces::data_frames::{IndexStatus, duckdb_path_in_dir, index_status};
 use crate::repositories::workspaces::{
     list_dirs as list_workspace_dirs, read_config as read_workspace_config,
 };
@@ -114,14 +114,17 @@ where
     Ok(m.tabular.schema)
 }
 
-/// Schema of the workspace's staged DuckDB table, or `None` if the data frame
-/// was never indexed. A db file without the staged table also yields `None`:
-/// its empty schema would wipe the committed metadata.
+/// Schema of the workspace's staged DuckDB table, or `None` if the data frame was never indexed or
+/// its table was built from another file, whose columns are that file's. A db file without the
+/// staged table also yields `None`: its empty schema would wipe the committed metadata.
 fn staged_table_schema(workspace: &Workspace, path: &Path) -> Result<Option<Schema>, OxenError> {
-    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
-    if !db_path.exists() {
+    if matches!(
+        index_status(workspace, path)?,
+        IndexStatus::Missing | IndexStatus::OtherFile
+    ) {
         return Ok(None);
     }
+    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
     let table_schema = with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| {
             if !df_db::table_exists(conn, TABLE_NAME)? {
