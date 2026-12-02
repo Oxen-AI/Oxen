@@ -233,16 +233,14 @@ pub(crate) fn retire_indexes(
     workspace: &Workspace,
     changed: &HashSet<PathBuf>,
 ) -> Result<(), OxenError> {
-    if changed.is_empty() {
-        return Ok(());
-    }
-    let staged_db_manager = core::staged::get_staged_db_manager(&workspace.workspace_repo)?;
     for path in changed {
         let db_path = duckdb_path(workspace, path);
-        if !db_path.exists()
-            || staged_db_manager.read_from_staged_db(path)?.is_some()
-            || !is_retirable(&sources_at(&db_path, false)?.0)
-        {
+        if !db_path.exists() {
+            continue;
+        }
+        let staged = core::staged::get_staged_db_manager(&workspace.workspace_repo)?
+            .read_from_staged_db(path)?;
+        if staged.is_some() || !is_retirable(&sources_at(&db_path, false)?.0) {
             continue;
         }
         drop_staged_table(workspace, path)?;
