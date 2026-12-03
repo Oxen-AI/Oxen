@@ -88,6 +88,7 @@ libduckdb-sys = { version = "=1.10506.1" }
 # `path` is used for local builds; `version` is used by `cargo publish` so oxen-cli and oxen-server
 # resolve liboxen from crates.io when published.
 liboxen = { path = "crates/liboxen", version = "=0.70.0" }
+lmdb-master-sys = "0.2.6"
 lofty = "0.25"
 log = "0.4.33"
 lru = "0.18"
