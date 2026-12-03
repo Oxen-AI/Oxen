@@ -122,7 +122,10 @@ pub fn list_directory_with_depth(
 
     let _perf_sort = crate::perf_guard!("core::entries::sort_children");
     let children = sorted_children(repo, &dir, sort_opts, &mut found_commits)?;
-    log::debug!("list_directory got {} children", children.len());
+    tracing::debug!(
+        oxen.entry_count = children.len(),
+        "Sorted a directory's children for listing"
+    );
     drop(_perf_sort);
 
     let _perf_paginate = crate::perf_guard!("core::entries::paginate_entries");
@@ -180,7 +183,10 @@ pub fn get_meta_entry(
     log::debug!("get_meta_entry node: {node:?}");
 
     if let Some(node) = node {
-        log::debug!("get_meta_entry dir path found: {path:?}");
+        tracing::debug!(
+            oxen.file_path = %path.display(),
+            "Found a directory for a metadata entry"
+        );
         dir_node_to_metadata_entry(
             repo,
             &node.dir()?,
@@ -189,12 +195,18 @@ pub fn get_meta_entry(
             false,
         )
     } else {
-        log::debug!("get_meta_entry file path: {path:?}");
+        tracing::debug!(
+            oxen.file_path = %path.display(),
+            "Looking up a file for a metadata entry"
+        );
         let file_node = get_file(repo, &commit, path)?;
         if let Some(file_node) = file_node {
             file_node_to_metadata_entry(repo, &file_node, parsed_resource, &mut HashMap::new())
         } else {
-            log::debug!("get_meta_entry path not found: {path:?}");
+            tracing::debug!(
+                oxen.file_path = %path.display(),
+                "Found no entry for a metadata lookup"
+            );
             Err(OxenError::resource_not_found(path.to_string_lossy()))
         }
     }
