@@ -32,8 +32,9 @@ const CONTINUATION_MARKER: [u8; 4] = [0xff; 4];
 /// The rows the Arrow IPC file `reader` holds. Fails with `OxenError::MalformedArrowFile` when a
 /// record batch lies outside the file or a buffer outside its batch's body, a length is negative,
 /// a column runs past its batch, the rows pass polars' limit or disagree with polars' row counts,
-/// a compressed buffer a read decompresses is empty, or the compressed buffers decompress to more
-/// than 32 times the file's size and more than 1 GiB.
+/// a compressed buffer a read decompresses is empty, a compressed offsets buffer decompresses to
+/// less than one offset, or the compressed buffers decompress to more than 32 times the file's
+/// size and more than 1 GiB.
 pub(super) fn rows(reader: impl Read + Seek) -> Result<usize, OxenError> {
     let mut reader = BufReader::new(reader);
     let file_len = reader.seek(SeekFrom::End(0))?;
@@ -235,6 +236,9 @@ enum BufferUse {
     Bitmap(u64),
     /// As values of a fixed width, decompressed to at most this many bytes.
     Fixed(u64),
+    /// As the offsets of this many rows, each `width` bytes, decompressed to at most one more
+    /// offset than the rows. A read takes the last offset, so it needs at least one.
+    Offsets { rows: u64, width: u64 },
     /// As variable-length values, decompressed to whatever length the buffer declares.
     Variable,
 }
@@ -323,12 +327,18 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
             }
             PhysicalType::Binary | PhysicalType::Utf8 => {
                 self.buffer(validity)?;
-                self.buffer(BufferUse::Fixed(len.saturating_add(1).saturating_mul(4)))?;
+                self.buffer(BufferUse::Offsets {
+                    rows: len,
+                    width: 4,
+                })?;
                 self.buffer(BufferUse::Variable)?;
             }
             PhysicalType::LargeBinary | PhysicalType::LargeUtf8 => {
                 self.buffer(validity)?;
-                self.buffer(BufferUse::Fixed(len.saturating_add(1).saturating_mul(8)))?;
+                self.buffer(BufferUse::Offsets {
+                    rows: len,
+                    width: 8,
+                })?;
                 self.buffer(BufferUse::Variable)?;
             }
             PhysicalType::FixedSizeBinary => {
@@ -341,12 +351,18 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
             }
             PhysicalType::List | PhysicalType::Map => {
                 self.buffer(validity)?;
-                self.buffer(BufferUse::Fixed(len.saturating_add(1).saturating_mul(4)))?;
+                self.buffer(BufferUse::Offsets {
+                    rows: len,
+                    width: 4,
+                })?;
                 self.children(dtype)?;
             }
             PhysicalType::LargeList => {
                 self.buffer(validity)?;
-                self.buffer(BufferUse::Fixed(len.saturating_add(1).saturating_mul(8)))?;
+                self.buffer(BufferUse::Offsets {
+                    rows: len,
+                    width: 8,
+                })?;
                 self.children(dtype)?;
             }
             PhysicalType::FixedSizeList | PhysicalType::Struct => {
@@ -402,6 +418,12 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
         };
         let decompressed = match read {
             BufferUse::Fixed(most) => decompressed.min(most),
+            BufferUse::Offsets { width, .. } if decompressed < width => {
+                return Err(malformed("a compressed offsets buffer holds no offset"));
+            }
+            BufferUse::Offsets { rows, width } => {
+                decompressed.min(rows.saturating_add(1).saturating_mul(width))
+            }
             _ => decompressed,
         };
         self.decompressed = self.decompressed.saturating_add(decompressed);
@@ -410,7 +432,8 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
 
     /// The length the compressed buffer at `offset` declares it decompresses to.
     fn declared_len(&mut self, offset: u64, len: u64) -> Result<u64, OxenError> {
-        // A compressed buffer opens with its decompressed length, or -1 when stored as is.
+        // A compressed buffer opens with its decompressed length, or -1 when the rest is stored
+        // as is.
         if len < 8 {
             return Err(malformed(
                 "a compressed buffer is too short to hold its length",
@@ -421,7 +444,7 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
         let mut declared = [0u8; 8];
         self.reader.read_exact(&mut declared)?;
         match i64::from_le_bytes(declared) {
-            -1 => Ok(0),
+            -1 => Ok(len - 8),
             declared => non_negative(declared, "decompressed buffer length"),
         }
     }
@@ -632,6 +655,32 @@ pub(super) mod tests {
             refused(empty),
             "an empty compressed buffer a read decompresses"
         );
+
+        // A read takes the last of a string column's offsets, which the oldest format keeps in
+        // their own buffer, after the column's validity.
+        let mut one_string = mixed.select(["s"]).expect("the column selects").slice(0, 1);
+        let mut one_large = Vec::new();
+        IpcWriter::new(&mut one_large)
+            .with_compression(Some(IpcCompression::LZ4))
+            .with_compat_level(CompatLevel::oldest())
+            .finish(&mut one_string)
+            .expect("the data frame writes as Arrow IPC");
+        assert_eq!(rows_of(&one_large), 1, "a compressed file of offsets reads");
+        let (start, len) = first_batch_buffer(&one_large, 1);
+        let mut no_offset = one_large.clone();
+        no_offset[start..start + 8].copy_from_slice(&0i64.to_le_bytes());
+        assert!(refused(no_offset), "offsets decompressing to nothing");
+        // A compressed buffer may hold its bytes as is behind a length of -1. The column's two
+        // offsets take 16 bytes, fewer than compressing them took.
+        let as_is = [-1i64, 0, text.len() as i64].map(i64::to_le_bytes).concat();
+        assert!(
+            len >= as_is.len() as i64,
+            "the compressed offsets buffer has room for the offsets as is"
+        );
+        let (mut stored, count) = patched(&one_large, 4096, len, as_is.len() as i64);
+        assert_eq!(count, 1, "the offsets buffer's length");
+        stored[start..start + as_is.len()].copy_from_slice(&as_is);
+        assert_eq!(rows_of(&stored), 1, "offsets stored as is");
 
         assert!(refused(b"ARROW1".to_vec()), "a file too short for a footer");
     }
