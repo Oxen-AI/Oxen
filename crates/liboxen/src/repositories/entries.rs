@@ -518,7 +518,11 @@ mod tests {
             // A newer commit makes date order differ from name order for dir_050 and file_7.txt.
             test::modify_txt_file(repo.path.join("dir_050").join("data_0.txt"), "changed")?;
             test::modify_txt_file(repo.path.join("file_7.txt"), "changed")?;
-            repositories::add(&repo, &repo.path).await?;
+            repositories::add_all(
+                &repo,
+                vec![repo.path.join("dir_050"), repo.path.join("file_7.txt")],
+            )
+            .await?;
             let newer = repositories::commit(&repo, "Changing one directory and one file")?;
             for (sort_by, last_dir, last_file) in [
                 (SortBy::Name, "dir_100", "file_9.txt"),
@@ -546,8 +550,8 @@ mod tests {
                     };
                     let case = format!("{sort_by}, reverse {reverse}");
                     let whole = page(1, total)?;
-                    let paged = (1..=15)
-                        .map(|page_num| page(page_num, 10))
+                    let paged = (1..=total.div_ceil(50))
+                        .map(|page_num| page(page_num, 50))
                         .collect::<Result<Vec<_>, _>>()?
                         .concat();
                     assert_eq!(
