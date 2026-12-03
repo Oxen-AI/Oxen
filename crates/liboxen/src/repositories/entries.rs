@@ -318,7 +318,6 @@ mod tests {
     use crate::util;
     use crate::util::fs;
     use crate::util::fs::rcount_files_in_dir;
-    use crate::view::entries::EMetadataEntry;
 
     use super::{
         count_for_commit, get_directory, get_directory_async, get_meta_entry, get_meta_entry_async,
@@ -533,8 +532,8 @@ mod tests {
                         sort_by: sort_by.clone(),
                         reverse,
                     };
-                    let page = |page_num, page_size| -> Result<Vec<EMetadataEntry>, OxenError> {
-                        Ok(list_directory_w_workspace_depth(
+                    let page = |page_num, page_size| {
+                        list_directory_w_workspace_depth(
                             &repo,
                             Path::new(""),
                             &newer.id,
@@ -545,8 +544,8 @@ mod tests {
                             },
                             &sort_opts,
                             0,
-                        )?
-                        .entries)
+                        )
+                        .map(|listing| listing.entries)
                     };
                     let case = format!("{sort_by}, reverse {reverse}");
                     let whole = page(1, total)?;
