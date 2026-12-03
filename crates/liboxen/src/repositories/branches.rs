@@ -164,13 +164,16 @@ pub async fn update_async(
     commit_id: &str,
     expected_commit_id: Option<&str>,
 ) -> Result<Branch, OxenError> {
-    // Moving a branch onto the head it is expected at only checks that it is still there, which
-    // needs neither the lock nor a write.
+    // Moving a branch onto the head it is expected at only checks that the commit exists and the
+    // branch is still there, which needs neither the lock nor a write.
     if let Some(expected) = expected_commit_id
         && expected == commit_id
     {
         let (repo, name, expected) = (repo.clone(), name.to_string(), expected.to_string());
         return tasks::spawn_blocking(move || {
+            if !repositories::commits::commit_id_exists(&repo, &expected)? {
+                return Err(OxenError::commit_id_does_not_exist(&expected));
+            }
             let actual =
                 with_ref_manager(&repo, |manager| manager.get_commit_id_for_branch(&name))?;
             if actual.as_deref() != Some(expected.as_str()) {
@@ -676,6 +679,18 @@ mod tests {
             let result =
                 repositories::branches::update(&repo, "test-branch", "nonexistent_commit_id");
             assert!(result.is_err(), "a branch cannot move to a missing commit");
+
+            // A branch already at a missing commit is refused even when the update would not
+            // move it.
+            let missing = "0123456789abcdef0123456789abcdef";
+            with_ref_manager(&repo, |manager| manager.create_branch("dangling", missing))?;
+            let result =
+                repositories::branches::update_async(&repo, "dangling", missing, Some(missing))
+                    .await;
+            assert!(
+                result.is_err_and(|err| err.to_string().contains("Could not find commit")),
+                "a no-op update must still refuse a missing commit"
+            );
 
             // Force update a branch that doesn't exist yet
             let branch = repositories::branches::update(&repo, "new-branch", &commit_1.id)?;
