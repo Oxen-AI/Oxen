@@ -603,8 +603,7 @@ pub trait VersionStore: Debug + Send + Sync + 'static {
     async fn version_exists(&self, hash: &str) -> Result<bool, OxenError>;
 
     /// Returns the subset of `hashes` whose blobs are absent from this store, each hash once however
-    /// often `hashes` repeats it. Used by bulk endpoints that need to fail fast on missing content
-    /// before committing to a streaming response.
+    /// often `hashes` repeats it.
     ///
     /// The default implementation probes each hash with `version_exists` in parallel,
     /// bounded by `MAX_CONCURRENT_VERSION_PROBES`. Backends with cheaper batch-existence

@@ -87,7 +87,8 @@ pub async fn download_zip(req: HttpRequest) -> Result<HttpResponse, OxenHttpErro
         total_bytes
     );
 
-    let response = controllers::versions::stream_versions_zip(&repo, files_with_hash).await?;
-
-    Ok(response)
+    Ok(controllers::versions::stream_versions_zip(
+        &repo,
+        files_with_hash,
+    ))
 }

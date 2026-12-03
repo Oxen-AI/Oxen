@@ -12,8 +12,8 @@ use crate::tasks;
 use actix_multipart::Multipart;
 use actix_web::{HttpRequest, HttpResponse, web};
 use async_compression::tokio::write::GzipEncoder;
-use async_zip::Compression;
 use async_zip::base::write::ZipFileWriter;
+use async_zip::{Compression, ZipEntryBuilder};
 use bytes::{Bytes, BytesMut};
 use flate2::read::GzDecoder;
 use futures_util::{Stream, StreamExt, TryStreamExt as _, stream};
@@ -27,15 +27,14 @@ use liboxen::util;
 use liboxen::view::versions::{CleanCorruptedVersionsResponse, VersionFile, VersionFileResponse};
 use liboxen::view::{ErrorFileInfo, ErrorFilesResponse, FileWithHash, StatusMessage};
 use std::io;
+use std::io::Cursor;
 use std::io::Read as StdRead;
-use std::io::{Cursor, ErrorKind};
 use std::sync::Arc;
 use tokio::io::{AsyncWriteExt, DuplexStream};
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinSet};
 use tokio_tar::Builder;
-use tokio_util::compat::FuturesAsyncWriteCompatExt;
-use tokio_util::compat::TokioAsyncWriteCompatExt;
+use tokio_util::compat::{Compat, FuturesAsyncWriteCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::either::Either;
 use tokio_util::io::{ReaderStream, StreamReader};
 use tokio_util::task::AbortOnDropHandle;
@@ -43,34 +42,29 @@ use utoipa::ToSchema;
 
 const DOWNLOAD_BUFFER_SIZE: usize = 2 * 1024 * 1024;
 
-/// The response body for a streamed archive, carrying any failure the writer task reported on
-/// `error_rx`. A failure reported after the final chunk still reaches the caller, so a truncated
-/// archive is never delivered as a complete one.
+/// The response body for a streamed archive. It ends cleanly only once `written` reports that the
+/// writer task succeeded, so a truncated archive is never delivered as a complete one.
 fn archive_body_stream(
     reader: DuplexStream,
-    error_rx: UnboundedReceiver<OxenError>,
+    written: oneshot::Receiver<Result<(), OxenError>>,
 ) -> impl Stream<Item = Result<Bytes, OxenHttpError>> {
     stream::unfold(
-        (ReaderStream::new(reader), error_rx),
-        |(mut reader_stream, mut error_rx)| async move {
-            let chunk = reader_stream.next().await;
-            // Checked before the chunk is unwrapped, so end-of-body is still a chance to report.
-            if let Ok(err) = error_rx.try_recv() {
-                log::error!("Stream error: {err}");
-                return Some((Err(OxenHttpError::from(err)), (reader_stream, error_rx)));
+        Some((ReaderStream::new(reader), written)),
+        |state| async move {
+            let (mut reader_stream, written) = state?;
+            match reader_stream.next().await {
+                Some(Ok(chunk)) => Some((Ok(chunk), Some((reader_stream, written)))),
+                Some(Err(e)) => Some((Err(OxenHttpError::from(e)), None)),
+                None => match written.await {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some((Err(OxenHttpError::from(e)), None)),
+                    Err(_) => {
+                        let stopped = OxenError::internal_error("The archive writer stopped early");
+                        Some((Err(OxenHttpError::from(stopped)), None))
+                    }
+                },
             }
-            let item = chunk?.map_err(OxenHttpError::from);
-            Some((item, (reader_stream, error_rx)))
         },
-    )
-}
-
-/// Whether a write to a streaming response body failed because the client stopped reading it. Such
-/// a failure means the response stream is gone, and with it the channel errors are reported on.
-fn is_client_disconnect(err: &io::Error) -> bool {
-    matches!(
-        err.kind(),
-        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
     )
 }
 
@@ -269,7 +263,7 @@ pub async fn batch_download(
 
     log::debug!("Got {} file hashes", file_hashes.len());
 
-    stream_versions_tar_gz(&repo, file_hashes).await
+    Ok(stream_archive::<TarGzArchive>(&repo, file_hashes))
 }
 
 /// How many files an archive (a batch download's tarball or a directory export's zip) fetches at
@@ -326,9 +320,8 @@ async fn fetch_version(
 /// file in order, up to [`ARCHIVE_FETCHES_IN_FLIGHT`] ahead of the one the caller is writing. Each
 /// fetch runs in a task of its own, so the files after the one being written keep arriving while
 /// it is written, and dropping the stream aborts the fetches still running. A failed fetch's error
-/// is an [`OxenError::VersionFetchFailed`] naming its hash: by then the archive's 200 has gone out,
-/// so the error at the end of its body is the only way the client, and logs upstream, can tell
-/// which version file could not be served.
+/// is an [`OxenError::VersionFetchFailed`] naming its hash for the server's log, since by then the
+/// archive's 200 has gone out and the client sees only a body cut short.
 fn fetch_versions_ahead<T: Send + 'static>(
     version_store: Arc<dyn VersionStore>,
     items: Vec<T>,
@@ -357,235 +350,183 @@ fn fetch_versions_ahead<T: Send + 'static>(
         .buffered(ARCHIVE_FETCHES_IN_FLIGHT)
 }
 
-pub async fn stream_versions_tar_gz(
-    repo: &LocalRepository,
-    file_hashes: Vec<String>,
-) -> Result<HttpResponse, OxenHttpError> {
-    let version_store = repo.version_store();
+/// An archive format the version files are written into, one entry per file.
+trait ArchiveWriter: Send + Sized + 'static {
+    /// What each entry is written for.
+    type Item: Send + 'static;
 
-    // Pre-flight existence check before sending response headers. Once we commit to a
-    // 200 streaming response, a missing blob mid-stream truncates the connection and
-    // upstream proxies surface that as a 502 — masking the real cause and triggering
-    // client retries. Verifying every hash up front lets us return a structured 404
-    // listing the missing hashes so the client can fail fast.
-    let missing = version_store.find_missing_versions(&file_hashes).await?;
-    if !missing.is_empty() {
-        log::warn!(
-            "batch_download: {} of {} requested version blob(s) missing on server",
-            missing.len(),
-            file_hashes.len()
-        );
-        return Err(OxenHttpError::InternalOxenError(
-            OxenError::VersionsMissingOnServer { hashes: missing },
-        ));
-    }
+    /// The response's `Content-Type`.
+    const CONTENT_TYPE: &str;
 
-    let (writer, reader) = tokio::io::duplex(DOWNLOAD_BUFFER_SIZE);
+    /// An archive written into `writer`.
+    fn new(writer: DuplexStream) -> Self;
 
-    let (error_tx, error_rx) = tokio::sync::mpsc::unbounded_channel();
+    /// The hash of `item`'s version file.
+    fn file_hash(item: &Self::Item) -> String;
 
-    let writer_task = async move {
-        let enc = GzipEncoder::new(writer);
-        let mut tar = Builder::new(enc);
+    /// Write `fetched` as `item`'s entry.
+    fn append(
+        &mut self,
+        item: &Self::Item,
+        fetched: FetchedVersion,
+    ) -> impl Future<Output = Result<(), OxenError>> + Send;
 
-        let mut fetches = fetch_versions_ahead(version_store, file_hashes, String::clone);
-
-        let mut had_error = false;
-        let mut client_gone = false;
-        while let Some((file_hash, fetched)) = fetches.next().await {
-            let fetched = match fetched {
-                Ok(fetched) => fetched,
-                Err(e) => {
-                    tracing::error!(oxen.file_hash = %file_hash, exception.message = %e, "Failed to get version");
-                    error_tx.send(e).ok();
-                    had_error = true;
-                    break;
-                }
-            };
-
-            let mut header = tokio_tar::Header::new_gnu();
-            header.set_size(fetched.size());
-            if let Err(e) = header.set_path(&file_hash) {
-                tracing::error!(oxen.file_hash = %file_hash, exception.message = %e, "Failed to set tar path for version");
-                error_tx
-                    .send(OxenError::basic_str(format!(
-                        "Failed to set path for {file_hash}: {e}"
-                    )))
-                    .ok();
-                had_error = true;
-                break;
-            }
-            header.set_mode(0o644);
-            header.set_uid(0);
-            header.set_gid(0);
-            header.set_cksum();
-
-            let appended = tar.append(&header, fetched.into_reader()).await;
-            if let Err(e) = appended {
-                if is_client_disconnect(&e) {
-                    log::debug!("Client stopped reading at version {file_hash}");
-                    client_gone = true;
-                } else {
-                    tracing::error!(oxen.file_hash = %file_hash, exception.message = %e, "Failed to append version to tar");
-                    error_tx.send(OxenError::IO(e)).ok();
-                    had_error = true;
-                }
-                break;
-            }
-            log::debug!("Successfully appended data to tarball for hash: {file_hash}");
-        }
-        // Stop the fetches still running before finishing the archive.
-        drop(fetches);
-
-        // Finishing the tar and the encoder writes the trailing bytes of the response body, which
-        // a client that has stopped reading cannot receive.
-        if !client_gone && let Err(e) = tar.finish().await {
-            if is_client_disconnect(&e) {
-                log::debug!("Client stopped reading before the tarball was finished");
-                client_gone = true;
-            } else {
-                log::error!("Failed to finish tar: {e}");
-                error_tx.send(OxenError::IO(e)).ok();
-                had_error = true;
-            }
-        }
-
-        if !client_gone {
-            match tar.into_inner().await {
-                Ok(mut enc) => {
-                    if let Err(e) = enc.shutdown().await {
-                        if is_client_disconnect(&e) {
-                            log::debug!("Client stopped reading before the encoder was flushed");
-                            client_gone = true;
-                        } else {
-                            log::error!("Failed to shutdown gzip encoder: {e}");
-                            error_tx.send(OxenError::IO(e)).ok();
-                            had_error = true;
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::error!("Failed to get encoder: {e}");
-                    error_tx.send(OxenError::IO(e)).ok();
-                    had_error = true;
-                }
-            };
-        }
-
-        if had_error {
-            log::warn!("Stream closed due to earlier error");
-        } else if !client_gone {
-            log::info!("Streaming completed successfully");
-        }
-    };
-
-    // The body streams after the handler returns, outside the request hub.
-    tasks::spawn(writer_task);
-
-    let stream = archive_body_stream(reader, error_rx);
-
-    Ok(HttpResponse::Ok()
-        .content_type("application/gzip")
-        .streaming(stream))
+    /// Write the archive's trailing bytes.
+    fn finish(self) -> impl Future<Output = Result<(), OxenError>> + Send;
 }
 
-pub async fn stream_versions_zip(
-    repo: &LocalRepository,
-    files: Vec<FileWithHash>,
-) -> Result<HttpResponse, OxenHttpError> {
-    let version_store = repo.version_store();
-    let (writer, reader) = tokio::io::duplex(DOWNLOAD_BUFFER_SIZE);
+/// A batch download's gzipped tarball, with each file's entry named by its hash.
+struct TarGzArchive(Builder<GzipEncoder<DuplexStream>>);
 
-    let (error_tx, error_rx) = tokio::sync::mpsc::unbounded_channel();
+impl ArchiveWriter for TarGzArchive {
+    type Item = String;
 
-    let writer_task = async move {
-        let compat_writer = writer.compat_write();
-        let mut zip_writer = ZipFileWriter::new(compat_writer);
-        let mut had_error = false;
+    const CONTENT_TYPE: &str = "application/gzip";
 
-        let mut fetches = fetch_versions_ahead(version_store, files, |file| file.hash.clone());
-        while let Some((file, fetched)) = fetches.next().await {
-            let Some(path) = file.path.to_str() else {
-                tracing::error!(oxen.file_path = %file.path.display(), "A directory export's path is not valid UTF-8");
-                error_tx
-                    .send(OxenError::basic_str("Invalid UTF-8 in path"))
-                    .ok();
-                had_error = true;
-                break;
-            };
-            let hash = file.hash;
+    fn new(writer: DuplexStream) -> Self {
+        TarGzArchive(Builder::new_non_terminated(GzipEncoder::new(writer)))
+    }
 
-            let fetched = match fetched {
-                Ok(fetched) => fetched,
-                Err(e) => {
-                    tracing::error!(oxen.file_hash = %hash, exception.message = %e, "Could not fetch a version file for a directory export");
-                    error_tx.send(e).ok();
-                    had_error = true;
-                    break;
-                }
-            };
+    fn file_hash(file_hash: &String) -> String {
+        file_hash.clone()
+    }
 
-            let zip_entry = async_zip::ZipEntryBuilder::new(path.into(), Compression::Deflate)
-                .uncompressed_size(fetched.size())
-                .unix_permissions(0o644)
-                .build();
-            let entry_writer = match zip_writer.write_entry_stream(zip_entry).await {
-                Ok(writer) => writer,
-                Err(e) => {
-                    tracing::error!(oxen.file_hash = %hash, exception.message = %e, "Could not start a zip entry for a version file");
-                    error_tx.send(OxenError::IO(std::io::Error::other(e))).ok();
-                    had_error = true;
-                    break;
-                }
-            };
+    async fn append(
+        &mut self,
+        file_hash: &String,
+        fetched: FetchedVersion,
+    ) -> Result<(), OxenError> {
+        let mut header = tokio_tar::Header::new_gnu();
+        header.set_size(fetched.size());
+        header.set_path(file_hash)?;
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_cksum();
+        self.0.append(&header, fetched.into_reader()).await?;
+        Ok(())
+    }
 
-            let mut compat_writer = entry_writer.compat_write();
-            if let Err(e) =
-                tokio::io::copy_buf(&mut fetched.into_reader(), &mut compat_writer).await
-            {
-                tracing::error!(oxen.file_hash = %hash, exception.message = %e, "Could not write a version file into its zip entry");
-                error_tx.send(OxenError::IO(std::io::Error::other(e))).ok();
-                had_error = true;
-                break;
-            }
+    async fn finish(self) -> Result<(), OxenError> {
+        self.0.into_inner().await?.shutdown().await?;
+        Ok(())
+    }
+}
 
-            let entry_writer = compat_writer.into_inner();
-            if let Err(e) = entry_writer.close().await {
-                tracing::error!(oxen.file_hash = %hash, exception.message = %e, "Could not close a version file's zip entry");
-                error_tx.send(OxenError::IO(std::io::Error::other(e))).ok();
-                had_error = true;
-                break;
-            }
+/// A directory export's zip, with each file's entry at its path in the directory.
+struct ZipArchive(ZipFileWriter<Compat<DuplexStream>>);
 
-            tracing::debug!(oxen.file_hash = %hash, "Wrote a version file into the directory export's zip");
+impl ArchiveWriter for ZipArchive {
+    type Item = FileWithHash;
+
+    const CONTENT_TYPE: &str = "application/zip";
+
+    fn new(writer: DuplexStream) -> Self {
+        ZipArchive(ZipFileWriter::new(writer.compat_write()))
+    }
+
+    fn file_hash(file: &FileWithHash) -> String {
+        file.hash.clone()
+    }
+
+    async fn append(
+        &mut self,
+        file: &FileWithHash,
+        fetched: FetchedVersion,
+    ) -> Result<(), OxenError> {
+        let path = file.path.to_str().ok_or_else(|| {
+            OxenError::internal_error(format!(
+                "A directory export's path is not valid UTF-8: {}",
+                file.path.display()
+            ))
+        })?;
+        let entry = ZipEntryBuilder::new(path.into(), Compression::Deflate)
+            .uncompressed_size(fetched.size())
+            .unix_permissions(0o644)
+            .build();
+        let mut entry_writer = self
+            .0
+            .write_entry_stream(entry)
+            .await
+            .map_err(io::Error::other)?
+            .compat_write();
+        tokio::io::copy_buf(&mut fetched.into_reader(), &mut entry_writer).await?;
+        entry_writer
+            .into_inner()
+            .close()
+            .await
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+
+    async fn finish(self) -> Result<(), OxenError> {
+        self.0.close().await.map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// Write the version file of each of `items` into `archive` in order, and send how it ended on
+/// `written`. A result the response body is no longer there to receive means its client stopped
+/// reading, so the archive ends with nothing reported.
+async fn write_archive<W: ArchiveWriter>(
+    version_store: Arc<dyn VersionStore>,
+    items: Vec<W::Item>,
+    mut archive: W,
+    written: oneshot::Sender<Result<(), OxenError>>,
+) {
+    let mut file_hash = None;
+    let appended = async {
+        let mut fetches = fetch_versions_ahead(version_store, items, W::file_hash);
+        while let Some((item, fetched)) = fetches.next().await {
+            file_hash = Some(W::file_hash(&item));
+            archive.append(&item, fetched?).await?;
         }
-        // Stop the fetches still running before finishing the archive.
-        drop(fetches);
-
-        if let Err(e) = zip_writer.close().await {
-            log::error!("Failed to finish zip file: {e}");
-            error_tx.send(OxenError::IO(std::io::Error::other(e))).ok();
-            had_error = true;
-        } else {
-            log::info!("Successfully finished zip file");
+        Ok(())
+    }
+    .await;
+    let result = match appended {
+        Ok(()) => {
+            file_hash = None;
+            archive.finish().await
         }
-
-        // zip.close() typically handles the shutdown, but we check inner writer if needed
-        if !had_error {
-            log::info!("Streaming completed successfully");
-        } else {
-            log::warn!("Stream closed due to earlier error");
-        }
+        Err(e) => Err(e),
     };
 
+    let message = result.as_ref().err().map(ToString::to_string);
+    let reported = written.send(result).is_ok();
+    match message {
+        None => log::info!("Streaming completed successfully"),
+        Some(message) if reported => {
+            tracing::error!(oxen.file_hash = file_hash.as_deref(), exception.message = %message, "Could not write an archive");
+        }
+        Some(message) => {
+            tracing::debug!(oxen.file_hash = file_hash.as_deref(), exception.message = %message, "Client stopped reading an archive");
+        }
+    }
+}
+
+/// A 200 whose body is a `W` archive holding the version file of each of `items`. A file that
+/// cannot be fetched fails the body partway through.
+fn stream_archive<W: ArchiveWriter>(repo: &LocalRepository, items: Vec<W::Item>) -> HttpResponse {
+    let (writer, reader) = tokio::io::duplex(DOWNLOAD_BUFFER_SIZE);
+    let (written_tx, written_rx) = oneshot::channel();
     // The body streams after the handler returns, outside the request hub.
-    tasks::spawn(writer_task);
+    tasks::spawn(write_archive(
+        repo.version_store(),
+        items,
+        W::new(writer),
+        written_tx,
+    ));
+    HttpResponse::Ok()
+        .content_type(W::CONTENT_TYPE)
+        .streaming(archive_body_stream(reader, written_rx))
+}
 
-    let stream = archive_body_stream(reader, error_rx);
-
-    Ok(HttpResponse::Ok()
-        .content_type("application/zip")
-        .streaming(stream))
+pub(crate) fn stream_versions_zip(
+    repo: &LocalRepository,
+    files: Vec<FileWithHash>,
+) -> HttpResponse {
+    stream_archive::<ZipArchive>(repo, files)
 }
 
 #[derive(ToSchema)]
@@ -755,7 +696,6 @@ fn store_task_result(
 
 #[cfg(test)]
 mod tests {
-    use super::is_client_disconnect;
     use crate::app_data::OxenAppData;
     use crate::controllers;
     use crate::services;
@@ -777,62 +717,51 @@ mod tests {
     use std::path::PathBuf;
 
     #[actix_web::test]
-    async fn test_a_writer_failure_after_the_last_chunk_still_reaches_the_caller() {
+    async fn test_an_archive_body_ends_cleanly_only_when_its_writer_succeeds() {
         use super::archive_body_stream;
         use futures_util::StreamExt;
         use tokio::io::AsyncWriteExt;
+        use tokio::sync::oneshot;
 
-        let (mut writer, reader) = tokio::io::duplex(64 * 1024);
-        let (error_tx, error_rx) = tokio::sync::mpsc::unbounded_channel();
+        let endings = [
+            ("a success", Some(Ok(()))),
+            (
+                "a failure found at the end",
+                Some(Err(OxenError::internal_error(
+                    "could not finish the archive",
+                ))),
+            ),
+            ("no report", None),
+        ];
+        for (ending, written) in endings {
+            let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+            let (written_tx, written_rx) = oneshot::channel();
+            let mut stream = Box::pin(archive_body_stream(reader, written_rx));
 
-        // A complete-looking body, then a failure the writer only discovers at the end.
-        writer.write_all(b"archive bytes").await.expect("write");
-        writer.flush().await.expect("flush");
-        let mut stream = Box::pin(archive_body_stream(reader, error_rx));
-
-        let first = stream.next().await.expect("a chunk");
-        assert_eq!(
-            first.expect("chunk is ok"),
-            Bytes::from_static(b"archive bytes")
-        );
-
-        error_tx
-            .send(OxenError::basic_str("could not finish the archive"))
-            .expect("queue the failure");
-        drop(writer);
-
-        let tail = stream.next().await.expect("the failure, not end of body");
-        assert!(
-            tail.is_err(),
-            "a failure reported after the last chunk must not end the body cleanly"
-        );
-    }
-
-    #[test]
-    fn test_a_client_that_stopped_reading_is_not_a_server_failure() {
-        use std::io::{Error, ErrorKind};
-
-        for kind in [
-            ErrorKind::BrokenPipe,
-            ErrorKind::ConnectionReset,
-            ErrorKind::ConnectionAborted,
-        ] {
-            assert!(
-                is_client_disconnect(&Error::new(kind, "disconnected")),
-                "{kind:?} means the client stopped reading"
+            // A complete-looking body, then the writer's report of how it ended.
+            writer.write_all(b"archive bytes").await.expect("write");
+            drop(writer);
+            let first = stream.next().await.expect("a chunk");
+            assert_eq!(
+                first.expect("chunk is ok"),
+                Bytes::from_static(b"archive bytes"),
+                "{ending}"
             );
-        }
+            let succeeded = matches!(written, Some(Ok(())));
+            match written {
+                Some(written) => written_tx.send(written).expect("report the ending"),
+                None => drop(written_tx),
+            }
 
-        for kind in [
-            ErrorKind::PermissionDenied,
-            ErrorKind::NotFound,
-            ErrorKind::OutOfMemory,
-            ErrorKind::UnexpectedEof,
-        ] {
-            assert!(
-                !is_client_disconnect(&Error::new(kind, "server side")),
-                "{kind:?} is a server-side failure worth reporting"
-            );
+            let tail = stream.next().await;
+            if succeeded {
+                assert!(tail.is_none(), "{ending} ends the body cleanly");
+            } else {
+                assert!(
+                    tail.is_some_and(|tail| tail.is_err()),
+                    "{ending} must not end the body cleanly"
+                );
+            }
         }
     }
 
@@ -1255,9 +1184,7 @@ mod tests {
                 hash: hash.clone(),
             })
             .collect();
-        let resp = controllers::versions::stream_versions_zip(&repo, export)
-            .await
-            .expect("the export starts");
+        let resp = controllers::versions::stream_versions_zip(&repo, export);
         assert_eq!(resp.status(), StatusCode::OK);
         let body = actix_http::body::to_bytes(resp.into_body()).await.unwrap();
         let mut zip =
@@ -1281,6 +1208,25 @@ mod tests {
             exported == expected,
             "the zip holds each file asked for, in order: got {:?}",
             exported.iter().map(|(path, _)| path).collect::<Vec<_>>()
+        );
+
+        // A file missing from the store fails the archive's body partway through.
+        let missing = "deadbeefdeadbeefdeadbeefdeadbeef";
+        let req = actix_web::test::TestRequest::post()
+            .uri(&format!(
+                "/oxen/{namespace}/{repo_name}/versions/batch-download"
+            ))
+            .app_data(OxenAppData::new(sync_dir.to_path_buf()))
+            .set_payload(test::gzip(
+                format!("{}\n{missing}", batch_hashes[0]).as_bytes(),
+                Compression::default(),
+            )?)
+            .to_request();
+        let resp = actix_web::test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            actix_http::body::to_bytes(resp.into_body()).await.is_err(),
+            "a batch download with a missing file must not end its body cleanly"
         );
 
         test::cleanup_repo_and_sync_dir(repo, &sync_dir)?;

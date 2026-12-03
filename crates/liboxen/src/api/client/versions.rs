@@ -310,9 +310,9 @@ pub async fn download_data_from_version_paths(
     while num_retries < total_retries {
         match try_download_data_from_version_paths(remote_repo, entries, local_repo).await {
             Ok(val) => return Ok(val),
-            // Short-circuit on errors that won't change on retry (auth failures, 4xx
-            // responses, server-confirmed missing blobs). Without this, a doomed pull
-            // pays the full exponential backoff before surfacing the diagnostic.
+            // Short-circuit on errors that won't change on retry (auth failures, 4xx responses).
+            // Without this, a doomed pull pays the full exponential backoff before surfacing the
+            // diagnostic.
             Err(err) if err.is_fatal_for_retry() => return Err(err),
             Err(err) => {
                 num_retries += 1;
@@ -571,8 +571,6 @@ fn jitter() -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use crate::api;
     use crate::error::OxenError;
     use crate::model::MerkleHash;
@@ -648,8 +646,8 @@ mod tests {
 
     #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
     #[tokio::test]
-    async fn test_upload_in_parts_and_bulk_download() -> Result<(), OxenError> {
-        test::run_remote_repo_test_bounding_box_csv_pushed(|local_repo, remote_repo| async move {
+    async fn test_upload_in_parts() -> Result<(), OxenError> {
+        test::run_empty_remote_repo_test(|_local_repo, remote_repo| async move {
             let path = test::test_30k_parquet();
             let hash = MerkleHash::new(u128_hash_file_contents(&path)?);
             api::client::versions::parallel_large_file_upload(
@@ -666,42 +664,6 @@ mod tests {
                 version.map(|version| version.size),
                 Some(path.metadata()?.len()),
                 "the server stores the whole file"
-            );
-
-            // Asked for a hash the server does not have, the bulk download's pre-flight check returns
-            // a structured 404 and the client's retry loop stops rather than backing off and retrying.
-            // A well-formed 32-char hex string that can't possibly exist on the server.
-            let bogus_hash = "deadbeefdeadbeefdeadbeefdeadbeef".to_string();
-            let entries = vec![(bogus_hash.clone(), PathBuf::from("does-not-exist.txt"))];
-
-            let result = api::client::versions::download_data_from_version_paths(
-                &remote_repo,
-                &entries,
-                &local_repo,
-            )
-            .await;
-
-            let err = result.expect_err("expected error for missing hash");
-            // The short-circuit returns the underlying fatal error directly — *not*
-            // DownloadBatchExhausted, which is only emitted after the retry loop runs
-            // out of attempts. Seeing DownloadBatchExhausted here would mean the loop
-            // retried on a 4xx and slept its way through backoff.
-            assert!(
-                !matches!(&err, OxenError::DownloadBatchExhausted { .. }),
-                "should have short-circuited on the 4xx instead of exhausting retries: {err:?}"
-            );
-            assert!(
-                err.is_fatal_for_retry(),
-                "missing-blob error should classify as fatal: {err:?}"
-            );
-
-            // The rendered error names the missing hash so the user can map it back to
-            // the broken blob. We assert on the surface message rather than the variant
-            // shape since the server's wire-format may evolve.
-            let rendered = err.to_string();
-            assert!(
-                rendered.contains(&bogus_hash),
-                "error should name the missing hash; got: {rendered}"
             );
 
             Ok(remote_repo)
