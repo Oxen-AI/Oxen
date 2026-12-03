@@ -133,7 +133,6 @@ pub fn list_directory_with_depth(
     let entries = child_entries(
         repo,
         &children,
-        directory,
         parsed_resource,
         &mut found_commits,
         sort_opts,
@@ -291,7 +290,6 @@ fn sorted_children<'a>(
 fn child_entries(
     repo: &LocalRepository,
     children: &[Child],
-    directory: &Path,
     parsed_resource: &ParsedResource,
     found_commits: &mut HashMap<MerkleHash, Option<Commit>>,
     sort_opts: &SortOpts,
@@ -309,7 +307,7 @@ fn child_entries(
                 if depth > 0 {
                     entry.children = nested_entries(
                         repo,
-                        &directory.join(dir.name()),
+                        &parsed_resource.path.join(dir.name()),
                         parsed_resource,
                         found_commits,
                         sort_opts,
@@ -344,15 +342,7 @@ fn nested_entries(
     resource.resource = parsed_resource.version.join(path);
 
     let children = sorted_children(repo, &dir, sort_opts, found_commits)?;
-    let entries = child_entries(
-        repo,
-        &children,
-        path,
-        &resource,
-        found_commits,
-        sort_opts,
-        depth,
-    )?;
+    let entries = child_entries(repo, &children, &resource, found_commits, sort_opts, depth)?;
     Ok((!entries.is_empty()).then_some(entries))
 }
 
