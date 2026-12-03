@@ -820,6 +820,14 @@ impl error::ResponseError for OxenHttpError {
                         });
                         HttpResponse::Conflict().json(error_json)
                     }
+                    OxenError::WorkspaceNotEditable(workspace_id) => {
+                        tracing::warn!(
+                            oxen.workspace_id = %workspace_id,
+                            "Refused to change a read-only workspace"
+                        );
+                        HttpResponse::BadRequest()
+                            .json(StatusMessageDescription::bad_request(error.to_string()))
+                    }
                     // The client's workspace is stale and must be re-indexed or
                     // unstaged first — a 409 so it isn't blindly auto-retried.
                     OxenError::WorkspaceStaleStagedIndex(desc) => {

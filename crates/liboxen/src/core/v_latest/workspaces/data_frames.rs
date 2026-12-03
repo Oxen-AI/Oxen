@@ -10,7 +10,7 @@ use crate::core::db::data_frames::df_db::{with_db_closed, with_df_db_manager};
 use crate::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
 use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::workspaces::files::current_committed_file;
-use crate::repositories::workspaces::data_frames::duckdb_path_in_dir;
+use crate::repositories::workspaces::data_frames::{IndexStatus, duckdb_path_in_dir, index_status};
 use crate::repositories::workspaces::{
     list_dirs as list_workspace_dirs, read_config as read_workspace_config,
 };
@@ -34,6 +34,26 @@ use tempfile::TempDir;
 pub mod columns;
 pub mod rows;
 pub mod schemas;
+
+/// The DuckDB path of the staged table of the data frame at `path`, for an edit made under the
+/// workspace's lock. Fails with `WorkspaceStaleStagedIndex` unless the table is the table of the
+/// file the workspace has at `path`: a table of another file, such as one a rebase or an upload
+/// moved the workspace past, would take the edit, and the next commit would write that file's rows
+/// over the one at the path.
+fn staged_table_for_edit(workspace: &Workspace, path: &Path) -> Result<PathBuf, OxenError> {
+    if !repositories::workspaces::data_frames::is_indexed(workspace, path)? {
+        return Err(OxenError::WorkspaceStaleStagedIndex(
+            format!(
+                "The data frame {path:?} is not indexed from the file the workspace has there \
+                 now. Index it again before editing it."
+            )
+            .into(),
+        ));
+    }
+    Ok(repositories::workspaces::data_frames::duckdb_path(
+        workspace, path,
+    ))
+}
 
 /// Stage an edit to a data frame's tabular schema, applying `mutate` to the
 /// schema on its staged file node. Returns the updated schema.
@@ -91,14 +111,17 @@ where
     Ok(m.tabular.schema)
 }
 
-/// Schema of the workspace's staged DuckDB table, or `None` if the data frame
-/// was never indexed. A db file without the staged table also yields `None`:
-/// its empty schema would wipe the committed metadata.
+/// Schema of the workspace's staged DuckDB table, or `None` if the data frame was never indexed or
+/// its table was built from another file, whose columns are that file's. A db file without the
+/// staged table also yields `None`: its empty schema would wipe the committed metadata.
 fn staged_table_schema(workspace: &Workspace, path: &Path) -> Result<Option<Schema>, OxenError> {
-    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
-    if !db_path.exists() {
+    if matches!(
+        index_status(workspace, path)?,
+        IndexStatus::Missing | IndexStatus::OtherFile
+    ) {
         return Ok(None);
     }
+    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
     let table_schema = with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| {
             if !df_db::table_exists(conn, TABLE_NAME)? {

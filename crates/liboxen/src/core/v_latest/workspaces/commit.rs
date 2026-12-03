@@ -204,6 +204,15 @@ async fn commit_inner(
         // commits that moved it since fails this commit rather than being discarded.
         let commit_id = commit.id.to_owned();
         let parent_id = commit.parent_ids.first().map(String::as_str);
+        // Retire the indexes a named workspace's base move leaves out of date before the branch
+        // moves, so a failure refuses the commit instead of failing it after it lands.
+        if workspace.name.is_some() {
+            let changed = repositories::workspaces::data_frames::files_changed_for_indexes(
+                &workspace,
+                parent_id.unwrap_or(&commit_id),
+            )?;
+            repositories::workspaces::data_frames::retire_indexes(&workspace, &changed)?;
+        }
         with_ref_manager(&workspace.base_repo, |manager| {
             manager.compare_and_swap_branch_commit_id(&branch_name, parent_id, &commit_id)
         })?;
@@ -225,8 +234,8 @@ async fn commit_inner(
 
         if workspace.name.is_some() {
             // Named workspaces aren't deleted on commit, instead we
-            // update the workspace config to point to the new commit
-            repositories::workspaces::update_commit_locked(
+            // update the workspace config to point to the new commit.
+            repositories::workspaces::write_commit_id_locked(
                 &workspace,
                 &commit_id,
                 &commit_guard.workspace,
@@ -249,6 +258,52 @@ async fn commit_inner(
         Ok(commit)
     })
     .await?
+}
+
+/// Moves `workspace`'s base commit to the head of the branch `branch_name` without committing,
+/// and returns the workspace as it stands afterwards. Everything staged stays staged, and a path
+/// the workspace has not staged matches the branch head.
+///
+/// Fails with `WorkspaceBehind`, leaving the base commit and the staged entries as they were, when
+/// the branch changed a staged path since the base commit, as a commit to the branch would. Fails
+/// with `BranchNotFound` rather than creating a missing branch, and with `WorkspaceNotEditable`
+/// for a workspace that holds a read-only index of its commit.
+///
+/// Takes the workspace's lock, so it never interleaves with an edit or a commit of the workspace.
+/// A branch that moves after the rebase read its head leaves the workspace behind again.
+pub async fn rebase(workspace: &Workspace, branch_name: &str) -> Result<Workspace, OxenError> {
+    let branch_name = branch_name.to_string();
+    repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
+        tasks::spawn_blocking(move || rebase_locked(&workspace, &branch_name, &guard)).await?
+    })
+    .await
+}
+
+/// The body of [`rebase`], for a caller that holds `workspace`'s lock and loaded `workspace` under
+/// it.
+fn rebase_locked(
+    workspace: &Workspace,
+    branch_name: &str,
+    guard: &WorkspaceGuard,
+) -> Result<Workspace, OxenError> {
+    // A read-only workspace is found by the commit it indexes, so it stays on that commit.
+    if !workspace.is_editable {
+        return Err(OxenError::WorkspaceNotEditable(workspace.id.clone()));
+    }
+    let branch = repositories::branches::get_by_name(&workspace.base_repo, branch_name)?;
+    if branch.commit_id == workspace.commit.id {
+        return Ok(workspace.clone());
+    }
+    let (dir_entries, _) = core::v_latest::status::read_staged_entries_with_staged_db_manager(
+        &workspace.workspace_repo,
+        &ProgressBar::hidden(),
+    )?;
+    if !list_conflicts(workspace, &dir_entries, &branch)?.is_empty() {
+        return Err(OxenError::WorkspaceBehind(Box::new(workspace.clone())));
+    }
+    repositories::workspaces::update_commit_locked(workspace, &branch.commit_id, guard)?;
+    repositories::workspaces::get_by_dir(&workspace.base_repo, workspace.dir())?
+        .ok_or_else(|| OxenError::WorkspaceNotFound(workspace.id.as_str().into()))
 }
 
 pub fn mergeability(
@@ -313,6 +368,10 @@ fn list_conflicts(
     dir_entries: &HashMap<PathBuf, Vec<StagedMerkleTreeNode>>,
     branch: &Branch,
 ) -> Result<Vec<PathBuf>, OxenError> {
+    // Nothing staged conflicts with anything, so neither commit's directories need reading.
+    if dir_entries.is_empty() {
+        return Ok(vec![]);
+    }
     let workspace_commit = &workspace.commit;
     let Some(branch_commit) =
         repositories::commits::get_by_id(&workspace.base_repo, &branch.commit_id)?

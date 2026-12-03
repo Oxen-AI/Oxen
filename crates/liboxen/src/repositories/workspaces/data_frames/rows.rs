@@ -19,7 +19,7 @@ use std::path::Path;
 pub fn add(
     _repo: &LocalRepository,
     workspace: &Workspace,
-    file_path: impl AsRef<Path>,
+    file_path: &Path,
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
     let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
@@ -30,7 +30,7 @@ pub fn add(
 pub fn update(
     _repo: &LocalRepository,
     workspace: &Workspace,
-    path: impl AsRef<Path>,
+    path: &Path,
     row_id: &str,
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
@@ -42,7 +42,7 @@ pub fn update(
 pub fn batch_update(
     _repo: &LocalRepository,
     workspace: &Workspace,
-    path: impl AsRef<Path>,
+    path: &Path,
     data: &serde_json::Value,
 ) -> Result<Vec<UpdateResult>, OxenError> {
     let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
@@ -53,7 +53,7 @@ pub fn batch_update(
 pub fn delete(
     _repo: &LocalRepository,
     workspace: &Workspace,
-    path: impl AsRef<Path>,
+    path: &Path,
     row_id: &str,
 ) -> Result<DataFrame, OxenError> {
     let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;

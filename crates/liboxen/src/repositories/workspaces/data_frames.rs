@@ -6,8 +6,8 @@ use polars::frame::DataFrame;
 
 use sql_query_builder::Select;
 
+use crate::constants::{DUCKDB_CACHE_DIR, MODS_DIR, OXEN_HIDDEN_DIR};
 use crate::constants::{MAX_QUERYABLE_ROWS, OXEN_COLS, OXEN_ROW_ID_COL, TABLE_NAME};
-use crate::constants::{MODS_DIR, OXEN_HIDDEN_DIR};
 use crate::core;
 use crate::core::db::data_frames::df_db::{with_df_db_manager, with_hardened_query_conn};
 use crate::core::db::data_frames::{DataFrameError, df_db};
@@ -22,6 +22,7 @@ use crate::{repositories, util};
 
 use crate::core::db::data_frames::columns::polar_insert_column;
 use duckdb::arrow::array::RecordBatch;
+use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
@@ -92,11 +93,18 @@ fn indexed_sources(
     path: &Path,
     with_generation: bool,
 ) -> Result<(IndexedSources, Option<String>), OxenError> {
-    let db_path = duckdb_path(workspace, path);
+    sources_at(&duckdb_path(workspace, path), with_generation)
+}
+
+/// [`indexed_sources`] of the index at `db_path`.
+fn sources_at(
+    db_path: &Path,
+    with_generation: bool,
+) -> Result<(IndexedSources, Option<String>), OxenError> {
     if !db_path.exists() {
         return Ok((ControlFlow::Break(IndexStatus::Missing), None));
     }
-    Ok(with_df_db_manager(&db_path, |manager| {
+    Ok(with_df_db_manager(db_path, |manager| {
         manager.with_conn(|conn| {
             let generation = if with_generation {
                 df_db::index_generation(conn)?
@@ -196,6 +204,77 @@ pub(crate) fn drop_staged_table(workspace: &Workspace, path: &Path) -> Result<()
             Ok(())
         })
     })
+}
+
+/// The files that differ between `workspace`'s commit and the commit `to_commit_id`, for
+/// [`retire_indexes`] when the workspace's base moves from one to the other. Empty without reading
+/// either commit when the workspace has no index [`retire_indexes`] would drop.
+pub(crate) fn files_changed_for_indexes(
+    workspace: &Workspace,
+    to_commit_id: &str,
+) -> Result<HashSet<PathBuf>, OxenError> {
+    if to_commit_id == workspace.commit.id || !has_retirable_index(workspace)? {
+        return Ok(HashSet::new());
+    }
+    let repo = &workspace.base_repo;
+    let to = repositories::commits::get_by_id(repo, to_commit_id)?
+        .ok_or_else(|| OxenError::commit_id_does_not_exist(to_commit_id))?;
+    core::v_latest::diff::list_changed_files(repo, &workspace.commit, &to)
+}
+
+/// Drop the staged table of each data frame at a path in `changed` that `workspace` does not
+/// stage, when the table records no source file or is unfinished, for a move of the workspace's
+/// base that changed those files. Such a table would otherwise count as indexed from whatever file
+/// is at its path, so it would show and take edits on the earlier commit's rows. A complete table
+/// that records its source needs nothing, since the new file no longer matches it. Call before the
+/// base moves, under the workspace's lock, so a failure leaves tables to rebuild rather than ones
+/// that pass for the new base's files.
+pub(crate) fn retire_indexes(
+    workspace: &Workspace,
+    changed: &HashSet<PathBuf>,
+) -> Result<(), OxenError> {
+    for path in changed {
+        let db_path = duckdb_path(workspace, path);
+        if !db_path.exists() {
+            continue;
+        }
+        let staged = core::staged::get_staged_db_manager(&workspace.workspace_repo)?
+            .read_from_staged_db(path)?;
+        if staged.is_some() || !is_retirable(&sources_at(&db_path, false)?.0) {
+            continue;
+        }
+        drop_staged_table(workspace, path)?;
+        tracing::info!(
+            oxen.workspace_id = %workspace.id,
+            oxen.file_path = %path.display(),
+            "Retired a data frame index the workspace's new base commit leaves out of date"
+        );
+    }
+    Ok(())
+}
+
+/// Whether `workspace` has a data frame index [`retire_indexes`] would drop if its file changed.
+fn has_retirable_index(workspace: &Workspace) -> Result<bool, OxenError> {
+    let indexes_dir = duckdb_indexes_dir(&workspace.dir());
+    if !indexes_dir.exists() {
+        return Ok(false);
+    }
+    for index_dir in std::fs::read_dir(&indexes_dir)? {
+        let db_path = index_dir?.path().join("db");
+        if is_retirable(&sources_at(&db_path, false)?.0) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a table with `sources` counts as indexed from whatever file is at its path: one that
+/// records no source, or an unfinished one.
+fn is_retirable(sources: &IndexedSources) -> bool {
+    matches!(
+        sources,
+        ControlFlow::Break(IndexStatus::Unfinished) | ControlFlow::Continue(None)
+    )
 }
 
 pub async fn restore(
@@ -546,12 +625,16 @@ pub(crate) fn duckdb_path_in_dir(workspace_dir: &Path, path: &Path) -> PathBuf {
     let path = util::fs::linux_path(path);
     log::debug!("duckdb_path path: {path:?} workspace dir: {workspace_dir:?}");
     let path_hash = util::hasher::hash_str(path.to_string_lossy());
+    duckdb_indexes_dir(workspace_dir).join(path_hash).join("db")
+}
+
+/// The directory holding the DuckDB indexes of the data frames in the workspace directory
+/// `workspace_dir`.
+fn duckdb_indexes_dir(workspace_dir: &Path) -> PathBuf {
     workspace_dir
         .join(OXEN_HIDDEN_DIR)
         .join(MODS_DIR)
-        .join("duckdb")
-        .join(path_hash)
-        .join("db")
+        .join(DUCKDB_CACHE_DIR)
 }
 
 // Add this function after the existing imports
@@ -612,7 +695,9 @@ mod tests {
 
     use super::*;
     use crate::config::UserConfig;
-    use crate::constants::{DEFAULT_BRANCH_NAME, DIFF_STATUS_COL, INDEX_META_TABLE, OXEN_ID_COL};
+    use crate::constants::{
+        DEFAULT_BRANCH_NAME, DIFF_STATUS_COL, INDEX_META_TABLE, INDEX_SOURCE_TABLE, OXEN_ID_COL,
+    };
     use crate::core::df::tabular::{read_version_df, write_df_arrow};
     use crate::core::staged::get_staged_db_manager;
     use crate::error::OxenError;
@@ -666,7 +751,7 @@ mod tests {
 
     /// Data frame indexing, queries, edits, and commits in workspaces on the bounding-box
     /// fixture. Every case works in workspaces of its own on the fixture's commit, and a workspace
-    /// that commits does so to a branch of its own. The two cases that also commit outside a
+    /// that commits does so to a branch of its own. The cases that also commit outside a
     /// workspace add files no other case reads.
     #[tokio::test]
     async fn test_index_edit_and_commit_data_frames_in_workspaces() -> Result<(), OxenError> {
@@ -2037,6 +2122,129 @@ mod tests {
                 };
                 assert_eq!(extension, "arrow", "the refusal names the extension");
                 assert_eq!(workspaces::list(&repo).await?.len(), workspace_count);
+            }
+
+            {
+                // A move of a workspace's base retires the indexes it leaves passing for the wrong file: one
+                // with no recorded source at a path the branch changed goes, by a rebase and by a commit that
+                // lands other writers' changes, while one at a path the branch left alone stays. An index that
+                // records its source stays, and refuses edits until it is built again.
+                let changed = test::test_bounding_box_csv();
+                let untouched = Path::new("untouched.csv");
+                util::fs::write_to_path(repo.path.join(untouched), "a,b\n1,2\n")?;
+                repositories::add(&repo, repo.path.join(untouched)).await?;
+                let base = repositories::commit(&repo, "Adding a data frame the branch leaves alone")?;
+                let branch = "retired-indexes";
+                branches::create(&repo, branch, &base.id)?;
+                let named = |name: &'static str| {
+                    let (repo, base) = (&repo, &base);
+                    async move {
+                        workspaces::create_with_name(repo, base, name, Some(name.to_string()), true)
+                            .await
+                    }
+                };
+                // Leaves the index of `path` as a version of oxen that recorded no source left it.
+                let forget_source = |workspace: &Workspace, path: &Path| {
+                    with_df_db_manager(&duckdb_path(workspace, path), |manager| {
+                        manager.with_conn(|conn| {
+                            conn.execute_batch(&format!("DROP TABLE \"{INDEX_SOURCE_TABLE}\";"))?;
+                            Ok(())
+                        })
+                    })
+                };
+
+                let rebased = named("rebased-with-unrecorded-indexes").await?;
+                let recorded = named("rebased-with-a-recorded-index").await?;
+                let committer = named("committed-with-an-unrecorded-index").await?;
+                for workspace in [&rebased, &recorded, &committer] {
+                    index(&repo, workspace, &changed).await?;
+                }
+                index(&repo, &rebased, untouched).await?;
+                forget_source(&rebased, &changed)?;
+                forget_source(&rebased, untouched)?;
+                forget_source(&committer, &changed)?;
+                assert!(is_indexed(&rebased, &changed)?);
+
+                // The branch adds a column to one data frame.
+                let writer = named("retired-indexes-writer").await?;
+                let edited = writer.dir().join(&changed);
+                let content = util::fs::read_from_path(repo.path.join(&changed))?;
+                let mut lines = content.lines().filter(|line| !line.is_empty());
+                let header = lines.next().expect("the fixture data frame has a header");
+                let mut content = format!("{header},added_on_branch\n");
+                for line in lines {
+                    content.push_str(&format!("{line},x\n"));
+                }
+                util::fs::write_to_path(&edited, &content)?;
+                workspaces::files::add(&writer, &edited).await?;
+                let head = workspaces::commit(&writer, &body("Editing a data frame"), branch)
+                    .await?;
+
+                let rebased = workspaces::rebase(&rebased, branch).await?;
+                assert_eq!(rebased.commit.id, head.id);
+                assert_eq!(
+                    index_status(&rebased, &changed)?,
+                    IndexStatus::Missing,
+                    "an index recording no source at a path the branch changed should be retired"
+                );
+                assert!(
+                    is_indexed(&rebased, untouched)?,
+                    "an index at a path the branch left alone should stay"
+                );
+
+                let recorded = workspaces::rebase(&recorded, branch).await?;
+                assert_eq!(index_status(&recorded, &changed)?, IndexStatus::OtherFile);
+                let row = json!({"file": "x.jpg", "label": "dog", "min_x": 1, "min_y": 2, "width": 3, "height": 4});
+                assert!(
+                    matches!(
+                        rows::add(&repo, &recorded, &changed, &row),
+                        Err(OxenError::WorkspaceStaleStagedIndex(_))
+                    ),
+                    "an edit to an index of the file before the rebase should be refused"
+                );
+                let schema = columns::add_column_metadata(
+                    &repo,
+                    &recorded,
+                    changed.clone(),
+                    "added_on_branch".to_string(),
+                    &json!({"note": "added on the branch"}),
+                )?;
+                assert!(
+                    schema.fields.iter().any(|field| field.name == "added_on_branch"),
+                    "column metadata should be set against the file at the path, not the old index"
+                );
+
+                let added = committer.dir().join("added.txt");
+                util::fs::write_to_path(&added, "Added in the workspace")?;
+                workspaces::files::add(&committer, &added).await?;
+                workspaces::commit(&committer, &body("Committing past the branch's edit"), branch)
+                    .await?;
+                let committer = workspaces::get(&repo, &committer.id)?
+                    .expect("a named workspace outlives its commit");
+                assert_eq!(
+                    index_status(&committer, &changed)?,
+                    IndexStatus::Missing,
+                    "a commit that lands the branch's edit should retire the index it leaves out of date"
+                );
+
+                // A commit whose comparison fails is refused before the branch moves.
+                let refused = named("committed-with-an-unreadable-index").await?;
+                let unreadable = duckdb_indexes_dir(&refused.dir()).join("unreadable");
+                util::fs::create_dir_all(&unreadable)?;
+                util::fs::write_to_path(unreadable.join("db"), "not a database")?;
+                let staged = refused.dir().join("refused.txt");
+                util::fs::write_to_path(&staged, "Staged in the workspace")?;
+                workspaces::files::add(&refused, &staged).await?;
+                let head = branches::get_by_name(&repo, branch)?.commit_id;
+                let result =
+                    workspaces::commit(&refused, &body("Committing past an unreadable index"), branch)
+                        .await;
+                assert!(result.is_err(), "a commit whose comparison fails should be refused");
+                assert_eq!(
+                    branches::get_by_name(&repo, branch)?.commit_id,
+                    head,
+                    "a refused commit should leave the branch where it was"
+                );
             }
 
             Ok(())

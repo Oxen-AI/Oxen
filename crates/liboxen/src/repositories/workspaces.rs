@@ -651,8 +651,21 @@ pub fn update_commit(workspace: &Workspace, new_commit_id: &str) -> Result<(), O
     update_commit_locked(&workspace, new_commit_id, &guard)
 }
 
-/// [`update_commit`] for a caller that holds `workspace`'s lock.
+/// [`update_commit`] for a caller that holds `workspace`'s lock, retiring the data frame indexes
+/// the move leaves out of date before it records the new commit.
 pub(crate) fn update_commit_locked(
+    workspace: &Workspace,
+    new_commit_id: &str,
+    guard: &WorkspaceGuard,
+) -> Result<(), OxenError> {
+    let changed = data_frames::files_changed_for_indexes(workspace, new_commit_id)?;
+    data_frames::retire_indexes(workspace, &changed)?;
+    write_commit_id_locked(workspace, new_commit_id, guard)
+}
+
+/// Records `new_commit_id` as `workspace`'s base commit, for a caller that holds its lock and has
+/// already called [`data_frames::retire_indexes`] for the files the move changes.
+pub(crate) fn write_commit_id_locked(
     workspace: &Workspace,
     new_commit_id: &str,
     _guard: &WorkspaceGuard,
@@ -706,6 +719,8 @@ pub(crate) fn write_config(
 pub use crate::core::v_latest::workspaces::commit::commit;
 
 pub use crate::core::v_latest::workspaces::commit::mergeability;
+
+pub use crate::core::v_latest::workspaces::commit::rebase;
 
 fn init_workspace_repo(
     repo: &LocalRepository,
@@ -928,6 +943,7 @@ mod tests {
                 "in-subdirs",
             )
             .await?;
+            case_rebase_onto_a_branch_that_moved(&repo).await?;
             #[cfg(not(windows))]
             case_temporary_workspace_cleanup(&repo).await?;
             case_edits_wait_only_for_their_own_workspace(&repo).await?;
@@ -948,6 +964,165 @@ mod tests {
             Ok(())
         })
         .await
+    }
+
+    /// Named workspaces a branch has moved past are rebased onto it: with nothing staged, with a
+    /// staged file the branch has not touched, before moving a file the branch edited, and with a
+    /// staged edit of that file, which is refused.
+    async fn case_rebase_onto_a_branch_that_moved(repo: &LocalRepository) -> Result<(), OxenError> {
+        const BRANCH: &str = "rebased-onto";
+        const EDITED_ON_BRANCH: &str = "Edited on the branch";
+        let edited = Path::new("rebase").join("edited.txt");
+        let untouched = Path::new("rebase").join("untouched.txt");
+        util::fs::write_to_path(repo.path.join(&edited), "Original")?;
+        util::fs::write_to_path(repo.path.join(&untouched), "Untouched")?;
+        repositories::add(repo, repo.path.join("rebase")).await?;
+        let base = repositories::commit(repo, "Adding files to rebase onto")?;
+        repositories::branches::create(repo, BRANCH, &base.id)?;
+
+        let named = |name: &'static str| {
+            let base = &base;
+            async move {
+                create_with_name(
+                    repo,
+                    base,
+                    format!("{name}-id"),
+                    Some(name.to_string()),
+                    true,
+                )
+                .await
+            }
+        };
+        let stage = |workspace: &Workspace, path: &Path, content: &'static str| {
+            let path = workspace.dir().join(path);
+            let workspace = workspace.clone();
+            async move {
+                util::fs::write_to_path(&path, content)?;
+                repositories::workspaces::files::add(&workspace, path).await
+            }
+        };
+        let staged_entries = |workspace: &Workspace| -> Result<Vec<_>, OxenError> {
+            Ok(get_staged_db_manager(&workspace.workspace_repo)?
+                .read_entries_under(Path::new(""))?
+                .into_iter()
+                .map(|(path, entry)| (path, entry.status, entry.node.hash))
+                .collect())
+        };
+        let nothing_staged = named("rebase-nothing-staged").await?;
+        let unrelated_staged = named("rebase-unrelated-staged").await?;
+        let mover = named("rebase-mover").await?;
+        let unrebased_mover = named("rebase-unrebased-mover").await?;
+        let conflicting = named("rebase-conflicting").await?;
+
+        // A workspace already on the branch head stays where it is.
+        let at_head = rebase(&nothing_staged, BRANCH).await?;
+        assert_eq!(at_head.commit.id, base.id);
+
+        // A branch that does not exist is not created.
+        assert!(matches!(
+            rebase(&nothing_staged, "rebase-no-such-branch").await,
+            Err(OxenError::BranchNotFound(_))
+        ));
+        assert!(matches!(
+            repositories::branches::get_by_name(repo, "rebase-no-such-branch"),
+            Err(OxenError::BranchNotFound(_))
+        ));
+
+        // A read-only workspace is found by the commit it indexes, so it cannot move.
+        let read_only = create(repo, &base, "rebase-read-only", false)?;
+        assert!(matches!(
+            rebase(&read_only, BRANCH).await,
+            Err(OxenError::WorkspaceNotEditable(_))
+        ));
+
+        // The branch moves on from the workspaces' base commit, editing one file
+        let branch_edit = {
+            let temp_workspace = create_temporary(repo, &base).await?;
+            stage(temp_workspace.workspace(), &edited, EDITED_ON_BRANCH).await?;
+            repositories::workspaces::commit(
+                temp_workspace.workspace(),
+                &commit_body("Editing a file on the branch"),
+                BRANCH,
+            )
+            .await?
+        };
+
+        // With nothing staged, the base moves, and the file the branch edited shows the edit.
+        let rebased = rebase(&nothing_staged, BRANCH).await?;
+        assert_eq!(rebased.commit.id, branch_edit.id);
+        let reloaded = get(repo, &nothing_staged.id)?.expect("a rebase keeps the workspace");
+        assert_eq!(
+            reloaded.commit.id, branch_edit.id,
+            "the rebase should persist the new base commit"
+        );
+        let file = core::v_latest::workspaces::data_frames::workspace_file(&reloaded, &edited)?
+            .expect("the workspace should have the file the branch edited");
+        let content = repo
+            .version_store()
+            .get_version(&file.hash().to_string())
+            .await?;
+        assert_eq!(
+            content,
+            EDITED_ON_BRANCH.as_bytes(),
+            "a file the workspace has not staged should match the branch head"
+        );
+
+        // A staged edit of the file the branch edited refuses the rebase, which leaves the base
+        // and the staged entries as they were.
+        stage(&conflicting, &edited, "Edited in the workspace").await?;
+        let staged_before = staged_entries(&conflicting)?;
+        match rebase(&conflicting, BRANCH).await {
+            Err(OxenError::WorkspaceBehind(behind)) => assert_eq!(behind.commit.id, base.id),
+            other => panic!("a conflicting rebase should be refused, got {other:?}"),
+        }
+        let reloaded = get(repo, &conflicting.id)?.expect("a refused rebase keeps the workspace");
+        assert_eq!(reloaded.commit.id, base.id);
+        assert_eq!(staged_entries(&conflicting)?, staged_before);
+
+        // Moving the file the branch edited and committing is refused in a workspace still on the
+        // old base, and lands in one rebased first, where the moved file carries the branch's edit.
+        let renamed = Path::new("rebase").join("renamed.txt");
+        files::mv(&unrebased_mover, &edited, &renamed).await?;
+        let body = commit_body("Moving the file the branch edited");
+        assert!(matches!(
+            commit(&unrebased_mover, &body, BRANCH).await,
+            Err(OxenError::WorkspaceBehind(_))
+        ));
+        let mover = rebase(&mover, BRANCH).await?;
+        files::mv(&mover, &edited, &renamed).await?;
+        let moved = commit(&mover, &body, BRANCH).await?;
+        assert!(repositories::tree::get_file_by_path(repo, &moved, &edited)?.is_none());
+        let moved_file = repositories::tree::get_file_by_path(repo, &moved, &renamed)?
+            .expect("the moved file should be in the commit");
+        assert_eq!(
+            moved_file.hash(),
+            file.hash(),
+            "the moved file should carry the branch's edit"
+        );
+
+        // A staged file the branch has not touched stays staged across the rebase, and the
+        // following commit lands it on the branch head.
+        let added = Path::new("rebase").join("added.txt");
+        stage(&unrelated_staged, &added, "Added in the workspace").await?;
+        let staged_before = staged_entries(&unrelated_staged)?;
+        let rebased = rebase(&unrelated_staged, BRANCH).await?;
+        assert_eq!(rebased.commit.id, moved.id);
+        assert_eq!(staged_entries(&rebased)?, staged_before);
+        let landed = commit(
+            &rebased,
+            &commit_body("Adding a file after a rebase"),
+            BRANCH,
+        )
+        .await?;
+        assert_eq!(landed.parent_ids, vec![moved.id.clone()]);
+        for path in [&added, &renamed, &untouched] {
+            assert!(
+                repositories::tree::get_file_by_path(repo, &landed, path)?.is_some(),
+                "{path:?} should be on the branch after the rebased workspace commits"
+            );
+        }
+
+        Ok(())
     }
 
     fn commit_body(message: &str) -> NewCommitBody {
