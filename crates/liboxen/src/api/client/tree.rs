@@ -496,7 +496,7 @@ pub async fn mark_nodes_as_synced(
 mod tests {
     use super::{download_tree_from_path, download_trees_from, has_node, list_missing_node_hashes};
     use crate::error::OxenError;
-    use crate::model::LocalRepository;
+    use crate::model::{LocalRepository, MerkleHash};
     use crate::opts::FetchOpts;
     use crate::repositories;
     use crate::test;
@@ -504,22 +504,13 @@ mod tests {
     use std::collections::HashSet;
     use std::path::PathBuf;
 
-    /// Distinct three-hex-digit prefixes across the repo's node hashes, the directories its nodes
-    /// would occupy in the `.oxen/tree/nodes` layout.
-    fn node_prefix_count(repo: &LocalRepository) -> Result<usize, OxenError> {
-        let prefixes: HashSet<PathBuf> = repo
+    /// The hashes of the nodes the repo's merkle node store holds.
+    fn node_hashes(repo: &LocalRepository) -> Result<HashSet<MerkleHash>, OxenError> {
+        Ok(repo
             .merkle_node_store()
             .list_hashes()?
-            .iter()
-            .filter_map(|hash| {
-                hash.to_hex_hash()
-                    .node_db_prefix()
-                    .iter()
-                    .next()
-                    .map(PathBuf::from)
-            })
-            .collect();
-        Ok(prefixes.len())
+            .into_iter()
+            .collect())
     }
 
     #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
@@ -565,25 +556,49 @@ mod tests {
     async fn test_download_trees() -> Result<(), OxenError> {
         test::run_training_data_fully_sync_remote(|local_repo, remote_repo| async move {
             let commit = repositories::commits::head_commit(&local_repo)?;
+            let commit_hash = commit.hash()?;
             let init = |name: &str| repositories::init(local_repo.path.join(name));
+            let node = |path: &str| {
+                repositories::tree::get_node_by_path_with_children(&local_repo, &commit, path)?
+                    .ok_or_else(|| OxenError::basic_str(format!("no node at {path}")))
+            };
+            // The directory and vnode nodes of the head commit's tree under `path`, as the repo
+            // that made the commit holds them, along with the commit's own node.
+            let tree = |path: &str| -> Result<HashSet<MerkleHash>, OxenError> {
+                let mut hashes = node(path)?.list_dir_and_vnode_hashes()?;
+                hashes.insert(commit_hash);
+                Ok(hashes)
+            };
+            let subtree_nodes = tree("annotations/test")?;
 
             let whole = init("download_tree_from_path")?;
             download_tree_from_path(&whole, &remote_repo, &commit.id, "", true).await?;
-            assert!(node_prefix_count(&whole)? > 16);
+            assert_eq!(
+                node_hashes(&whole)?,
+                tree("")?,
+                "the whole tree is the head commit's"
+            );
 
-            // Only the nodes that hold the subtree's files download, with no parents or siblings.
+            // Only the nodes that hold the subtree's files download, with no parent directories or
+            // siblings.
             let subtree = init("download_tree_from_path_subtree")?;
             download_tree_from_path(&subtree, &remote_repo, &commit.id, "annotations/test", true)
                 .await?;
-            assert!(node_prefix_count(&subtree)? < 4);
+            assert_eq!(
+                node_hashes(&subtree)?,
+                subtree_nodes,
+                "a subtree download is the subtree's nodes"
+            );
 
             let mut fetch_opts = FetchOpts::new();
             fetch_opts.remote = remote_repo.url().to_string();
             let whole = init("download_trees_from")?;
             download_trees_from(&whole, &remote_repo, &commit.id, &fetch_opts).await?;
-            let dir_count = node_prefix_count(&whole)?;
-            log::debug!("dir_count: {dir_count}");
-            assert!(dir_count > 33);
+            assert_eq!(
+                node_hashes(&whole)?,
+                node_hashes(&local_repo)?,
+                "downloading every tree gets every node the repo that made them holds"
+            );
 
             // The subtree's nodes download with their parents, which lets a push of changes to the
             // subset of files keep the remote repo intact.
@@ -598,7 +613,23 @@ mod tests {
             };
             let subtree = init("download_trees_from_subtree")?;
             download_trees_from(&subtree, &remote_repo, &commit.id, &fetch_opts).await?;
-            assert!(node_prefix_count(&subtree)? < 8);
+            let subtree_with_parents = node_hashes(&subtree)?;
+            assert!(
+                subtree_with_parents.is_superset(&subtree_nodes),
+                "the subtree's own nodes download"
+            );
+            assert!(
+                subtree_with_parents.contains(&node("")?.hash),
+                "the root directory downloads"
+            );
+            assert!(
+                subtree_with_parents.contains(&node("annotations")?.hash),
+                "the subtree's parent directory downloads"
+            );
+            assert!(
+                !subtree_with_parents.contains(&node("annotations/train")?.hash),
+                "a sibling of the subtree stays behind"
+            );
 
             Ok(remote_repo)
         })
