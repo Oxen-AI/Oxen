@@ -164,6 +164,29 @@ pub async fn update_async(
     commit_id: &str,
     expected_commit_id: Option<&str>,
 ) -> Result<Branch, OxenError> {
+    // Moving a branch onto the head it is expected at only checks that it is still there, which
+    // needs neither the lock nor a write.
+    if let Some(expected) = expected_commit_id
+        && expected == commit_id
+    {
+        let (repo, name, expected) = (repo.clone(), name.to_string(), expected.to_string());
+        return tasks::spawn_blocking(move || {
+            let actual =
+                with_ref_manager(&repo, |manager| manager.get_commit_id_for_branch(&name))?;
+            if actual.as_deref() != Some(expected.as_str()) {
+                return Err(OxenError::BranchHeadMismatch {
+                    branch: name,
+                    expected: Some(expected),
+                    actual,
+                });
+            }
+            Ok(Branch {
+                name,
+                commit_id: expected,
+            })
+        })
+        .await?;
+    }
     let commit_id = commit_id.to_string();
     let expected_commit_id = expected_commit_id.map(str::to_string);
     repo_locks::with_branch_lock(repo, name, move |repo, name| {

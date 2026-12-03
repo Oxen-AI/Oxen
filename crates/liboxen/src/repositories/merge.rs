@@ -800,6 +800,24 @@ mod tests {
         let updated_base = repositories::branches::get_by_name(repo, &base_branch.name)?;
         assert_eq!(updated_base.commit_id, base_branch.commit_id);
 
+        // Once the base branch moves, the same merge, which adds nothing, is refused rather than
+        // answering for a base the branch is no longer at.
+        let moved_file = repo.path.join("moved.txt");
+        util::fs::write_to_path(&moved_file, "moved")?;
+        repositories::add(repo, &moved_file).await?;
+        let moved = repositories::commit(repo, "Move the base branch")?;
+        let stale = merge_into_base(repo, &merge_branch, &base_branch, &test_author()).await;
+        assert!(
+            matches!(stale, Err(OxenError::BranchHeadMismatch { .. })),
+            "a merge that adds nothing to a base the branch moved off should be refused, got \
+             {stale:?}"
+        );
+        assert_eq!(
+            repositories::branches::get_by_name(repo, &base_branch.name)?.commit_id,
+            moved.id,
+            "the refused merge should leave the base branch where it was"
+        );
+
         Ok(())
     }
 
@@ -1385,10 +1403,23 @@ mod tests {
             matches!(stale, Err(OxenError::BranchHeadMismatch { .. })),
             "a merge onto a commit the branch moved off should be refused, got {stale:?}"
         );
+        // So is one that adds nothing to that commit.
+        let stale_no_op = repositories::merge::merge_commit_into_base_on_branch(
+            repo,
+            &ancestor_commit,
+            &ancestor_commit,
+            &base_branch,
+        )
+        .await;
+        assert!(
+            matches!(stale_no_op, Err(OxenError::BranchHeadMismatch { .. })),
+            "a merge that adds nothing to a commit the branch moved off should be refused, got \
+             {stale_no_op:?}"
+        );
         assert_eq!(
             repositories::branches::get_by_name(repo, &base_branch.name)?.commit_id,
             head_commit.id,
-            "the refused merge should leave the branch where it was"
+            "the refused merges should leave the branch where it was"
         );
 
         Ok(())
