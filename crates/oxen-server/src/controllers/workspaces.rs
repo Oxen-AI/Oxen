@@ -524,9 +524,6 @@ pub async fn rebase(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
         })),
         Err(OxenError::WorkspaceNotFound(_)) => Ok(HttpResponse::NotFound()
             .json(StatusMessageDescription::workspace_not_found(workspace_id))),
-        Err(OxenError::BranchNotFound(_)) => {
-            Ok(HttpResponse::NotFound().json(StatusMessageDescription::not_found(branch_name)))
-        }
         Err(OxenError::WorkspaceBehind(workspace)) => {
             Err(workspace_behind(&repo, &branch_name, *workspace).await)
         }
@@ -635,7 +632,7 @@ mod tests {
 
         let (status, body) = rebase("nothing-staged", "no/such/branch").await?;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        assert_eq!(body["status_description"], "no/such/branch");
+        assert_eq!(body["error"]["title"], "Branch does not exist");
 
         let (status, _) = rebase("read-only", branch_name).await?;
         assert_eq!(status, StatusCode::BAD_REQUEST);
