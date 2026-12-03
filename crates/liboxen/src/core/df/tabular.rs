@@ -15,7 +15,6 @@ use std::num::NonZeroUsize;
 
 use crate::constants;
 use crate::constants::EXCLUDE_OXEN_COLS;
-use crate::core::db::data_frames::DataFrameError;
 use crate::core::df::filter::DFLogicalOp;
 use crate::core::df::pretty_print;
 use crate::core::df::sql;
@@ -120,18 +119,6 @@ fn lazy_jsonl_reader(sources: ScanSources) -> LazyJsonLineReader {
         .with_infer_schema_length(Some(JSON_INFER_SCHEMA_LENGTH))
 }
 
-/// The error a read of the JSON in `source` fails with for `err`, keeping a refusal over the cell
-/// limit, and JSON that does not parse, as they are.
-fn json_read_error(source: &ByteSource, err: OxenError) -> OxenError {
-    match err {
-        OxenError::JsonCellsOverLimit { .. }
-        | OxenError::DataFrameError(DataFrameError::SerdeJson(_)) => err,
-        err => {
-            OxenError::internal_error(format!("Could not read json data from {source:?}: {err}"))
-        }
-    }
-}
-
 /// Read a JSON array, which cannot be scanned lazily, so the whole array is read. Fails without
 /// decoding a document that would fill more than `constants::MAX_JSON_CELLS` cells.
 fn read_json(source: &ByteSource) -> Result<LazyFrame, OxenError> {
@@ -140,12 +127,14 @@ fn read_json(source: &ByteSource) -> Result<LazyFrame, OxenError> {
         ByteSource::Path(_) | ByteSource::Memory(_) => source.open()?,
     };
     let bytes = ReaderBytes::from(&mut reader);
-    let json = remove_bom(&bytes).map_err(|e| json_read_error(source, e.into()))?;
-    json_cells::check(json).map_err(|e| json_read_error(source, e))?;
+    let json = remove_bom(&bytes)?;
+    json_cells::check(json)?;
     let df = JsonReader::new(Cursor::new(&*bytes))
         .infer_schema_len(Some(JSON_INFER_SCHEMA_LENGTH))
         .finish()
-        .map_err(|e| json_read_error(source, e.into()))?;
+        .map_err(|e| {
+            OxenError::internal_error(format!("Could not read json data from {source:?}: {e}"))
+        })?;
     Ok(df.lazy())
 }
 
@@ -1361,8 +1350,7 @@ fn scan_df_with_extension(
     match extension {
         Some("ndjson" | "jsonl") => {
             // Polars decodes lines past the `n_rows` it returns, so every line is counted.
-            json_cells::check_lines(BufReader::with_capacity(1 << 20, source.open()?))
-                .map_err(|e| json_read_error(source, e))?;
+            json_cells::check_lines(BufReader::with_capacity(1 << 20, source.open()?))?;
             scan_df_jsonl(source, n_rows)
         }
         Some("json") => read_json(source),
@@ -1675,6 +1663,7 @@ pub async fn show_node(
 mod tests {
     use super::*;
     use crate::constants::MAX_JSON_CELLS;
+    use crate::core::db::data_frames::DataFrameError;
     use crate::core::df::{filter, tabular};
     use crate::test::{self, TEST_DATA_DIR};
     use crate::util::fs;

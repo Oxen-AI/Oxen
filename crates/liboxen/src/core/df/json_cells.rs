@@ -19,7 +19,7 @@ const JSON_LINES_BYTES_PER_CELL: u64 = 4;
 /// Fails with `OxenError::JsonCellsOverLimit` when decoding `json` into a data frame would fill
 /// more than `MAX_JSON_CELLS` cells, and with `DataFrameError::SerdeJson` when it is not JSON.
 pub(super) fn check(json: &[u8]) -> Result<(), OxenError> {
-    within_limit(count(json).map_err(DataFrameError::from)?, MAX_JSON_CELLS)
+    within_limit(count(json)?, MAX_JSON_CELLS)
 }
 
 /// Fails with `OxenError::JsonCellsOverLimit` when decoding the JSON lines `reader` holds into a
@@ -40,7 +40,7 @@ fn within_limit(cells: u64, limit: u64) -> Result<(), OxenError> {
 /// The cells, values and nulls alike, that decoding `json` into a data frame fills. Each object
 /// found at a place in the document's nesting fills a cell for every key found at that place, a
 /// null where it lacks the key, so the count can far exceed the document's size.
-fn count(json: &[u8]) -> Result<u64, serde_json::Error> {
+fn count(json: &[u8]) -> Result<u64, OxenError> {
     let mut root = Place::default();
     record(&mut root, json)?;
     // A top-level object is one row, and a top-level array's elements are its rows.
@@ -65,18 +65,21 @@ fn count_lines(mut reader: impl BufRead) -> Result<(u64, u64), OxenError> {
         if json.trim_ascii().is_empty() {
             continue;
         }
-        record(&mut row, json).map_err(DataFrameError::from)?;
+        record(&mut row, json)?;
         row_count += 1;
     }
     Ok((row.cells(row_count), bytes))
 }
 
-/// Reads the one JSON value `json` holds into `place`, failing when anything but whitespace follows
-/// it.
-fn record(place: &mut Place, json: &[u8]) -> Result<(), serde_json::Error> {
+/// Reads the one JSON value `json` holds into `place`. Fails with `DataFrameError::SerdeJson` when
+/// it is not JSON or anything but whitespace follows the value.
+fn record(place: &mut Place, json: &[u8]) -> Result<(), OxenError> {
     let mut deserializer = serde_json::Deserializer::from_slice(json);
-    Record(place).deserialize(&mut deserializer)?;
-    deserializer.end()
+    Record(place)
+        .deserialize(&mut deserializer)
+        .and_then(|()| deserializer.end())
+        .map_err(DataFrameError::from)?;
+    Ok(())
 }
 
 /// What a JSON document holds at one place in its nesting, across every value found there.
