@@ -163,8 +163,8 @@ impl<V> WeakDbCache<V> {
         drained
     }
 
-    /// The live handle for `path`, or `None` when neither a caller nor keep-warm holds one.
-    #[cfg(test)]
+    /// The live handle for `path`, or `None` when neither a caller nor keep-warm holds one. Opens
+    /// nothing.
     pub(crate) fn live_handle(&self, path: &Path) -> Option<Arc<V>> {
         let slot = {
             let slots = self.slots.read();

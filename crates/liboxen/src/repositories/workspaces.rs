@@ -616,10 +616,12 @@ pub(crate) fn delete_locked(
     // Drop cached DuckDB connections rooted in this workspace before removing the dir. On NFS,
     // unlinking a still-open file leaves a hidden .nfsXXXX entry that fails the rmdir with ENOTEMPTY.
     df_db::remove_df_db_from_cache_with_children(&workspace_dir)?;
-    match util::fs::remove_dir_all(&workspace_dir) {
-        Ok(_) => log::debug!("workspace::delete removed workspace dir: {workspace_dir:?}"),
-        Err(e) => log::error!("workspace::delete error removing workspace dir: {e:?}"),
-    }
+    let removed = util::fs::remove_dir_all(&workspace_dir);
+    // A reader without the lock may have opened the staged db while the removal ran, and its
+    // handle would keep the removed files open for a workspace created later with the same id.
+    core::staged::remove_from_cache_with_children(&workspace_dir)?;
+    removed?;
+    log::debug!("workspace::delete removed workspace dir: {workspace_dir:?}");
 
     Ok(())
 }
@@ -928,6 +930,7 @@ mod tests {
     };
     use crate::test;
     use crate::util;
+    use std::time::Duration as StdDuration;
     use time::Duration;
 
     // An edit waiting for a workspace's lock keeps no blocking thread, so blocking work still runs
@@ -935,8 +938,6 @@ mod tests {
     // on other blocking work.
     #[test]
     fn test_edit_waits_for_the_lock_without_a_thread() -> Result<(), OxenError> {
-        use std::time::Duration as StdDuration;
-
         tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(1)
             .enable_all()
@@ -946,15 +947,29 @@ mod tests {
                     let head = repositories::commits::head_commit(&repo)?;
                     let workspace =
                         create_with_name(&repo, &head, "wid-waiting", None, true).await?;
+                    let path = PathBuf::from("waiting.txt");
+                    let file = workspace.dir().join(&path);
+                    util::fs::write_to_path(&file, "edited")?;
+                    // An add's blocking write waits on its `tokio::fs` read of the file, which
+                    // takes a second blocking thread, so it stages the path on a runtime of its own.
+                    std::thread::scope(|scope| {
+                        scope
+                            .spawn(|| -> Result<_, OxenError> {
+                                tokio::runtime::Builder::new_current_thread()
+                                    .enable_all()
+                                    .build()?
+                                    .block_on(repositories::workspaces::files::add(
+                                        &workspace, &file,
+                                    ))
+                            })
+                            .join()
+                            .expect("staging the path should not panic")
+                    })?;
                     let lock = repo_locks::lock_workspace(&workspace).await?;
                     let waiting_unstage = {
-                        let workspace = workspace.clone();
+                        let (workspace, path) = (workspace.clone(), path.clone());
                         tasks::spawn(async move {
-                            repositories::workspaces::files::unstage(
-                                &workspace,
-                                Path::new("absent"),
-                            )
-                            .await
+                            repositories::workspaces::files::unstage(&workspace, &path).await
                         })
                     };
                     repo_locks::wait_for_lock_waiter(&workspace).await;
@@ -962,10 +977,11 @@ mod tests {
                         .await
                         .expect("blocking work should run while an edit waits for the lock")?;
                     drop(lock);
-                    assert!(
-                        !waiting_unstage.await??,
-                        "the workspace has nothing staged at the path"
-                    );
+                    let unstaged =
+                        tokio::time::timeout(StdDuration::from_secs(10), waiting_unstage)
+                            .await
+                            .expect("the unstage should finish once it has the lock")??;
+                    assert!(unstaged, "the workspace staged the path");
                     Ok(())
                 },
             ))
@@ -1351,7 +1367,7 @@ mod tests {
     #[cfg(not(windows))]
     async fn case_temporary_workspace_cleanup(repo: &LocalRepository) -> Result<(), OxenError> {
         use crate::constants::WORKSPACE_NAME_INDEX_DIR;
-        use std::time::{Duration as StdDuration, Instant};
+        use std::time::Instant;
 
         // Write a test file and commit it
         let test_file = repo.path.join("cleanup").join("test.txt");
@@ -1462,11 +1478,40 @@ mod tests {
             &path
         )?);
         drop(lock);
-        waiting_unstage.await??;
+        assert!(waiting_unstage.await??);
         assert!(!repositories::workspaces::files::exists(
             &locked_workspace,
             &path
         )?);
+
+        // An unstage with nothing staged to discard returns without waiting on the lock.
+        let lock = repo_locks::lock_workspace(&locked_workspace).await?;
+        let unstaged = tokio::time::timeout(
+            StdDuration::from_secs(10),
+            repositories::workspaces::files::unstage(&locked_workspace, &path),
+        )
+        .await
+        .expect("an unstage of a path with nothing staged should not wait on the lock")?;
+        assert!(!unstaged);
+        let failed = tokio::time::timeout(
+            StdDuration::from_secs(10),
+            repositories::workspaces::files::unstage_many(&locked_workspace, vec![path.clone()]),
+        )
+        .await
+        .expect("a batch unstage of paths with nothing staged should not wait on the lock")?;
+        assert!(failed.is_empty(), "{failed:?}");
+        drop(lock);
+
+        // Nor does one recreate a workspace deleted after its caller looked it up.
+        delete(&locked_workspace).await?;
+        assert!(!repositories::workspaces::files::unstage(&locked_workspace, &path).await?);
+        let failed =
+            repositories::workspaces::files::unstage_many(&locked_workspace, vec![path]).await?;
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(
+            !locked_workspace.dir().exists(),
+            "an unstage should not recreate a deleted workspace"
+        );
 
         Ok(())
     }
