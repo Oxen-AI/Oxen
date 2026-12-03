@@ -619,7 +619,7 @@ mod tests {
             handle.await.expect("join exclusive task")?;
 
             // A write to a branch waits for that branch's lock, and not for another branch's.
-            let held = lock_branch(&repo, "main").await;
+            let main_guard = lock_branch(&repo, "main").await;
             drop(lock_branch(&repo, "other").await);
             let write = tasks::spawn({
                 let repo = repo.clone();
@@ -639,9 +639,9 @@ mod tests {
             abandoned.abort();
             assert!(
                 abandoned.await.is_err_and(|err| err.is_cancelled()),
-                "the second waiter should give up while main's lock is held"
+                "the second waiter should give up while main is locked"
             );
-            drop(held);
+            drop(main_guard);
             write.await??;
             assert!(
                 !BRANCH_LOCKS

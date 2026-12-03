@@ -405,7 +405,7 @@ pub async fn maybe_create_merge(
                 commit: current_commit,
             }));
         }
-        // The request names the commit to merge onto, so sending it again can never succeed once
+        // The request carries the commit to merge onto, so sending it again can never succeed once
         // the branch has moved off that commit.
         Err(err @ OxenError::BranchHeadMismatch { .. }) => {
             return Ok(HttpResponse::Conflict().json(branch_head_mismatch_body(&err, MSG_CONFLICT)));
