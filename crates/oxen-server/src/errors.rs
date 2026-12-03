@@ -820,8 +820,11 @@ impl error::ResponseError for OxenHttpError {
                         });
                         HttpResponse::Conflict().json(error_json)
                     }
-                    OxenError::WorkspaceNotEditable(_) => {
-                        log::warn!("Refused to change a read-only workspace: {error}");
+                    OxenError::WorkspaceNotEditable(workspace_id) => {
+                        tracing::warn!(
+                            oxen.workspace_id = %workspace_id,
+                            "Refused to change a read-only workspace"
+                        );
                         HttpResponse::BadRequest()
                             .json(StatusMessageDescription::bad_request(error.to_string()))
                     }
