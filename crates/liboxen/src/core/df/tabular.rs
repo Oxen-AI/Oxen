@@ -15,6 +15,7 @@ use std::num::NonZeroUsize;
 
 use crate::constants;
 use crate::constants::EXCLUDE_OXEN_COLS;
+use crate::core::db::data_frames::DataFrameError;
 use crate::core::df::filter::DFLogicalOp;
 use crate::core::df::pretty_print;
 use crate::core::df::sql;
@@ -120,10 +121,11 @@ fn lazy_jsonl_reader(sources: ScanSources) -> LazyJsonLineReader {
 }
 
 /// The error a read of the JSON in `source` fails with for `err`, keeping a refusal over the cell
-/// limit as it is.
+/// limit, and JSON that does not parse, as they are.
 fn json_read_error(source: &ByteSource, err: OxenError) -> OxenError {
     match err {
-        OxenError::JsonCellsOverLimit { .. } => err,
+        OxenError::JsonCellsOverLimit { .. }
+        | OxenError::DataFrameError(DataFrameError::SerdeJson(_)) => err,
         err => {
             OxenError::internal_error(format!("Could not read json data from {source:?}: {err}"))
         }
@@ -1990,6 +1992,16 @@ mod tests {
                 refused.err()
             );
         }
+        let malformed = ByteSource::Memory(Bytes::from("{\"a\": 1}\n{\"a\": \n"));
+        let refused = scan_df_with_extension(&malformed, Some("jsonl"), &DFOpts::empty(), None);
+        assert!(
+            matches!(
+                refused,
+                Err(OxenError::DataFrameError(DataFrameError::SerdeJson(_)))
+            ),
+            "a line that is not JSON is an error in the data: {:?}",
+            refused.err()
+        );
 
         Ok(())
     }

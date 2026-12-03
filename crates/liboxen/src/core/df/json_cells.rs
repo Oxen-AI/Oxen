@@ -8,6 +8,7 @@ use polars::prelude::PlHashMap;
 use serde::de::{DeserializeSeed, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 
 use crate::constants::MAX_JSON_CELLS;
+use crate::core::db::data_frames::DataFrameError;
 use crate::error::OxenError;
 
 /// The bytes of JSON lines that may fill each cell past `MAX_JSON_CELLS`. Rows of flat values fill
@@ -16,14 +17,14 @@ use crate::error::OxenError;
 const JSON_LINES_BYTES_PER_CELL: u64 = 4;
 
 /// Fails with `OxenError::JsonCellsOverLimit` when decoding `json` into a data frame would fill
-/// more than `MAX_JSON_CELLS` cells, and with the parse error when it is not JSON.
+/// more than `MAX_JSON_CELLS` cells, and with `DataFrameError::SerdeJson` when it is not JSON.
 pub(super) fn check(json: &[u8]) -> Result<(), OxenError> {
-    within_limit(count(json)?, MAX_JSON_CELLS)
+    within_limit(count(json).map_err(DataFrameError::from)?, MAX_JSON_CELLS)
 }
 
 /// Fails with `OxenError::JsonCellsOverLimit` when decoding the JSON lines `reader` holds into a
 /// data frame would fill more than `MAX_JSON_CELLS` cells and more than a cell per
-/// `JSON_LINES_BYTES_PER_CELL` bytes, and with the parse error when a line is not JSON.
+/// `JSON_LINES_BYTES_PER_CELL` bytes, and with `DataFrameError::SerdeJson` when a line is not JSON.
 pub(super) fn check_lines(reader: impl BufRead) -> Result<(), OxenError> {
     let (cells, bytes) = count_lines(reader)?;
     within_limit(cells, MAX_JSON_CELLS.max(bytes / JSON_LINES_BYTES_PER_CELL))
@@ -64,7 +65,7 @@ fn count_lines(mut reader: impl BufRead) -> Result<(u64, u64), OxenError> {
         if json.trim_ascii().is_empty() {
             continue;
         }
-        record(&mut row, json)?;
+        record(&mut row, json).map_err(DataFrameError::from)?;
         row_count += 1;
     }
     Ok((row.cells(row_count), bytes))
