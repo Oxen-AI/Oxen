@@ -548,6 +548,12 @@ mod tests {
                 list_missing_node_hashes(&remote_repo, HashSet::from([commit_hash])).await?;
             assert_eq!(missing_node_hashes.len(), 1);
             assert!(missing_node_hashes.contains(&commit_hash));
+            assert!(
+                download_trees_from(&local_repo, &remote_repo, &commit.id, &FetchOpts::new())
+                    .await
+                    .is_err(),
+                "downloading the trees of a commit the server does not have fails"
+            );
 
             Ok(remote_repo)
         })

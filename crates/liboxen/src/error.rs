@@ -823,13 +823,6 @@ pub enum OxenError {
         status: http::StatusCode,
     },
 
-    /// The bulk versions download endpoint reported that one or more requested content
-    /// blobs are absent from the server's version store. The full list of missing
-    /// hashes is carried on the variant so the client can surface every missing blob
-    /// to the user in a single error.
-    #[error("{}", format_versions_missing_on_server(hashes))]
-    VersionsMissingOnServer { hashes: Vec<String> },
-
     /// A branch-ref advance was rejected because the new commit references merkle nodes or
     /// version blobs that aren't present on the server. Only counts are carried — the recovery
     /// path (`oxen push --missing-files`) re-derives which objects to re-push.
@@ -901,19 +894,6 @@ fn is_fatal_http_status(status: http::StatusCode) -> bool {
         return false;
     }
     status.is_client_error()
-}
-
-/// Multi-line render for [`OxenError::VersionsMissingOnServer`]. Lists each missing hash
-/// so the user can map the failure back to specific blobs.
-fn format_versions_missing_on_server(hashes: &[String]) -> String {
-    let mut out = format!(
-        "Server is missing {} version blob(s) requested in this batch:",
-        hashes.len()
-    );
-    for hash in hashes {
-        let _ = write!(out, "\n  {hash}");
-    }
-    out
 }
 
 /// Multi-line render for [`OxenError::RestoreFailed`], [`OxenError::AddFailed`], and
@@ -1058,9 +1038,7 @@ impl OxenError {
             WorkspaceStagedDbCorrupted { .. } => {
                 "Recreate the workspace: `oxen workspace delete <id>` then re-create it."
             }
-            DownloadBatchExhausted { .. }
-            | VersionsMissingOnServer { .. }
-            | ReachableObjectsMissing { .. } => {
+            DownloadBatchExhausted { .. } | ReachableObjectsMissing { .. } => {
                 "If a content blob is missing on the server, run `oxen push --missing-files` from a clone with the full local history to repair it."
             }
             DirHashIndexMissing { .. } => {
@@ -1156,11 +1134,10 @@ impl OxenError {
         )
     }
 
-    /// Returns true for errors that won't change on retry: authentication failures,
-    /// most 4xx HTTP responses, server-confirmed missing version blobs, resource-
-    /// not-found variants, and unrecognized remote response shapes (which signal
-    /// protocol mismatch or a server bug, neither of which retry resolves). Retry
-    /// loops use this to bail out immediately rather than paying exponential
+    /// Returns true for errors that won't change on retry: authentication failures, most 4xx HTTP
+    /// responses, missing version files, resource-not-found variants, and unrecognized remote
+    /// response shapes (which signal protocol mismatch or a server bug, neither of which retry
+    /// resolves). Retry loops use this to bail out immediately rather than paying exponential
     /// backoff for a fixed outcome.
     ///
     /// Returns false for 5xx responses, connection errors, and the retryable 4xx
@@ -1174,7 +1151,6 @@ impl OxenError {
             OxenError::HttpStatusError { status, .. }
             | OxenError::HttpDeserializeError { status, .. } => is_fatal_http_status(*status),
             OxenError::HTTP(req_err) => req_err.status().is_some_and(is_fatal_http_status),
-            OxenError::VersionsMissingOnServer { .. } => true,
             OxenError::TextDiffTooLarge(_) => true,
             OxenError::RemovalAlreadyStaged(_) => true,
             OxenError::WorkspaceNotEditable(_) => true,
@@ -1692,17 +1668,6 @@ mod tests {
     }
 
     #[test]
-    fn versions_missing_on_server_display_lists_each_hash() {
-        let err = OxenError::VersionsMissingOnServer {
-            hashes: vec!["abc".to_string(), "def".to_string()],
-        };
-        let msg = format!("{err}");
-        assert!(msg.contains("2 version blob"), "missing count: {msg}");
-        assert!(msg.contains("abc"), "missing first hash: {msg}");
-        assert!(msg.contains("def"), "missing second hash: {msg}");
-    }
-
-    #[test]
     fn is_fatal_for_retry_short_circuits_on_4xx_http_status_error() {
         let make = |status| OxenError::HttpStatusError {
             url: "u".to_string(),
@@ -1758,14 +1723,6 @@ mod tests {
             !make(http::StatusCode::TOO_MANY_REQUESTS).is_fatal_for_retry(),
             "429 deserialize fail should be retryable"
         );
-    }
-
-    #[test]
-    fn is_fatal_for_retry_short_circuits_on_versions_missing_on_server() {
-        let err = OxenError::VersionsMissingOnServer {
-            hashes: vec!["abc".to_string()],
-        };
-        assert!(err.is_fatal_for_retry());
     }
 
     #[test]
