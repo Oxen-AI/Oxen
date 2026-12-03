@@ -751,7 +751,7 @@ mod tests {
 
     /// Data frame indexing, queries, edits, and commits in workspaces on the bounding-box
     /// fixture. Every case works in workspaces of its own on the fixture's commit, and a workspace
-    /// that commits does so to a branch of its own. The two cases that also commit outside a
+    /// that commits does so to a branch of its own. The cases that also commit outside a
     /// workspace add files no other case reads.
     #[tokio::test]
     async fn test_index_edit_and_commit_data_frames_in_workspaces() -> Result<(), OxenError> {
@@ -2124,6 +2124,129 @@ mod tests {
                 assert_eq!(workspaces::list(&repo).await?.len(), workspace_count);
             }
 
+            {
+                // A move of a workspace's base retires the indexes it leaves passing for the wrong file: one
+                // with no recorded source at a path the branch changed goes, by a rebase and by a commit that
+                // lands other writers' changes, while one at a path the branch left alone stays. An index that
+                // records its source stays, and refuses edits until it is built again.
+                let changed = test::test_bounding_box_csv();
+                let untouched = Path::new("untouched.csv");
+                util::fs::write_to_path(repo.path.join(untouched), "a,b\n1,2\n")?;
+                repositories::add(&repo, repo.path.join(untouched)).await?;
+                let base = repositories::commit(&repo, "Adding a data frame the branch leaves alone")?;
+                let branch = "retired-indexes";
+                branches::create(&repo, branch, &base.id)?;
+                let named = |name: &'static str| {
+                    let (repo, base) = (&repo, &base);
+                    async move {
+                        workspaces::create_with_name(repo, base, name, Some(name.to_string()), true)
+                            .await
+                    }
+                };
+                // Leaves the index of `path` as a version of oxen that recorded no source left it.
+                let forget_source = |workspace: &Workspace, path: &Path| {
+                    with_df_db_manager(&duckdb_path(workspace, path), |manager| {
+                        manager.with_conn(|conn| {
+                            conn.execute_batch(&format!("DROP TABLE \"{INDEX_SOURCE_TABLE}\";"))?;
+                            Ok(())
+                        })
+                    })
+                };
+
+                let rebased = named("rebased-with-unrecorded-indexes").await?;
+                let recorded = named("rebased-with-a-recorded-index").await?;
+                let committer = named("committed-with-an-unrecorded-index").await?;
+                for workspace in [&rebased, &recorded, &committer] {
+                    index(&repo, workspace, &changed).await?;
+                }
+                index(&repo, &rebased, untouched).await?;
+                forget_source(&rebased, &changed)?;
+                forget_source(&rebased, untouched)?;
+                forget_source(&committer, &changed)?;
+                assert!(is_indexed(&rebased, &changed)?);
+
+                // The branch adds a column to one data frame.
+                let writer = named("retired-indexes-writer").await?;
+                let edited = writer.dir().join(&changed);
+                let content = util::fs::read_from_path(repo.path.join(&changed))?;
+                let mut lines = content.lines().filter(|line| !line.is_empty());
+                let header = lines.next().expect("the fixture data frame has a header");
+                let mut content = format!("{header},added_on_branch\n");
+                for line in lines {
+                    content.push_str(&format!("{line},x\n"));
+                }
+                util::fs::write_to_path(&edited, &content)?;
+                workspaces::files::add(&writer, &edited).await?;
+                let head = workspaces::commit(&writer, &body("Editing a data frame"), branch)
+                    .await?;
+
+                let rebased = workspaces::rebase(&rebased, branch).await?;
+                assert_eq!(rebased.commit.id, head.id);
+                assert_eq!(
+                    index_status(&rebased, &changed)?,
+                    IndexStatus::Missing,
+                    "an index recording no source at a path the branch changed should be retired"
+                );
+                assert!(
+                    is_indexed(&rebased, untouched)?,
+                    "an index at a path the branch left alone should stay"
+                );
+
+                let recorded = workspaces::rebase(&recorded, branch).await?;
+                assert_eq!(index_status(&recorded, &changed)?, IndexStatus::OtherFile);
+                let row = json!({"file": "x.jpg", "label": "dog", "min_x": 1, "min_y": 2, "width": 3, "height": 4});
+                assert!(
+                    matches!(
+                        rows::add(&repo, &recorded, &changed, &row),
+                        Err(OxenError::WorkspaceStaleStagedIndex(_))
+                    ),
+                    "an edit to an index of the file before the rebase should be refused"
+                );
+                let schema = columns::add_column_metadata(
+                    &repo,
+                    &recorded,
+                    changed.clone(),
+                    "added_on_branch".to_string(),
+                    &json!({"note": "added on the branch"}),
+                )?;
+                assert!(
+                    schema.fields.iter().any(|field| field.name == "added_on_branch"),
+                    "column metadata should be set against the file at the path, not the old index"
+                );
+
+                let added = committer.dir().join("added.txt");
+                util::fs::write_to_path(&added, "Added in the workspace")?;
+                workspaces::files::add(&committer, &added).await?;
+                workspaces::commit(&committer, &body("Committing past the branch's edit"), branch)
+                    .await?;
+                let committer = workspaces::get(&repo, &committer.id)?
+                    .expect("a named workspace outlives its commit");
+                assert_eq!(
+                    index_status(&committer, &changed)?,
+                    IndexStatus::Missing,
+                    "a commit that lands the branch's edit should retire the index it leaves out of date"
+                );
+
+                // A commit whose comparison fails is refused before the branch moves.
+                let refused = named("committed-with-an-unreadable-index").await?;
+                let unreadable = duckdb_indexes_dir(&refused.dir()).join("unreadable");
+                util::fs::create_dir_all(&unreadable)?;
+                util::fs::write_to_path(unreadable.join("db"), "not a database")?;
+                let staged = refused.dir().join("refused.txt");
+                util::fs::write_to_path(&staged, "Staged in the workspace")?;
+                workspaces::files::add(&refused, &staged).await?;
+                let head = branches::get_by_name(&repo, branch)?.commit_id;
+                let result =
+                    workspaces::commit(&refused, &body("Committing past an unreadable index"), branch)
+                        .await;
+                assert!(result.is_err(), "a commit whose comparison fails should be refused");
+                assert_eq!(
+                    branches::get_by_name(&repo, branch)?.commit_id,
+                    head,
+                    "a refused commit should leave the branch where it was"
+                );
+            }
+
             Ok(())
         })
         .await
@@ -2446,140 +2569,5 @@ mod tests {
         config.is_editable = false;
         config.workspace_commit_id = commit_id.to_string();
         workspaces::write_config(&workspace.dir(), &config)
-    }
-
-    /// A move of a workspace's base retires the indexes it leaves passing for the wrong file: one
-    /// with no recorded source at a path the branch changed goes, by a rebase and by a commit that
-    /// lands other writers' changes, while one at a path the branch left alone stays. An index that
-    /// records its source stays, and refuses edits until it is built again.
-    #[tokio::test]
-    async fn test_base_move_retires_indexes_it_leaves_out_of_date() -> Result<(), OxenError> {
-        if std::env::consts::OS == "windows" {
-            return Ok(());
-        }
-        test::run_bounding_box_csv_repo_test_fully_committed_async(|repo| async move {
-            let changed = test::test_bounding_box_csv();
-            let untouched = Path::new("untouched.csv");
-            util::fs::write_to_path(repo.path.join(untouched), "a,b\n1,2\n")?;
-            repositories::add(&repo, repo.path.join(untouched)).await?;
-            let base = repositories::commit(&repo, "Adding a data frame the branch leaves alone")?;
-            let body = |message: &str| NewCommitBody {
-                author: "author".to_string(),
-                email: "email".to_string(),
-                message: message.to_string(),
-            };
-            let named = |name: &'static str| {
-                let (repo, base) = (&repo, &base);
-                async move {
-                    workspaces::create_with_name(repo, base, name, Some(name.to_string()), true)
-                        .await
-                }
-            };
-            // Leaves the index of `path` as a version of oxen that recorded no source left it.
-            let forget_source = |workspace: &Workspace, path: &Path| {
-                with_df_db_manager(&duckdb_path(workspace, path), |manager| {
-                    manager.with_conn(|conn| {
-                        conn.execute_batch(&format!("DROP TABLE \"{INDEX_SOURCE_TABLE}\";"))?;
-                        Ok(())
-                    })
-                })
-            };
-
-            let rebased = named("rebased-with-unrecorded-indexes").await?;
-            let recorded = named("rebased-with-a-recorded-index").await?;
-            let committer = named("committed-with-an-unrecorded-index").await?;
-            for workspace in [&rebased, &recorded, &committer] {
-                index(&repo, workspace, &changed).await?;
-            }
-            index(&repo, &rebased, untouched).await?;
-            forget_source(&rebased, &changed)?;
-            forget_source(&rebased, untouched)?;
-            forget_source(&committer, &changed)?;
-            assert!(is_indexed(&rebased, &changed)?);
-
-            // The branch adds a column to one data frame.
-            let writer = named("writer").await?;
-            let edited = writer.dir().join(&changed);
-            let content = util::fs::read_from_path(repo.path.join(&changed))?;
-            let mut lines = content.lines().filter(|line| !line.is_empty());
-            let header = lines.next().expect("the fixture data frame has a header");
-            let mut content = format!("{header},added_on_branch\n");
-            for line in lines {
-                content.push_str(&format!("{line},x\n"));
-            }
-            util::fs::write_to_path(&edited, &content)?;
-            workspaces::files::add(&writer, &edited).await?;
-            let head = workspaces::commit(&writer, &body("Editing a data frame"), DEFAULT_BRANCH_NAME)
-                .await?;
-
-            let rebased = workspaces::rebase(&rebased, DEFAULT_BRANCH_NAME).await?;
-            assert_eq!(rebased.commit.id, head.id);
-            assert_eq!(
-                index_status(&rebased, &changed)?,
-                IndexStatus::Missing,
-                "an index recording no source at a path the branch changed should be retired"
-            );
-            assert!(
-                is_indexed(&rebased, untouched)?,
-                "an index at a path the branch left alone should stay"
-            );
-
-            let recorded = workspaces::rebase(&recorded, DEFAULT_BRANCH_NAME).await?;
-            assert_eq!(index_status(&recorded, &changed)?, IndexStatus::OtherFile);
-            let row = json!({"file": "x.jpg", "label": "dog", "min_x": 1, "min_y": 2, "width": 3, "height": 4});
-            assert!(
-                matches!(
-                    rows::add(&repo, &recorded, &changed, &row),
-                    Err(OxenError::WorkspaceStaleStagedIndex(_))
-                ),
-                "an edit to an index of the file before the rebase should be refused"
-            );
-            let schema = columns::add_column_metadata(
-                &repo,
-                &recorded,
-                changed.clone(),
-                "added_on_branch".to_string(),
-                &json!({"note": "added on the branch"}),
-            )?;
-            assert!(
-                schema.fields.iter().any(|field| field.name == "added_on_branch"),
-                "column metadata should be set against the file at the path, not the old index"
-            );
-
-            let added = committer.dir().join("added.txt");
-            util::fs::write_to_path(&added, "Added in the workspace")?;
-            workspaces::files::add(&committer, &added).await?;
-            workspaces::commit(&committer, &body("Committing past the branch's edit"), DEFAULT_BRANCH_NAME)
-                .await?;
-            let committer = workspaces::get(&repo, &committer.id)?
-                .expect("a named workspace outlives its commit");
-            assert_eq!(
-                index_status(&committer, &changed)?,
-                IndexStatus::Missing,
-                "a commit that lands the branch's edit should retire the index it leaves out of date"
-            );
-
-            // A commit whose comparison fails is refused before the branch moves.
-            let refused = named("committed-with-an-unreadable-index").await?;
-            let unreadable = duckdb_indexes_dir(&refused.dir()).join("unreadable");
-            util::fs::create_dir_all(&unreadable)?;
-            util::fs::write_to_path(unreadable.join("db"), "not a database")?;
-            let staged = refused.dir().join("refused.txt");
-            util::fs::write_to_path(&staged, "Staged in the workspace")?;
-            workspaces::files::add(&refused, &staged).await?;
-            let head = branches::get_by_name(&repo, DEFAULT_BRANCH_NAME)?.commit_id;
-            let result =
-                workspaces::commit(&refused, &body("Committing past an unreadable index"), DEFAULT_BRANCH_NAME)
-                    .await;
-            assert!(result.is_err(), "a commit whose comparison fails should be refused");
-            assert_eq!(
-                branches::get_by_name(&repo, DEFAULT_BRANCH_NAME)?.commit_id,
-                head,
-                "a refused commit should leave the branch where it was"
-            );
-
-            Ok(())
-        })
-        .await
     }
 }
