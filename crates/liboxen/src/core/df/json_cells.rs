@@ -41,7 +41,7 @@ fn within_limit(cells: u64, limit: u64) -> Result<(), OxenError> {
 /// null where it lacks the key, so the count can far exceed the document's size.
 fn count(json: &[u8]) -> Result<u64, serde_json::Error> {
     let mut root = Place::default();
-    Record(&mut root).deserialize(&mut serde_json::Deserializer::from_slice(json))?;
+    record(&mut root, json)?;
     // A top-level object is one row, and a top-level array's elements are its rows.
     Ok(root.cells(1))
 }
@@ -64,10 +64,18 @@ fn count_lines(mut reader: impl BufRead) -> Result<(u64, u64), OxenError> {
         if json.trim_ascii().is_empty() {
             continue;
         }
-        Record(&mut row).deserialize(&mut serde_json::Deserializer::from_slice(json))?;
+        record(&mut row, json)?;
         row_count += 1;
     }
     Ok((row.cells(row_count), bytes))
+}
+
+/// Reads the one JSON value `json` holds into `place`, failing when anything but whitespace follows
+/// it.
+fn record(place: &mut Place, json: &[u8]) -> Result<(), serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_slice(json);
+    Record(place).deserialize(&mut deserializer)?;
+    deserializer.end()
 }
 
 /// What a JSON document holds at one place in its nesting, across every value found there.
@@ -251,6 +259,12 @@ mod tests {
             assert_eq!(cells_in(&df)?, cells, "polars fills as many cells: {json}");
         }
         assert!(count(b"[{\"a\": 1}").is_err(), "a truncated document fails");
+        assert!(count(b"{\"a\": 1} []").is_err(), "a second value fails");
+        assert_eq!(
+            count(b"{\"a\": 1} \n")?,
+            1,
+            "whitespace may follow the value"
+        );
 
         // Every line is a row, and a blank line is none.
         let lines = "{\"a\": [{\"k0\": 0}, {\"k1\": 0}]}\n\n{\"b\": 1}\n{\"a\": [{\"k2\": 0}]}";
@@ -261,6 +275,10 @@ mod tests {
             .with_json_format(JsonFormat::JsonLines)
             .finish()?;
         assert_eq!(cells_in(&df)?, cells, "polars fills as many cells");
+        assert!(
+            count_lines("{\"a\": 1}\n{\"a\": 1} trailing\n".as_bytes()).is_err(),
+            "a line with more than one value fails"
+        );
 
         // Rows of one-letter keys with one-digit values are as dense as flat rows get, and stay
         // under the cells per byte a large file of JSON lines may fill.
