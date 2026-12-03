@@ -71,7 +71,8 @@ impl RunCmd for EmbeddingsIndexCmd {
                 Path::new(path),
                 column,
                 use_background_thread,
-            )?;
+            )
+            .await?;
             Ok(())
         } else {
             Err(anyhow::anyhow!("Data frame is already indexed."))

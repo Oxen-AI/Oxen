@@ -35,12 +35,14 @@ pub async fn create(req: HttpRequest, bytes: Bytes) -> Result<HttpResponse, Oxen
     let data = String::from_utf8(bytes.to_vec()).expect("Could not parse bytes as utf8");
 
     // If the json has an outer property of "data", serialize the inner object
-    let json_value: serde_json::Value = serde_json::from_str(&data)?;
+    let mut json_value: serde_json::Value = serde_json::from_str(&data)?;
     // TODO why do we support both?
-    let data = if let Some(data_obj) = json_value.get("data") {
-        data_obj
-    } else {
-        &json_value
+    let data = match json_value
+        .as_object_mut()
+        .and_then(|object| object.remove("data"))
+    {
+        Some(data_obj) => data_obj,
+        None => json_value,
     };
 
     log::info!(
@@ -61,12 +63,7 @@ pub async fn create(req: HttpRequest, bytes: Bytes) -> Result<HttpResponse, Oxen
         return Err(OxenHttpError::DatasetNotIndexed(file_path.into()));
     }
 
-    let row_df = {
-        let data = data.clone();
-        tasks::spawn_blocking(move || rows::add(&repo, &workspace, &file_path, &data))
-            .await
-            .map_err(OxenError::from)??
-    };
+    let row_df = rows::add(&workspace, &file_path, data).await?;
     let row_id: Option<String> = rows::get_row_id(&row_df)?;
 
     let opts = DFOpts::empty();
@@ -155,12 +152,14 @@ pub async fn update(req: HttpRequest, bytes: Bytes) -> Result<HttpResponse, Oxen
     };
 
     // If the json has an outer property of "data", serialize the inner object
-    let json_value: serde_json::Value = serde_json::from_str(&data)?;
+    let mut json_value: serde_json::Value = serde_json::from_str(&data)?;
     // TODO why do we allow both?
-    let data = if let Some(data_obj) = json_value.get("data") {
-        data_obj
-    } else {
-        &json_value
+    let data = match json_value
+        .as_object_mut()
+        .and_then(|object| object.remove("data"))
+    {
+        Some(data_obj) => data_obj,
+        None => json_value,
     };
 
     // Assumes the workspace is already created
@@ -180,12 +179,7 @@ pub async fn update(req: HttpRequest, bytes: Bytes) -> Result<HttpResponse, Oxen
         return Err(OxenHttpError::DatasetNotIndexed(file_path.into()));
     }
 
-    let modified_row = {
-        let data = data.clone();
-        tasks::spawn_blocking(move || rows::update(&repo, &workspace, &file_path, &row_id, &data))
-            .await
-            .map_err(OxenError::from)??
-    };
+    let modified_row = rows::update(&workspace, &file_path, &row_id, data).await?;
 
     let row_id = rows::get_row_id(&modified_row)?;
 
@@ -229,11 +223,7 @@ pub async fn delete(req: HttpRequest, _bytes: Bytes) -> Result<HttpResponse, Oxe
         return Err(OxenHttpError::DatasetNotIndexed(file_path.into()));
     }
 
-    let df = {
-        tasks::spawn_blocking(move || rows::delete(&repo, &workspace, &file_path, &row_id))
-            .await
-            .map_err(OxenError::from)??
-    };
+    let df = rows::delete(&workspace, &file_path, &row_id).await?;
     let schema = Schema::from_polars(df.schema());
     Ok(HttpResponse::Ok().json(JsonDataFrameRowResponse {
         data_frame: JsonDataFrameViews {
@@ -265,11 +255,13 @@ pub async fn batch_update(req: HttpRequest, bytes: Bytes) -> Result<HttpResponse
         ));
     };
 
-    let json_value: serde_json::Value = serde_json::from_str(&data)?;
-    let data = if let Some(data_obj) = json_value.get("data") {
-        data_obj
-    } else {
-        &json_value
+    let mut json_value: serde_json::Value = serde_json::from_str(&data)?;
+    let data = match json_value
+        .as_object_mut()
+        .and_then(|object| object.remove("data"))
+    {
+        Some(data_obj) => data_obj,
+        None => json_value,
     };
 
     let Some(workspace) = repositories::workspaces::get_async(&repo, &workspace_id).await? else {
@@ -286,12 +278,7 @@ pub async fn batch_update(req: HttpRequest, bytes: Bytes) -> Result<HttpResponse
         return Err(OxenHttpError::DatasetNotIndexed(file_path.into()));
     }
 
-    let modified_rows = {
-        let data = data.clone();
-        tasks::spawn_blocking(move || rows::batch_update(&repo, &workspace, &file_path, &data))
-            .await
-            .map_err(OxenError::from)??
-    };
+    let modified_rows = rows::batch_update(&workspace, &file_path, data).await?;
 
     let mut responses = Vec::new();
 

@@ -468,7 +468,8 @@ impl Drop for TemporaryWorkspace {
         }
         let workspace = self.workspace.clone();
         std::thread::spawn(move || {
-            if let Err(e) = delete(&workspace) {
+            let guard = futures::executor::block_on(repo_locks::take_workspace_lock(&workspace));
+            if let Err(e) = delete_locked(&workspace, &guard) {
                 log::error!("Failed to delete temporary workspace: {e}");
             }
         });
@@ -569,11 +570,16 @@ pub fn get_non_editable_by_commit_id(
     ))
 }
 
-/// Delete `workspace`, waiting for its lock. Takes the lock without loading the workspace again,
-/// so a workspace whose config is unreadable or missing still deletes.
-pub fn delete(workspace: &Workspace) -> Result<(), OxenError> {
-    let guard = repo_locks::take_workspace_lock(workspace);
-    delete_locked(workspace, &guard)
+/// Delete `workspace`, waiting for its lock without holding a thread. Takes the lock without
+/// loading the workspace again, so a workspace whose config is unreadable or missing still deletes.
+/// The delete runs as a task of its own, so it finishes even when the caller stops waiting for it.
+pub async fn delete(workspace: &Workspace) -> Result<(), OxenError> {
+    let workspace = workspace.clone();
+    tasks::spawn(async move {
+        let guard = repo_locks::take_workspace_lock(&workspace).await;
+        tasks::spawn_blocking(move || delete_locked(&workspace, &guard)).await?
+    })
+    .await?
 }
 
 /// [`delete`] for a caller that holds `workspace`'s lock.
@@ -618,12 +624,6 @@ pub(crate) fn delete_locked(
     Ok(())
 }
 
-/// [`delete`], off the async worker.
-pub async fn delete_async(workspace: &Workspace) -> Result<(), OxenError> {
-    let workspace = workspace.clone();
-    tasks::spawn_blocking(move || delete(&workspace)).await?
-}
-
 pub fn clear(repo: &LocalRepository) -> Result<(), OxenError> {
     let workspaces_dir = Workspace::workspaces_dir(repo);
     if !workspaces_dir.exists() {
@@ -646,9 +646,12 @@ pub fn clear(repo: &LocalRepository) -> Result<(), OxenError> {
 }
 
 /// Point `workspace` at `new_commit_id`, waiting for its lock.
-pub fn update_commit(workspace: &Workspace, new_commit_id: &str) -> Result<(), OxenError> {
-    let (guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    update_commit_locked(&workspace, new_commit_id, &guard)
+pub async fn update_commit(workspace: &Workspace, new_commit_id: &str) -> Result<(), OxenError> {
+    let new_commit_id = new_commit_id.to_string();
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, guard| {
+        update_commit_locked(workspace, &new_commit_id, guard)
+    })
+    .await
 }
 
 /// [`update_commit`] for a caller that holds `workspace`'s lock, retiring the data frame indexes
@@ -926,6 +929,47 @@ mod tests {
     use crate::test;
     use crate::util;
     use time::Duration;
+
+    // An edit waiting for a workspace's lock keeps no blocking thread, so blocking work still runs
+    // on a runtime with only one. A test of its own, since other tests run blocking work that waits
+    // on other blocking work.
+    #[test]
+    fn test_edit_waits_for_the_lock_without_a_thread() -> Result<(), OxenError> {
+        use std::time::Duration as StdDuration;
+
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()?
+            .block_on(test::run_one_commit_local_repo_test_async(
+                |repo| async move {
+                    let head = repositories::commits::head_commit(&repo)?;
+                    let workspace =
+                        create_with_name(&repo, &head, "wid-waiting", None, true).await?;
+                    let lock = repo_locks::lock_workspace(&workspace).await?;
+                    let waiting_unstage = {
+                        let workspace = workspace.clone();
+                        tasks::spawn(async move {
+                            repositories::workspaces::files::unstage(
+                                &workspace,
+                                Path::new("absent"),
+                            )
+                            .await
+                        })
+                    };
+                    repo_locks::wait_for_lock_waiter(&workspace).await;
+                    tokio::time::timeout(StdDuration::from_secs(10), tasks::spawn_blocking(|| ()))
+                        .await
+                        .expect("blocking work should run while an edit waits for the lock")?;
+                    drop(lock);
+                    assert!(
+                        !waiting_unstage.await??,
+                        "the workspace has nothing staged at the path"
+                    );
+                    Ok(())
+                },
+            ))
+    }
 
     // Each case works in a corner of the repository no other case touches, and a case that commits
     // through a workspace commits to a branch of its own. The first case adds a directory to the
@@ -1404,12 +1448,12 @@ mod tests {
             &path
         )?);
 
-        // A sync edit waits on the lock too.
+        // An unstage waits on the lock too.
         let lock = repo_locks::lock_workspace(&locked_workspace).await?;
         let waiting_unstage = {
             let (workspace, path) = (locked_workspace.clone(), path.clone());
-            tasks::spawn_blocking(move || {
-                repositories::workspaces::files::unstage(&workspace, path)
+            tasks::spawn(async move {
+                repositories::workspaces::files::unstage(&workspace, &path).await
             })
         };
         repo_locks::wait_for_lock_waiter(&locked_workspace).await;
@@ -1458,7 +1502,7 @@ mod tests {
         let config_path =
             Workspace::existing_config_path_from_dir(&dir).expect("a new workspace has a config");
         util::fs::remove_file(&config_path)?;
-        delete(&configless)?;
+        delete(&configless).await?;
         assert!(
             !dir.exists(),
             "a workspace whose config is gone should still delete"
@@ -1537,7 +1581,7 @@ mod tests {
 
         let reader = get_staged_db_manager(&workspace.workspace_repo)?;
 
-        assert!(repositories::workspaces::delete(&workspace).is_err());
+        assert!(repositories::workspaces::delete(&workspace).await.is_err());
         assert!(workspace.dir().exists());
         assert!(
             repositories::workspaces::get_by_name(repo, "named-held-delete")?.is_some(),
@@ -1551,7 +1595,7 @@ mod tests {
 
         drop(after);
         drop(reader);
-        repositories::workspaces::delete(&workspace)?;
+        repositories::workspaces::delete(&workspace).await?;
         assert!(!workspace.dir().exists());
 
         let body = commit_body("Committing a deleted workspace");
@@ -1717,7 +1761,7 @@ mod tests {
         assert_eq!(reloaded.created_at, None);
 
         // Rewriting the config must not choke on the absent timestamp.
-        repositories::workspaces::update_commit(&reloaded, &commit.id)?;
+        repositories::workspaces::update_commit(&reloaded, &commit.id).await?;
         let after_update = repositories::workspaces::get(repo, "ws-legacy")?
             .expect("workspace should still load after its commit is updated");
         assert_eq!(after_update.created_at, None);
@@ -1744,7 +1788,7 @@ mod tests {
         assert_eq!(reloaded.created_at, workspace.created_at);
 
         // Writing moves it onto the current name and leaves only one config behind.
-        repositories::workspaces::update_commit(&reloaded, &commit.id)?;
+        repositories::workspaces::update_commit(&reloaded, &commit.id).await?;
         assert!(current_path.exists());
         assert!(!legacy_path.exists());
 

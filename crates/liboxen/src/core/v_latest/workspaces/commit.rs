@@ -240,8 +240,8 @@ async fn commit_inner(
 /// A branch that moves after the rebase read its head leaves the workspace behind again.
 pub async fn rebase(workspace: &Workspace, branch_name: &str) -> Result<Workspace, OxenError> {
     let branch_name = branch_name.to_string();
-    repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
-        tasks::spawn_blocking(move || rebase_locked(&workspace, &branch_name, &guard)).await?
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, guard| {
+        rebase_locked(workspace, &branch_name, guard)
     })
     .await
 }
@@ -1153,7 +1153,7 @@ mod tests {
             let path = test::test_bounding_box_csv();
             repositories::workspaces::data_frames::index(&repo, &workspace, &path).await?;
             let row = serde_json::json!({"file": "images/added.jpg", "label": "dog", "min_x": 1.0, "min_y": 2.0, "width": 3, "height": 4});
-            repositories::workspaces::data_frames::rows::add(&repo, &workspace, &path, &row)?;
+            repositories::workspaces::data_frames::rows::add(&workspace, &path, row).await?;
 
             let body = NewCommitBody {
                 author: "author".to_string(),
@@ -1226,11 +1226,11 @@ mod tests {
             repositories::workspaces::data_frames::index(&repo, &workspace, &path).await?;
             let row = |file: &str| serde_json::json!({"file": file, "label": "dog", "min_x": 1.0, "min_y": 2.0, "width": 3, "height": 4});
             repositories::workspaces::data_frames::rows::add(
-                &repo,
                 &workspace,
                 &path,
-                &row("images/first.jpg"),
-            )?;
+                row("images/first.jpg"),
+            )
+            .await?;
 
             let body = |message: &str| NewCommitBody {
                 author: "author".to_string(),
@@ -1242,23 +1242,18 @@ mod tests {
             let first_body = body("Add a row");
             let paused_commit =
                 commit_then_clear_pause(PausePoint::BeforeRefUpdate, &workspace, &first_body);
-            // The edit holds the workspace as loaded before the commit moved it. It waits for the
-            // lock on a thread of its own, since the paused commit runs on this test's thread.
+            // The edit holds the workspace as loaded before the commit moved it, and waits for the
+            // lock while the paused commit holds it.
             let edit = async {
                 reached
                     .await
                     .expect("the commit should reach the branch update");
-                let adding = {
-                    let (repo, workspace, path) = (repo.clone(), workspace.clone(), path.clone());
-                    let during = row("images/during.jpg");
-                    tasks::spawn_blocking(move || {
-                        repositories::workspaces::data_frames::rows::add(
-                            &repo, &workspace, &path, &during,
-                        )
-                    })
-                };
+                let adding = repositories::workspaces::data_frames::rows::add(&workspace,
+                    &path,
+                    row("images/during.jpg"),
+                );
                 let (added, ()) = tokio::join!(adding, resume_once_an_edit_waits(&workspace, resume));
-                added??;
+                added?;
                 Ok::<_, OxenError>(())
             };
             let (committed, edited) = tokio::join!(paused_commit, edit);

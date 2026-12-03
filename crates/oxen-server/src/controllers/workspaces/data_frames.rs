@@ -292,18 +292,15 @@ pub async fn put_schema_metadata(
     };
     let file_path = PathBuf::from(path_param(&req, "path")?);
 
-    let parsed_json: serde_json::Value = serde_json::from_str(&body)?;
-    let Some(metadata) = parsed_json.get("metadata").cloned() else {
+    let mut parsed_json: serde_json::Value = serde_json::from_str(&body)?;
+    let Some(metadata) = parsed_json.get_mut("metadata").map(serde_json::Value::take) else {
         return Err(OxenHttpError::BasicError("metadata is required".into()));
     };
 
-    tasks::spawn_blocking(move || {
-        repositories::workspaces::data_frames::schemas::add_schema_metadata(
-            &repo, &workspace, &file_path, &metadata,
-        )
-    })
-    .await
-    .map_err(OxenError::from)??;
+    repositories::workspaces::data_frames::schemas::add_schema_metadata(
+        &workspace, &file_path, metadata,
+    )
+    .await?;
 
     Ok(HttpResponse::Ok().json(StatusMessage::resource_updated()))
 }
@@ -550,11 +547,7 @@ pub async fn put(req: HttpRequest, body: String) -> Result<HttpResponse, OxenHtt
     if !is_indexed && to_index {
         repositories::workspaces::data_frames::index(&repo, &workspace, &file_path).await?;
     } else if is_indexed && !to_index {
-        tasks::spawn_blocking(move || {
-            repositories::workspaces::data_frames::unindex(&workspace, &file_path)
-        })
-        .await
-        .map_err(OxenError::from)??;
+        repositories::workspaces::data_frames::unindex(&workspace, &file_path).await?;
     }
 
     Ok(HttpResponse::Ok().json(StatusMessage::resource_updated()))
@@ -781,11 +774,11 @@ mod tests {
         let file_path = std::path::Path::new("data/stale.csv");
         repositories::workspaces::data_frames::index(&repo, &workspace, file_path).await?;
         repositories::workspaces::data_frames::rows::add(
-            &repo,
             &workspace,
             file_path,
-            &json!({"col_a": 5, "col_b": 6}),
-        )?;
+            json!({"col_a": 5, "col_b": 6}),
+        )
+        .await?;
         assert_eq!(
             repositories::workspaces::data_frames::count(&workspace, file_path)?,
             3

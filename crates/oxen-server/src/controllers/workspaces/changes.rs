@@ -168,10 +168,7 @@ pub async fn unstage(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
             .json(StatusMessageDescription::workspace_not_found(workspace_id)));
     };
 
-    let unstaged = tasks::spawn_blocking(move || unstage_file(&workspace, &path))
-        .await
-        .map_err(OxenError::from)??;
-    if unstaged {
+    if repositories::workspaces::files::unstage(&workspace, &path).await? {
         Ok(HttpResponse::Ok().json(StatusMessage::resource_deleted()))
     } else {
         Ok(HttpResponse::NotFound().json(StatusMessage::resource_not_found()))
@@ -223,29 +220,28 @@ pub async fn unstage_many(
     // referenced elsewhere. In order to cleanup eagerly here we would
     // need the staged DB to track whether the version was newly added
     // or already existed.
-    let err_paths = tasks::spawn_blocking(move || -> Result<Vec<PathBuf>, OxenError> {
-        // One handle for the whole pass, which the unstages below share rather than reopen.
-        let staged_db = get_staged_db_manager(&workspace.workspace_repo)?;
+    let workspace_repo = workspace.workspace_repo.clone();
+    let (staged, mut err_paths) = tasks::spawn_blocking(move || {
+        let staged_db = get_staged_db_manager(&workspace_repo)?;
+        let mut staged = vec![];
         let mut err_paths = vec![];
         for path in paths_to_remove {
             match staged_db.read_from_staged_db(&path) {
-                Ok(Some(_)) => {}
-                Ok(None) => continue,
+                Ok(Some(_)) => staged.push(path),
+                Ok(None) => {}
                 Err(e) => {
                     tracing::error!(oxen.file_path = %path.display(), exception.message = ?e, "Failed to read a staged entry");
                     err_paths.push(path);
-                    continue;
                 }
             }
-            if let Err(e) = unstage_file(&workspace, &path) {
-                log::debug!("Failed to unstage file {path:?}: {e:?}");
-                err_paths.push(path);
-            }
         }
-        Ok(err_paths)
+        Ok::<_, OxenError>((staged, err_paths))
     })
     .await
     .map_err(OxenError::from)??;
+    err_paths.extend(
+        repositories::workspaces::files::remove_files_from_staged_db(&workspace, staged).await?,
+    );
 
     if err_paths.is_empty() {
         Ok(HttpResponse::Ok().json(StatusMessage::resource_deleted()))
@@ -255,14 +251,4 @@ pub async fn unstage_many(
             status: StatusMessage::resource_not_found(),
         }))
     }
-}
-
-/// Unstage the file at `path`, discarding a data frame's staged edits with it, or `false` if the
-/// workspace has nothing staged there.
-fn unstage_file(workspace: &Workspace, path: &Path) -> Result<bool, OxenError> {
-    if !repositories::workspaces::files::exists(workspace, path)? {
-        return Ok(false);
-    }
-    repositories::workspaces::files::unstage(workspace, path)?;
-    Ok(true)
 }

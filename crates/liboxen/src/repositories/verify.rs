@@ -1182,7 +1182,7 @@ mod tests {
             )
             .await?;
             let absent = "deadbeefdeadbeefdeadbeefdeadbeef";
-            workspaces::update_commit(&workspace, absent)?;
+            workspaces::update_commit(&workspace, absent).await?;
 
             let report = verify_repo(&repo).await?;
 
