@@ -67,16 +67,15 @@ pub fn list_directory_w_version(
     revision: &str,
     paginate_opts: &PaginateOpts,
 ) -> Result<PaginatedDirEntries, OxenError> {
-    let revision_str = revision.to_string();
-    let branch = repositories::branches::get_by_name(repo, &revision_str).ok();
-    let commit = repositories::revisions::get(repo, &revision_str)?;
+    let branch = repositories::branches::get_by_name(repo, revision).ok();
+    let commit = repositories::revisions::get(repo, revision)?;
     let parsed_resource = ParsedResource {
         path: directory.to_path_buf(),
         commit,
         workspace: None,
         branch,
-        version: PathBuf::from(&revision_str),
-        resource: PathBuf::from(&revision_str).join(directory),
+        version: PathBuf::from(revision),
+        resource: Path::new(revision).join(directory),
     };
     core::v_latest::entries::list_directory(repo, directory, &parsed_resource, paginate_opts)
 }
@@ -94,15 +93,14 @@ pub fn list_directory_w_workspace_depth(
     let _perf = crate::perf_guard!("entries::list_directory_w_workspace");
 
     let _perf_setup = crate::perf_guard!("entries::list_directory_w_workspace_setup");
-    let revision_str = revision.to_string();
     let version_str = if let Some(workspace) = workspace.clone() {
         workspace.id.clone()
     } else {
-        revision_str.clone()
+        revision.to_string()
     };
 
-    let branch = repositories::branches::get_by_name(repo, &revision_str).ok();
-    let commit = repositories::revisions::get(repo, &revision_str)?;
+    let branch = repositories::branches::get_by_name(repo, revision).ok();
+    let commit = repositories::revisions::get(repo, revision)?;
     let parsed_resource = ParsedResource {
         path: directory.to_path_buf(),
         commit,
