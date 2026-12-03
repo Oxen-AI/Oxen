@@ -1009,6 +1009,46 @@ mod tests {
         assert_eq!(headers.get(header::CONTENT_RANGE).unwrap(), "bytes */5");
         assert!(body.is_empty(), "a 416 carries no part: {body:?}");
 
+        // The client's large-file download reads a file in chunks through `/chunk`, which answers
+        // with exactly the chunk asked for and refuses one running past the end of the file.
+        let chunk_app = actix_web::test::init_service(
+            App::new()
+                .app_data(OxenAppData::new(sync_dir.clone()))
+                .service(web::scope("/oxen/{namespace}/{repo_name}").service(services::chunk())),
+        )
+        .await;
+        for (start, size, expected) in [
+            (1, 3, Some("ell")),
+            (0, 5, Some("Hello")),
+            (2, 0, Some("")),
+            (3, 3, None),
+            (5, 1, None),
+            (9, 0, None),
+        ] {
+            let req = actix_web::test::TestRequest::get()
+                .uri(&format!(
+                    "/oxen/{namespace}/{repo_name}/chunk/main/data/hello.txt\
+                     ?chunk_start={start}&chunk_size={size}"
+                ))
+                .to_request();
+            let resp = actix_web::test::call_service(&chunk_app, req).await;
+            let status = resp.status();
+            let length = resp.headers().get(header::CONTENT_LENGTH).cloned();
+            let body = actix_http::body::to_bytes(resp.into_body())
+                .await
+                .expect("the chunk's body should collect");
+            match expected {
+                Some(chunk) => {
+                    assert_eq!(status, StatusCode::OK, "chunk {start}+{size}");
+                    assert_eq!(body, chunk, "chunk {start}+{size}");
+                    if size > 0 {
+                        assert_eq!(length.unwrap(), size.to_string().as_str());
+                    }
+                }
+                None => assert_eq!(status, StatusCode::BAD_REQUEST, "chunk {start}+{size}"),
+            }
+        }
+
         // A copy that is still current revalidates with a 304 and no body, on GET and HEAD, and
         // whatever Range the request also sends. A weak tag for the same content matches too.
         let weak = format!("W/{etag}");
