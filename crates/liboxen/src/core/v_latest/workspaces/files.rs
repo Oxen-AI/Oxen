@@ -136,14 +136,7 @@ async fn add_stored_version_file_locked(
     let file =
         VersionFileToStage::prepare_stored(&committed, dst_path.to_path_buf(), file_hash, inspect)
             .await?;
-    let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-    stage_version_file(
-        workspace,
-        file,
-        &staged_db_manager,
-        &Arc::new(Mutex::new(HashSet::new())),
-    )
-    .await?;
+    stage_version_file(workspace, file, &Arc::new(Mutex::new(HashSet::new()))).await?;
 
     Ok(dst_path.to_path_buf())
 }
@@ -425,7 +418,6 @@ async fn add_version_files_locked(
     _guard: &WorkspaceGuard,
 ) -> Result<(Vec<PathBuf>, Vec<ErrorFileInfo>), OxenError> {
     let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
-    let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
     let moved_to = if workspace.commit.id == prepared_against {
         None
     } else {
@@ -441,7 +433,7 @@ async fn add_version_files_locked(
                 Some(committed) => file.prepare_again(workspace, committed).await?,
                 None => file,
             };
-            stage_version_file(workspace, file, &staged_db_manager, &seen_dirs).await
+            stage_version_file(workspace, file, &seen_dirs).await
         };
         match staged.await {
             Ok(_) => staged_paths.push(dst_path),

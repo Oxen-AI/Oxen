@@ -1046,13 +1046,13 @@ pub fn add_file_node_to_staged_db(
 pub(crate) async fn stage_version_file(
     workspace: &Workspace,
     file: VersionFileToStage,
-    staged_db_manager: &StagedDBManager,
     seen_dirs: &Arc<Mutex<HashSet<PathBuf>>>,
 ) -> Result<(), OxenError> {
     let relative_path = path_relative_to_dir(file.dst_path(), &workspace.base_repo.path)?;
     let workspace = workspace.clone();
-    let (staged_db_manager, seen_dirs) = (staged_db_manager.clone(), Arc::clone(seen_dirs));
+    let seen_dirs = Arc::clone(seen_dirs);
     tasks::spawn_blocking(move || {
+        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
         let (file, status, previous_metadata) = match file {
             VersionFileToStage::AlreadyCommitted { hash, .. } => {
                 return unstage_reverted(

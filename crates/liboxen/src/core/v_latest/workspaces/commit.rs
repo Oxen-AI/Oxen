@@ -1003,8 +1003,7 @@ mod tests {
             InspectedVersionFile::from_file(dst_path, hash, &path)
         })
         .await?;
-        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-        stage_version_file(workspace, file, &staged_db_manager, seen_dirs).await
+        stage_version_file(workspace, file, seen_dirs).await
     }
 
     // Commits of different workspaces to the same branch take turns, so the later one checks for
