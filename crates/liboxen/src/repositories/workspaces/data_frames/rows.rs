@@ -19,45 +19,45 @@ use std::path::Path;
 pub fn add(
     _repo: &LocalRepository,
     workspace: &Workspace,
-    file_path: impl AsRef<Path>,
+    file_path: &Path,
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
     let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::rows::add(&workspace, file_path.as_ref(), data)
+    core::v_latest::workspaces::data_frames::rows::add(&workspace, file_path, data)
 }
 
 /// Overwrite the row `row_id` with `data` and return it as staged.
 pub fn update(
     _repo: &LocalRepository,
     workspace: &Workspace,
-    path: impl AsRef<Path>,
+    path: &Path,
     row_id: &str,
     data: &serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
     let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::rows::update(&workspace, path.as_ref(), row_id, data)
+    core::v_latest::workspaces::data_frames::rows::update(&workspace, path, row_id, data)
 }
 
 /// Overwrite each `{row_id, value}` pair in `data` and return the ids updated.
 pub fn batch_update(
     _repo: &LocalRepository,
     workspace: &Workspace,
-    path: impl AsRef<Path>,
+    path: &Path,
     data: &serde_json::Value,
 ) -> Result<Vec<UpdateResult>, OxenError> {
     let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::rows::batch_update(&workspace, path.as_ref(), data)
+    core::v_latest::workspaces::data_frames::rows::batch_update(&workspace, path, data)
 }
 
 /// Remove the row `row_id` and return it as it was before the delete.
 pub fn delete(
     _repo: &LocalRepository,
     workspace: &Workspace,
-    path: impl AsRef<Path>,
+    path: &Path,
     row_id: &str,
 ) -> Result<DataFrame, OxenError> {
     let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::rows::delete(&workspace, path.as_ref(), row_id)
+    core::v_latest::workspaces::data_frames::rows::delete(&workspace, path, row_id)
 }
 
 pub fn get_by_id(
