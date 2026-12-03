@@ -10,13 +10,13 @@ Read the policy doc end-to-end before adding new IO. The patterns (Bracket, Sand
 
 ## `AtomicFile` — the only way production code writes to disk
 
-Every production filesystem write in this crate goes through `AtomicFile` in `fs.rs`:
+Every production filesystem write in this crate goes through `AtomicFile` in `fs/atomic_file.rs`:
 
 ```rust
 AtomicFile::new(target).<builders>.<terminal>()
 ```
 
-The builders are `.with_hash(expected)` and `.with_mtime(t)`; both default to `None` when omitted but cost nothing to add when the data justifies them — so reach for them every time:
+The builders are `.with_hash(expected)` and `.with_mtime(t)`. Both default to `None`. Add each one whenever its condition below holds:
 
 - **`.with_hash(expected)`** when the bytes are content-addressed (the canonical filename embeds the hash) or arrive from an untrusted / network source. On mismatch the publish aborts without touching the canonical path. `write` hashes the in-memory bytes before opening any temp file (verify-before-publish); the streaming and copy variants hash in-passing and drop the temp on mismatch. `move_from` compares the expected hash with the one its caller computed while writing the temp file.
 - **`.with_mtime(t)`** when publishing into the working tree so the `oxen status` size+mtime fast path stays effective on the next pass. The mtime is stamped on the temp file atomically with the rename, so a kill can never leave a complete-but-wrong-mtime file behind.
