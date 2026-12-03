@@ -307,6 +307,7 @@ fn child_entries(
                 if depth > 0 {
                     entry.children = nested_entries(
                         repo,
+                        dir,
                         &parsed_resource.path.join(dir.name()),
                         parsed_resource,
                         found_commits,
@@ -320,20 +321,19 @@ fn child_entries(
         .collect()
 }
 
-/// The sorted entries at `path`, `depth` levels down, or None when it's missing or empty.
+/// The sorted entries of `dir_node`, which is at `path`, `depth` levels down.
+/// None when the directory is missing or empty.
 fn nested_entries(
     repo: &LocalRepository,
+    dir_node: &DirNode,
     path: &Path,
     parsed_resource: &ParsedResource,
     found_commits: &mut HashMap<MerkleHash, Option<Commit>>,
     sort_opts: &SortOpts,
     depth: usize,
 ) -> Result<Option<Vec<MetadataEntry>>, OxenError> {
-    let Some(commit) = parsed_resource.commit.as_ref() else {
-        let revision = parsed_resource.version.to_string_lossy().into_owned();
-        return Err(OxenError::RevisionNotFound(revision.into()));
-    };
-    let Some(dir) = repositories::tree::get_dir_with_children(repo, commit, path, None)? else {
+    // Loading by path would read every directory hash in the commit to find this one.
+    let Some(dir) = CommitMerkleTree::read_depth(repo, dir_node.hash(), 1)? else {
         return Ok(None);
     };
 
