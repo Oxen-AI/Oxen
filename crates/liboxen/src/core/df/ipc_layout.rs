@@ -239,8 +239,12 @@ enum BufferUse {
     /// As the offsets of this many rows, each `width` bytes, decompressed to at most one more
     /// offset than the rows. A read takes the last offset, so it needs at least one.
     Offsets { rows: u64, width: u64 },
-    /// As variable-length values, decompressed to whatever length the buffer declares.
-    Variable,
+    /// As variable-length values up to the last offset, decompressed to whatever length the buffer
+    /// declares. A read takes none of it when the last offset is 0.
+    Values,
+    /// As a view column's data buffer, decompressed to whatever length the buffer declares. A read
+    /// decompresses every one, empty or not.
+    Variadic,
 }
 
 /// A field node: a column's length and null count.
@@ -331,7 +335,7 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
                     rows: len,
                     width: 4,
                 })?;
-                self.buffer(BufferUse::Variable)?;
+                self.buffer(BufferUse::Values)?;
             }
             PhysicalType::LargeBinary | PhysicalType::LargeUtf8 => {
                 self.buffer(validity)?;
@@ -339,7 +343,7 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
                     rows: len,
                     width: 8,
                 })?;
-                self.buffer(BufferUse::Variable)?;
+                self.buffer(BufferUse::Values)?;
             }
             PhysicalType::FixedSizeBinary => {
                 let ArrowDataType::FixedSizeBinary(size) = dtype else {
@@ -390,7 +394,7 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
                     malformed("a record batch has fewer variadic buffer counts than its schema")
                 })?;
                 for _ in 0..count {
-                    self.buffer(BufferUse::Variable)?;
+                    self.buffer(BufferUse::Variadic)?;
                 }
             }
         }
@@ -412,7 +416,7 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
             .ok_or_else(|| malformed("a record batch has fewer buffers than its schema"))?;
         let decompressed = match read {
             BufferUse::Skipped | BufferUse::Bitmap(0) | BufferUse::Fixed(0) => return Ok(()),
-            BufferUse::Variable if len == 0 => return Ok(()),
+            BufferUse::Values if len == 0 => return Ok(()),
             _ if !self.compressed => return Ok(()),
             _ => self.declared_len(offset, len)?,
         };
@@ -640,7 +644,7 @@ pub(super) mod tests {
 
         // A compressed buffer opens with its decompressed length. The string column's first data
         // buffer follows the integers' validity and values and its own validity and views.
-        let (data_start, _) = first_batch_buffer(&lz4, 4);
+        let (data_start, data_len) = first_batch_buffer(&lz4, 4);
         let mut bomb = lz4.clone();
         bomb[data_start..data_start + 8].copy_from_slice(&(1i64 << 34).to_le_bytes());
         assert!(refused(bomb), "string data decompressing to 16 GiB");
@@ -655,6 +659,12 @@ pub(super) mod tests {
             refused(empty),
             "an empty compressed buffer a read decompresses"
         );
+
+        // A read decompresses every data buffer of a view column, the string column's first
+        // among them.
+        let (no_data, count) = patched(&lz4, 4096, data_len, 0);
+        assert_eq!(count, 1, "the string column's first data buffer's length");
+        assert!(refused(no_data), "an empty compressed data buffer");
 
         // A read takes the last of a string column's offsets, which the oldest format keeps in
         // their own buffer, after the column's validity.
