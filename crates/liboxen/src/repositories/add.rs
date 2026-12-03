@@ -45,6 +45,7 @@ pub async fn add_all<T: AsRef<Path>>(
 
 #[cfg(test)]
 mod tests {
+    use filetime::FileTime;
     use futures::StreamExt;
 
     use crate::model::LocalRepository;
@@ -636,6 +637,38 @@ A: Oxen.ai
             // make sure we don't have it added again, because the hash hadn't changed since last commit
             let status = repositories::status(&repo).await?;
             assert_eq!(status.staged_files.len(), 0);
+
+            // A later mtime with the same contents is still unchanged once the file is hashed,
+            // through the directory walk this time.
+            let committed_mtime =
+                FileTime::from_last_modification_time(&util::fs::metadata(&hello_file)?);
+            let later_mtime = FileTime::from_unix_time(
+                committed_mtime.unix_seconds() + 60,
+                committed_mtime.nanoseconds(),
+            );
+            filetime::set_file_mtime(&hello_file, later_mtime)?;
+            repositories::add(&repo, repo_path).await?;
+            let status = repositories::status(&repo).await?;
+            assert_eq!(
+                status.staged_files.len(),
+                0,
+                "a touched file with its committed contents is not staged"
+            );
+
+            // New contents of the same size, with a new mtime, are staged as modified.
+            let hello_file = test::modify_txt_file(&hello_file, "Hello Earth")?;
+            filetime::set_file_mtime(&hello_file, later_mtime)?;
+            repositories::add(&repo, &hello_file).await?;
+            let status = repositories::status(&repo).await?;
+            let relative_path = util::fs::path_relative_to_dir(&hello_file, repo_path)?;
+            assert_eq!(
+                status
+                    .staged_files
+                    .get(&relative_path)
+                    .map(|entry| &entry.status),
+                Some(&StagedEntryStatus::Modified),
+                "a same-size edit is staged"
+            );
 
             Ok(())
         })

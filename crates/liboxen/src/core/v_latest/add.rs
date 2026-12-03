@@ -15,7 +15,6 @@ use walkdir::{DirEntry, WalkDir};
 use indicatif::{ProgressBar, ProgressStyle};
 
 use crate::constants::{OXEN_HIDDEN_DIR, STAGED_DIR};
-use crate::core;
 use crate::core::db;
 use crate::core::oxenignore;
 use crate::core::staged::staged_db_manager::{
@@ -43,7 +42,8 @@ use crate::core::v_latest::workspaces::files::{
 use crate::model::merkle_tree::node::{
     EMerkleTreeNode, FileNode, MerkleTreeNode, StagedMerkleTreeNode,
 };
-use crate::util::fs::{path_relative_to_dir, sync_filesystem};
+use crate::util::fs::{self, NodeComparison, path_relative_to_dir, sync_filesystem};
+use crate::util::hasher;
 
 const FILE_BATCH_SIZE: usize = 64;
 
@@ -311,6 +311,11 @@ pub async fn add_files(
 
     let excluded_hashes: HashSet<MerkleHash> = HashSet::new();
     let gitignore = oxenignore::create(repo);
+    // Read once here rather than per file: the first read probes the filesystem.
+    let mtime_tolerance = match maybe_head_commit {
+        Some(_) => repo.mtime_tolerance().await,
+        None => Duration::ZERO,
+    };
 
     let changes = Arc::new(StagedChanges::default());
     let mut paths_to_remove = HashSet::new();
@@ -361,6 +366,7 @@ pub async fn add_files(
                 &maybe_head_commit,
                 &corrected_path,
                 &staged_db,
+                mtime_tolerance,
             )
             .await?;
             changes.record(outcome);
@@ -459,6 +465,12 @@ async fn process_add_dir(
         .map(|conflict| conflict.merge_entry.path)
         .collect();
 
+    // Read once here rather than per file: the first read probes the filesystem.
+    let mtime_tolerance = match maybe_head_commit {
+        Some(_) => repo.mtime_tolerance().await,
+        None => Duration::ZERO,
+    };
+
     // Create a stream from the entries
     let gitignore = Arc::new(gitignore.clone());
     let entries_stream = walkdir_async_stream(path.clone(), Arc::clone(&gitignore));
@@ -531,7 +543,6 @@ async fn process_add_dir(
 
                     file_stream
                         .par_for_each(num_cpus::get() * 2, move |batch| {
-                            let repo = Arc::clone(&repo);
                             let repo_path = Arc::clone(&repo_path);
                             let staged_db = Arc::clone(&staged_db);
                             let byte_counter_clone = Arc::clone(&byte_counter_clone);
@@ -549,7 +560,6 @@ async fn process_add_dir(
 
                             async move {
                                 for dir_entry in batch {
-                                    let repo = Arc::clone(&repo);
                                     let repo_path = Arc::clone(&repo_path);
                                     let staged_db = Arc::clone(&staged_db);
                                     let byte_counter_clone = Arc::clone(&byte_counter_clone);
@@ -593,14 +603,15 @@ async fn process_add_dir(
                                         }
 
                                         let file_name =
-                                            &path.file_name().unwrap_or_default().to_string_lossy();
-                                        let file_status =
-                                            core::v_latest::add::determine_file_status(
-                                                &repo, &dir_node, file_name, &path,
-                                            )
-                                            .await?;
+                                            path.file_name().unwrap_or_default().to_string_lossy();
+                                        let file_node = get_file_node(&dir_node, &*file_name)?;
 
                                         let added = tasks::spawn_blocking(move || {
+                                            let file_status = status_against_node(
+                                                file_node,
+                                                &path,
+                                                mtime_tolerance,
+                                            )?;
                                             process_add_file(
                                                 &repo_path,
                                                 &file_status,
@@ -752,6 +763,7 @@ async fn add_file_inner(
     maybe_head_commit: &Option<Commit>,
     path: &Path,
     staged_db: &Arc<DB>,
+    mtime_tolerance: Duration,
 ) -> Result<AddOutcome, OxenError> {
     let maybe_dir_node = if let Some(head_commit) = maybe_head_commit {
         let path = util::fs::path_relative_to_dir(path, repo_path)?;
@@ -762,7 +774,7 @@ async fn add_file_inner(
     };
 
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let file_status = determine_file_status(repo, &maybe_dir_node, &file_name, path).await?;
+    let file_node = get_file_node(&maybe_dir_node, &*file_name)?;
 
     let conflicts: HashSet<PathBuf> = repositories::merge::list_conflicts(repo)?
         .into_iter()
@@ -772,63 +784,74 @@ async fn add_file_inner(
     let (repo_path, staged_db, path) =
         (repo_path.clone(), Arc::clone(staged_db), path.to_path_buf());
     tasks::spawn_blocking(move || {
+        let file_status = status_against_node(file_node, &path, mtime_tolerance)?;
         process_add_file(&repo_path, &file_status, &staged_db, &path, &conflicts)
     })
     .await?
 }
 
-pub async fn determine_file_status(
+/// The status of the file at `data_path` against the file named `file_name` in
+/// `maybe_dir_node`, the head commit's directory holding it. Runs on the blocking pool.
+pub(crate) async fn determine_file_status(
     repo: &LocalRepository,
     maybe_dir_node: &Option<MerkleTreeNode>,
-    file_name: impl AsRef<str>,  // Name of the file in the repository
-    data_path: impl AsRef<Path>, // Path to the data file (maybe in the version store)
+    file_name: &str,  // Name of the file in the repository
+    data_path: &Path, // Path to the data file (maybe in the version store)
 ) -> Result<FileStatus, OxenError> {
-    // Check if the file is already in the head commit
-    let file_path = file_name.as_ref();
-    let data_path = data_path.as_ref();
-    log::debug!("determine_file_status data_path {data_path:?} file_name {file_path:?}",);
+    let file_node = get_file_node(maybe_dir_node, file_name)?;
+    let mtime_tolerance = match file_node {
+        Some(_) => repo.mtime_tolerance().await,
+        None => Duration::ZERO,
+    };
+    let data_path = data_path.to_path_buf();
+    tasks::spawn_blocking(move || status_against_node(file_node, &data_path, mtime_tolerance))
+        .await?
+}
 
-    let maybe_file_node = get_file_node(maybe_dir_node, file_path)?;
-    let mut previous_oxen_metadata: Option<GenericMetadata> = None;
-    // This is ugly - but makes sure we don't have to rehash the file if it hasn't changed
-    let (status, hash, num_bytes, mtime) = if let Some(file_node) = &maybe_file_node {
-        log::debug!("got existing file_node: {file_node} data_path {data_path:?}");
-
-        // first check if the file timestamp is different
-        let metadata = util::fs::metadata(data_path)?;
-        let mtime = FileTime::from_last_modification_time(&metadata);
-        let hash = util::hasher::get_hash_given_metadata(data_path, &metadata)?;
-        let num_bytes = metadata.len();
-
-        previous_oxen_metadata = file_node.metadata();
-        if repo
-            .is_modified_from_node_with_metadata(data_path, file_node, &metadata)
-            .await?
-        {
-            (
-                StagedEntryStatus::Modified,
-                MerkleHash::new(hash),
-                num_bytes,
-                mtime,
-            )
-        } else {
-            (
-                StagedEntryStatus::Unmodified,
-                MerkleHash::new(file_node.hash().to_u128()),
-                file_node.num_bytes(),
-                mtime,
-            )
-        }
-    } else {
-        let metadata = util::fs::metadata(data_path)?;
-        let mtime = FileTime::from_last_modification_time(&metadata);
-        let hash = util::hasher::get_hash_given_metadata(data_path, &metadata)?;
-        (
+/// [`determine_file_status`] for a caller already off the async worker: the status of the file at
+/// `data_path` against `file_node`, the file the head commit has at its path, with
+/// `mtime_tolerance` from [`LocalRepository::mtime_tolerance`]. A file whose size and mtime match
+/// the node's is not read, and no file is hashed more than once.
+fn status_against_node(
+    file_node: Option<FileNode>,
+    data_path: &Path,
+    mtime_tolerance: Duration,
+) -> Result<FileStatus, OxenError> {
+    let metadata = fs::metadata(data_path)?;
+    let mtime = FileTime::from_last_modification_time(&metadata);
+    // The file's content hash, read from disk unless the comparison already computed it.
+    let content_hash = |known: Option<u128>| -> Result<MerkleHash, OxenError> {
+        let hash = match known {
+            Some(hash) => hash,
+            None => hasher::get_hash_given_metadata(data_path, &metadata)?,
+        };
+        Ok(MerkleHash::new(hash))
+    };
+    let (status, hash, num_bytes) = match &file_node {
+        None => (
             StagedEntryStatus::Added,
-            MerkleHash::new(hash),
+            content_hash(None)?,
             metadata.len(),
-            mtime,
-        )
+        ),
+        Some(file_node) => {
+            let node_mtime = fs::last_modified_time(
+                file_node.last_modified_seconds(),
+                file_node.last_modified_nanoseconds(),
+            );
+            let mtime_matched = fs::mtimes_match(mtime, node_mtime, mtime_tolerance);
+            match fs::compare_to_node(data_path, file_node, &metadata, mtime_matched)? {
+                NodeComparison::Unmodified => (
+                    StagedEntryStatus::Unmodified,
+                    *file_node.hash(),
+                    file_node.num_bytes(),
+                ),
+                NodeComparison::Modified { hash } => (
+                    StagedEntryStatus::Modified,
+                    content_hash(hash)?,
+                    metadata.len(),
+                ),
+            }
+        }
     };
 
     Ok(FileStatus {
@@ -837,8 +860,8 @@ pub async fn determine_file_status(
         hash,
         num_bytes,
         mtime,
-        previous_metadata: previous_oxen_metadata,
-        previous_file_node: maybe_file_node,
+        previous_metadata: file_node.as_ref().and_then(|node| node.metadata()),
+        previous_file_node: file_node,
     })
 }
 
