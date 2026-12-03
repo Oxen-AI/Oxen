@@ -40,6 +40,7 @@ use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
 use super::filter::{DFFilterExp, DFFilterOp, DFFilterVal};
+use super::ipc_layout;
 use super::json_cells;
 
 const READ_ERROR: &str = "Could not read tabular data";
@@ -304,6 +305,8 @@ fn scan_df_parquet(source: &ByteSource, n_rows: Option<usize>) -> Result<LazyFra
 }
 
 fn scan_df_arrow(source: &ByteSource, n_rows: Option<usize>) -> Result<LazyFrame, OxenError> {
+    // Polars sizes column buffers from the lengths the file declares.
+    ipc_layout::rows(source.open()?)?;
     LazyFrame::scan_ipc_sources(
         source.scan_sources()?,
         IpcScanOptions::default(),
@@ -1381,12 +1384,7 @@ pub(crate) fn get_size_and_schema_with_extension(
     let height = match (header_lines(extension), extension) {
         (Some(header), _) => height_from_lines(&line_counts(source.open()?, false)?, header),
         (None, Some("parquet")) => ParquetReader::new(source.open()?).num_rows()?,
-        (None, Some("arrow")) => {
-            // With no columns projected, the reader counts the rows from the record batches'
-            // headers and reads none of their data.
-            let reader = IpcReader::new(source.open()?).with_projection(Some(vec![]));
-            reader.finish()?.height()
-        }
+        (None, Some("arrow")) => ipc_layout::rows(source.open()?)?,
         (None, Some("json")) => {
             let df = lazy_df
                 .collect()
@@ -2387,6 +2385,32 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn test_arrow_reads_check_the_files_layout() -> Result<(), OxenError> {
+        let n = 100_003i64;
+        let mut ints = df!("c" => (0..n).collect::<Vec<_>>())?;
+        let plain = ipc_layout::tests::ipc(&mut ints, None);
+        let source = ByteSource::Memory(Bytes::from(plain.clone()));
+        let (size, _) = get_size_and_schema_with_extension(&source, Some("arrow"))?;
+        assert_eq!(
+            size.height,
+            ints.height(),
+            "staging counts the rows the file holds"
+        );
+
+        // Polars sizes the values buffer it reads into from the length the file declares.
+        let (long, count) = ipc_layout::tests::patched(&plain, 4096, n * 8, 2_400_000_000);
+        assert_eq!(count, 1, "the values buffer's length");
+        let source = ByteSource::Memory(Bytes::from(long));
+        let page = scan_df_with_extension(&source, Some("arrow"), &DFOpts::empty(), Some(100));
+        assert!(
+            matches!(page, Err(OxenError::MalformedArrowFile(_))),
+            "a page read refuses a buffer past its record batch's body, got {:?}",
+            page.map(|_| ())
+        );
+        Ok(())
     }
 
     #[tokio::test]

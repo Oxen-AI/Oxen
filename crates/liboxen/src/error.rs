@@ -330,6 +330,11 @@ pub enum OxenError {
     #[error("The JSON would fill {cells} data frame cells, over the limit of {limit}")]
     JsonCellsOverLimit { cells: u64, limit: u64 },
 
+    /// An Arrow IPC file points past its own bytes, declares a negative length, or declares more
+    /// rows or uncompressed bytes than a data frame read allows. Carries what was wrong.
+    #[error("The Arrow file cannot be read as a data frame: {0}")]
+    MalformedArrowFile(StringError),
+
     /// A move or rename targeted its own source path or a path inside it.
     #[error("Cannot move {0} into itself")]
     MoveIntoItself(PathBufError),
@@ -1174,6 +1179,7 @@ impl OxenError {
             OxenError::PathOutsideWorkingTree { .. } | OxenError::EmptyPath => true,
             OxenError::InvalidResizeDimension { .. } => true,
             OxenError::JsonCellsOverLimit { .. } => true,
+            OxenError::MalformedArrowFile(_) => true,
             OxenError::InvalidTreePath(_) => true,
             OxenError::InvalidCommitArchiveEntry(_) => true,
             OxenError::InvalidRepoName(_) | OxenError::InvalidNamespaceName(_) => true,
