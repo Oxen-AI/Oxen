@@ -115,6 +115,7 @@ pub async fn show(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpE
         (status = 409, description = "Merge conflict", body = StatusMessage),
         (status = 404, description = "Repository or one of the revisions not found"),
         (status = 400, description = "Missing merge author (name and email)"),
+        (status = 429, description = "The base branch moved while the merge was computed. Retry after Retry-After"),
     )
 )]
 pub async fn merge(

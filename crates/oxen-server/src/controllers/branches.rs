@@ -349,7 +349,8 @@ pub async fn update(
     responses(
         (status = 200, description = "Merge successful or merge conflicts encountered. Returns the new head commit.", body = CommitResponse),
         (status = 400, description = "Bad Request (e.g., malformed body)"),
-        (status = 404, description = "Branch or Commit not found")
+        (status = 404, description = "Branch or Commit not found"),
+        (status = 409, description = "The branch is no longer at `server_commit_id`")
     )
 )]
 pub async fn maybe_create_merge(
@@ -403,6 +404,11 @@ pub async fn maybe_create_merge(
                 status: StatusMessage::resource_found(),
                 commit: current_commit,
             }));
+        }
+        // The request names the commit to merge onto, so sending it again can never succeed once
+        // the branch has moved off that commit.
+        Err(err @ OxenError::BranchHeadMismatch { .. }) => {
+            return Ok(HttpResponse::Conflict().json(branch_head_mismatch_body(&err, MSG_CONFLICT)));
         }
         Err(e) => return Err(e.into()),
     };

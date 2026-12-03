@@ -5,6 +5,7 @@
 
 use crate::core;
 use crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path_from_commit_id;
+use crate::core::repo_locks;
 use crate::error::OxenError;
 use crate::model::User;
 use crate::model::{Commit, LocalRepository, MerkleHash};
@@ -119,17 +120,16 @@ pub fn commit_id_exists(
     get_by_id(repo, commit_id.as_ref()).map(|commit| commit.is_some())
 }
 
-/// Create an empty commit off of the head commit of a branch
+/// Create an empty commit off of the head commit of a branch, under the branch's lock
 pub async fn create_empty_commit(
     repo: &LocalRepository,
     branch_name: String,
     commit: Commit,
 ) -> Result<Commit, OxenError> {
-    let repo = repo.clone();
-    tasks::spawn_blocking(move || {
-        core::v_latest::commits::create_empty_commit(&repo, &branch_name, &commit)
+    repo_locks::with_branch_lock(repo, &branch_name, move |repo, branch| {
+        core::v_latest::commits::create_empty_commit(repo, branch, &commit)
     })
-    .await?
+    .await
 }
 
 /// The commits among `hashes` that this repository lacks or holds only in part, off the async

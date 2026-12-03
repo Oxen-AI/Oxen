@@ -82,6 +82,16 @@
 //! Taking the lock loads the workspace again, and the edit works on that copy rather than the one
 //! its caller loaded: a commit that had the lock may have moved the workspace to the commit it
 //! wrote, or deleted it, in which case taking the lock fails with `WorkspaceNotFound`.
+//!
+//! # Branch locks
+//!
+//! Every server write that moves a branch's head holds that branch's lock while it moves the branch
+//! and, except a forced update, moves it only from the head it was built on, with
+//! `compare_and_swap_branch_commit_id`. A workspace commit holds the lock for the whole commit and
+//! an empty commit from reading the head on, so another write waits for either rather than moving
+//! the branch under it, and fails if the branch is no longer where it was built. Writes to different
+//! branches never wait on each other. A workspace commit takes its workspace's lock before the
+//! branch lock, and nothing takes a workspace lock while it holds a branch lock.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -383,21 +393,14 @@ pub fn try_lock_workspace(workspace: &Workspace) -> Option<WorkspaceGuard> {
 /// know an edit reached it. Panics when none does within 10 seconds.
 #[cfg(test)]
 pub(crate) async fn wait_for_lock_waiter(workspace: &Workspace) {
-    use std::time::Instant;
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !WORKSPACE_LOCKS
-        .locks
-        .lock()
-        .waiting
-        .contains_key(&workspace.workspace_repo.path)
-    {
-        assert!(
-            Instant::now() < deadline,
-            "an edit should wait on the workspace's lock"
-        );
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    wait_until("an edit should wait on the workspace's lock", || {
+        WORKSPACE_LOCKS
+            .locks
+            .lock()
+            .waiting
+            .contains_key(&workspace.workspace_repo.path)
+    })
+    .await;
 }
 
 /// [`lock_workspace_blocking`] for async callers, which holds no thread while it waits. Dropping the
@@ -432,6 +435,97 @@ where
     .await?
 }
 
+/// A branch, as its repository's path and its name.
+type BranchKey = (PathBuf, String);
+
+/// The branch locks. An entry stays while a holder or a waiter has its mutex.
+static BRANCH_LOCKS: LazyLock<Mutex<HashMap<BranchKey, Arc<AsyncMutex<()>>>>> =
+    LazyLock::new(Default::default);
+
+/// Removes a branch's entry from [`BRANCH_LOCKS`] when it drops, if no holder or waiter has the
+/// entry's mutex by then.
+struct RemoveIfUnused(BranchKey);
+
+impl Drop for RemoveIfUnused {
+    fn drop(&mut self) {
+        let mut locks = BRANCH_LOCKS.lock();
+        if locks
+            .get(&self.0)
+            .is_some_and(|lock| Arc::strong_count(lock) == 1)
+        {
+            locks.remove(&self.0);
+        }
+    }
+}
+
+/// One branch's lock, which this keeps until it drops.
+#[must_use = "the branch lock is released the moment this drops"]
+pub(crate) struct BranchGuard {
+    // Dropped first, so the entry is checked once the lock is released.
+    _lock: OwnedMutexGuard<()>,
+    _entry: RemoveIfUnused,
+}
+
+/// Wait for `branch`'s lock in `repo` and take it, without holding a thread while it waits.
+/// Dropping the future before it resolves leaves the lock to the next waiter.
+pub(crate) async fn lock_branch(repo: &LocalRepository, branch: &str) -> BranchGuard {
+    let key = (repo.path.clone(), branch.to_string());
+    // Declared before the wait, so a canceled wait releases the mutex before the entry is checked.
+    let entry = RemoveIfUnused(key.clone());
+    let lock = Arc::clone(BRANCH_LOCKS.lock().entry(key).or_default());
+    BranchGuard {
+        _lock: lock.lock_owned().await,
+        _entry: entry,
+    }
+}
+
+/// Run `write` on a blocking thread, with `repo` and `branch`, while it has `branch`'s lock in
+/// `repo`. A write that has started finishes, and keeps the lock until it does, even when the
+/// caller stops waiting for it, and one whose caller stops waiting before it has the lock never
+/// runs.
+pub(crate) async fn with_branch_lock<T: Send + 'static>(
+    repo: &LocalRepository,
+    branch: &str,
+    write: impl FnOnce(&LocalRepository, &str) -> Result<T, OxenError> + Send + 'static,
+) -> Result<T, OxenError> {
+    let guard = lock_branch(repo, branch).await;
+    let (repo, branch) = (repo.clone(), branch.to_string());
+    tasks::spawn_blocking(move || {
+        let _guard = guard;
+        write(&repo, &branch)
+    })
+    .await?
+}
+
+/// Resolve once `waiters` callers wait for `branch`'s lock in `repo`, for tests that hold the lock
+/// and need to know their writes reached it. Panics when they do not within 10 seconds.
+#[cfg(test)]
+pub(crate) async fn wait_for_branch_lock_waiters(
+    repo: &LocalRepository,
+    branch: &str,
+    waiters: usize,
+) {
+    let key = (repo.path.clone(), branch.to_string());
+    // The registry's handle, the holder's, and one per waiter.
+    wait_until("writes should wait on the branch's lock", || {
+        BRANCH_LOCKS.lock().get(&key).map_or(0, Arc::strong_count) >= 2 + waiters
+    })
+    .await;
+}
+
+/// Resolve once `done` holds, checking every 2 ms. Panics with `what` when it does not within 10
+/// seconds.
+#[cfg(test)]
+async fn wait_until(what: &str, done: impl Fn() -> bool) {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 /// Resolve once `gate` has no in-flight writes. Registers for the drain wake before checking the
 /// count so a guard drop between the check and the await isn't missed.
 async fn drain(gate: &RepoGate) {
@@ -452,11 +546,10 @@ mod tests {
     use crate::repositories::size::{self, SizeStatus};
     use crate::tasks;
     use crate::test;
-    use std::time::Instant;
     use tokio::sync::oneshot;
 
     #[tokio::test]
-    async fn test_exclusive_access() -> Result<(), OxenError> {
+    async fn test_exclusive_access_and_branch_locks() -> Result<(), OxenError> {
         test::run_empty_local_repo_test_async(|repo| async move {
             // A write is rejected with LockTimeout while an exclusive op holds the repo, and
             // allowed again once it releases.
@@ -513,20 +606,49 @@ mod tests {
             let handle = tasks::spawn(async move {
                 with_repo_exclusive(&repo_excl, async { Ok::<(), OxenError>(()) }).await
             });
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while begin_write(&repo).is_ok() {
-                assert!(
-                    Instant::now() < deadline,
-                    "the exclusive acquire should be blocking new writers while it drains"
-                );
-                tokio::time::sleep(Duration::from_millis(2)).await;
-            }
+            wait_until(
+                "the exclusive acquire should be blocking new writers while it drains",
+                || begin_write(&repo).is_err(),
+            )
+            .await;
             assert!(
                 !handle.is_finished(),
                 "exclusive proceeded before the write drained"
             );
             drop(guard);
             handle.await.expect("join exclusive task")?;
+
+            // A write to a branch waits for that branch's lock, and not for another branch's.
+            let held = lock_branch(&repo, "main").await;
+            drop(lock_branch(&repo, "other").await);
+            let write = tasks::spawn({
+                let repo = repo.clone();
+                async move { with_branch_lock(&repo, "main", |_, _| Ok(())).await }
+            });
+            wait_for_branch_lock_waiters(&repo, "main", 1).await;
+            assert!(
+                !write.is_finished(),
+                "a write to main waits for main's lock"
+            );
+            // A waiter that gives up leaves the lock to the others.
+            let abandoned = tasks::spawn({
+                let repo = repo.clone();
+                async move { drop(lock_branch(&repo, "main").await) }
+            });
+            wait_for_branch_lock_waiters(&repo, "main", 2).await;
+            abandoned.abort();
+            assert!(
+                abandoned.await.is_err_and(|err| err.is_cancelled()),
+                "the second waiter should give up while main's lock is held"
+            );
+            drop(held);
+            write.await??;
+            assert!(
+                !BRANCH_LOCKS
+                    .lock()
+                    .contains_key(&(repo.path.clone(), "main".to_string())),
+                "the last user of a branch's lock, a canceled waiter included, leaves no entry"
+            );
             Ok(())
         })
         .await

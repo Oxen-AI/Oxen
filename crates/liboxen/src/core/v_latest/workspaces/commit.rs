@@ -1,16 +1,14 @@
 use std::collections::HashMap;
-use std::hash::Hash;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
+use std::sync::Arc;
 use tokio::fs::File;
 use tokio::io::BufReader;
-use tokio::sync::{Mutex as TokioMutex, OwnedMutexGuard};
 
 use crate::constants::STAGED_DIR;
 use crate::core;
 use crate::core::db::data_frames::df_db::{self, with_df_db_manager};
 use crate::core::refs::with_ref_manager;
-use crate::core::repo_locks::{self, WorkspaceGuard};
+use crate::core::repo_locks::{self, BranchGuard, WorkspaceGuard};
 use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::core::v_latest::workspaces;
@@ -34,37 +32,10 @@ use crate::view::merge::{MergeConflictFile, Mergeable};
 use filetime::FileTime;
 use indicatif::ProgressBar;
 
-type LockRegistry<K> = StdMutex<HashMap<K, Arc<TokioMutex<()>>>>;
-
-// Serializes workspace commits to the same branch, so each one checks for conflicts against and
-// builds on the head the one before it moved the branch to. Keyed by the base repo path and branch
-// name. In-process, and entries are dropped once no commit holds or waits on the lock.
-static BRANCH_LOCKS: LazyLock<LockRegistry<(PathBuf, String)>> = LazyLock::new(Default::default);
-
-fn lock_for<K: Clone + Eq + Hash>(locks: &LockRegistry<K>, key: &K) -> Arc<TokioMutex<()>> {
-    // Poisoning only means a holder panicked; the map of Arc handles is still
-    // sound, so recover the guard.
-    let mut locks = locks.lock().unwrap_or_else(PoisonError::into_inner);
-    locks.entry(key.clone()).or_default().clone()
-}
-
-fn cleanup_lock<K: Eq + Hash>(locks: &LockRegistry<K>, key: &K) {
-    let mut locks = locks.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(lock) = locks.get(key) {
-        // The registry's reference is the only one left — no holder, no
-        // waiter — so the entry can be dropped. A late-arriving committer
-        // simply gets a fresh mutex, which is equivalent since nobody holds
-        // this one.
-        if Arc::strong_count(lock) == 1 {
-            locks.remove(key);
-        }
-    }
-}
-
 /// The workspace and branch locks one commit holds until it has landed or failed.
 struct CommitGuard {
     workspace: WorkspaceGuard,
-    _branch: OwnedMutexGuard<()>,
+    _branch: BranchGuard,
 }
 
 pub async fn commit(
@@ -84,12 +55,10 @@ pub(crate) async fn commit_locked(
     branch_name: &str,
     workspace_guard: WorkspaceGuard,
 ) -> Result<Commit, OxenError> {
-    let branch_key = (workspace.base_repo.path.clone(), branch_name.to_string());
-    let branch_lock = lock_for(&BRANCH_LOCKS, &branch_key);
     let result = {
         // Every commit takes the workspace lock before the branch lock. The commit runs as a task
         // of its own that keeps both, so they outlive a caller that stops waiting.
-        let branch_guard = Arc::clone(&branch_lock).lock_owned().await;
+        let branch_guard = repo_locks::lock_branch(&workspace.base_repo, branch_name).await;
         let guard = Arc::new(CommitGuard {
             workspace: workspace_guard,
             _branch: branch_guard,
@@ -104,8 +73,6 @@ pub(crate) async fn commit_locked(
         )
         .await?
     };
-    drop(branch_lock);
-    cleanup_lock(&BRANCH_LOCKS, &branch_key);
 
     // The commit is what makes the workspace's version files referenced, so the recorded size
     // is stale until this recalculation lands. A repository held for maintenance keeps the stale
@@ -753,48 +720,8 @@ mod tests {
     use crate::util::hasher;
     use parking_lot::Mutex;
     use std::collections::HashSet;
-    use std::time::{Duration, Instant};
+    use std::sync::{LazyLock, Mutex as StdMutex};
     use tokio::sync::oneshot;
-
-    #[tokio::test]
-    async fn test_commit_lock_registry_shares_and_cleans_up() -> Result<(), OxenError> {
-        let key = (
-            PathBuf::from("test-commit-lock-registry"),
-            "main".to_string(),
-        );
-
-        // Two lookups for the same key must return the same underlying mutex.
-        let lock_a = lock_for(&BRANCH_LOCKS, &key);
-        let lock_b = lock_for(&BRANCH_LOCKS, &key);
-        let guard = lock_a.lock().await;
-        assert!(
-            lock_b.try_lock().is_err(),
-            "second handle should contend on the same mutex"
-        );
-        drop(guard);
-        assert!(lock_b.try_lock().is_ok());
-
-        // A different key gets an independent mutex.
-        let other = lock_for(
-            &BRANCH_LOCKS,
-            &(
-                PathBuf::from("test-commit-lock-registry-other"),
-                "main".to_string(),
-            ),
-        );
-        let _guard = lock_a.lock().await;
-        assert!(other.try_lock().is_ok());
-
-        // Once all handles are dropped, cleanup removes the entry.
-        drop(_guard);
-        drop(lock_a);
-        drop(lock_b);
-        cleanup_lock(&BRANCH_LOCKS, &key);
-        let registry = BRANCH_LOCKS.lock().unwrap();
-        assert!(!registry.contains_key(&key));
-
-        Ok(())
-    }
 
     #[tokio::test]
     async fn test_concurrent_commits_to_same_workspace_are_serialized() -> Result<(), OxenError> {
@@ -1042,7 +969,6 @@ mod tests {
             let (reached, resume) =
                 pause_commit_at(PausePoint::BeforeRefUpdate, &first.workspace_repo.path);
             let (start_second, second_started) = oneshot::channel();
-            let branch_key = (repo.path.clone(), "main".to_string());
             let release_once_second_waits = async {
                 if reached.await.is_err() {
                     return;
@@ -1051,23 +977,8 @@ mod tests {
                     .send(())
                     .expect("the second commit should be waiting to start");
                 // Resume only once the second commit waits on the branch lock the paused one
-                // holds: the registry's handle, plus two per commit (its handle, and the one its
-                // guard or pending lock call holds).
-                let deadline = Instant::now() + Duration::from_secs(10);
-                while BRANCH_LOCKS
-                    .lock()
-                    .expect("no test should panic while holding the branch lock registry")
-                    .get(&branch_key)
-                    .map_or(0, Arc::strong_count)
-                    < 5
-                {
-                    assert!(
-                        Instant::now() < deadline,
-                        "the second commit should be waiting on the branch lock the paused \
-                         commit holds"
-                    );
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
+                // holds.
+                repo_locks::wait_for_branch_lock_waiters(&repo, "main", 1).await;
                 resume
                     .send(())
                     .expect("the paused commit should be waiting to resume");
@@ -1138,6 +1049,73 @@ mod tests {
             assert!(
                 get_staged_db_manager(&third.workspace_repo)?.exists("third.txt")?,
                 "the refused commit's entries should stay staged"
+            );
+
+            // Server writes that move the branch wait while a workspace commit holds it, so the
+            // workspace commit lands: an empty commit builds on it, and a push that read the head
+            // before it is refused rather than discarding it.
+            let fourth = stage(head.clone(), "fourth.txt").await?;
+            let fourth_body = body("fourth.txt");
+            let new_empty = crate::model::NewCommit {
+                parent_ids: vec![head.id.clone()],
+                message: "empty commit".to_string(),
+                author: "author".to_string(),
+                email: "email".to_string(),
+                timestamp: time::OffsetDateTime::now_utc(),
+            };
+            let empty = Commit::from_new_and_id(
+                &new_empty,
+                repositories::commits::commit_writer::compute_commit_id(&new_empty)?.to_string(),
+            );
+            let (reached, resume) =
+                pause_commit_at(PausePoint::BeforeRefUpdate, &fourth.workspace_repo.path);
+            let writes_once_paused = async {
+                if reached.await.is_err() {
+                    return Ok(None);
+                }
+                let empty_commit = tasks::spawn({
+                    let (repo, empty) = (repo.clone(), empty.clone());
+                    async move {
+                        repositories::commits::create_empty_commit(&repo, "main".to_string(), empty)
+                            .await
+                    }
+                });
+                let push = tasks::spawn({
+                    let (repo, pushed, read) =
+                        (repo.clone(), second_commit.id.clone(), head.id.clone());
+                    async move {
+                        repositories::branches::update_async(&repo, "main", &pushed, Some(&read))
+                            .await
+                    }
+                });
+                repo_locks::wait_for_branch_lock_waiters(&repo, "main", 2).await;
+                resume
+                    .send(())
+                    .expect("the paused commit should be waiting to resume");
+                Ok::<_, OxenError>(Some((empty_commit.await?, push.await?)))
+            };
+            let (fourth_commit, writes) = tokio::join!(
+                commit_then_clear_pause(PausePoint::BeforeRefUpdate, &fourth, &fourth_body),
+                writes_once_paused,
+            );
+            let fourth_commit = fourth_commit?;
+            let (empty_commit, push) =
+                writes?.expect("the fourth commit should pause before moving the branch");
+            let empty_commit = empty_commit?;
+            assert_eq!(
+                empty_commit.parent_ids,
+                vec![fourth_commit.id.clone()],
+                "the empty commit should be built on the workspace commit it waited for"
+            );
+            assert!(
+                matches!(push, Err(OxenError::BranchHeadMismatch { .. })),
+                "a push that read the head before the workspace commit should be refused, got \
+                 {push:?}"
+            );
+            assert_eq!(
+                repositories::branches::get_by_name(&repo, "main")?.commit_id,
+                empty_commit.id,
+                "main should end on the empty commit, which descends from the workspace commit"
             );
 
             Ok(())

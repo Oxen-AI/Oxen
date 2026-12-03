@@ -228,6 +228,8 @@ pub async fn list_conflicts_between_commits(
 ///
 /// # Errors
 /// - `OxenError::UpstreamMergeConflict` if the branches have conflicting changes.
+/// - `OxenError::BranchHeadMismatch` if the base branch is no longer at `base_branch.commit_id`,
+///   which leaves it where it is.
 /// - Other `OxenError` variants for internal failures (missing commits, tree corruption, etc.).
 pub async fn merge_into_base(
     repo: &LocalRepository,
@@ -261,8 +263,18 @@ pub async fn merge_into_base(
         server_three_way_merge(repo, &commits, author).await
     };
 
-    if let Ok(ref commit) = result {
-        repositories::branches::update(repo, &base_branch.name, &commit.id)?;
+    // Move the base branch only from the head the merge was computed from, so a write that moved
+    // it since fails this merge rather than being discarded.
+    if let Ok(ref commit) = result
+        && commit.id != base_branch.commit_id
+    {
+        repositories::branches::update_async(
+            repo,
+            &base_branch.name,
+            &commit.id,
+            Some(&base_branch.commit_id),
+        )
+        .await?;
     }
 
     result
@@ -425,6 +437,8 @@ pub async fn merge_commit_into_base(
 ///
 /// # Errors
 /// - `OxenError::UpstreamMergeConflict` if the branches have conflicting changes.
+/// - `OxenError::BranchHeadMismatch` if `branch` is no longer at `base_commit`, which leaves it
+///   where it is.
 /// - Other `OxenError` variants for internal failures (missing commits, tree corruption, etc.).
 pub async fn merge_commit_into_base_on_branch(
     repo: &LocalRepository,
@@ -461,8 +475,13 @@ pub async fn merge_commit_into_base_on_branch(
         server_three_way_merge(repo, &merge_commits, &author).await
     };
 
-    if let Ok(ref commit) = result {
-        repositories::branches::update(repo, &branch.name, &commit.id)?;
+    // Move the branch only from the commit the merge was computed from, so a write that moved it
+    // since fails this merge rather than being discarded.
+    if let Ok(ref commit) = result
+        && commit.id != base_commit.id
+    {
+        repositories::branches::update_async(repo, &branch.name, &commit.id, Some(&base_commit.id))
+            .await?;
     }
 
     result

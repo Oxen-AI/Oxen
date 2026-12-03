@@ -267,8 +267,9 @@ pub fn create_empty_commit(
     new_commit: &Commit,
 ) -> Result<Commit, OxenError> {
     let branch_name = branch_name.as_ref();
-    let Some(existing_commit) = repositories::revisions::get(repo, branch_name)? else {
-        return Err(OxenError::RevisionNotFound(branch_name.into()));
+    let branch = repositories::branches::get_by_name(repo, branch_name)?;
+    let Some(existing_commit) = repositories::commits::get_by_id(repo, &branch.commit_id)? else {
+        return Err(OxenError::RevisionNotFound(branch.commit_id.into()));
     };
     let existing_commit_id = existing_commit.id.parse()?;
     let existing_node =
@@ -301,9 +302,14 @@ pub fn create_empty_commit(
     // Copy the dir hashes db to the new commit
     repositories::tree::cp_dir_hashes_to(repo, &existing_commit_id, commit_node.hash())?;
 
-    // Update the ref
+    // Move the branch only from the head the commit was built on, so a write that moved it since
+    // fails this commit rather than being discarded.
     with_ref_manager(repo, |manager| {
-        manager.set_branch_commit_id(branch_name, commit_node.hash().to_string())
+        manager.compare_and_swap_branch_commit_id(
+            branch_name,
+            Some(&existing_commit.id),
+            &commit_node.hash().to_string(),
+        )
     })?;
 
     Ok(commit_node.to_commit())

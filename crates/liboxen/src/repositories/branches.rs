@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path;
 use crate::core::refs::with_ref_manager;
+use crate::core::repo_locks;
 use crate::core::v_latest::branches::OnConflict;
 use crate::error::OxenError;
 use crate::model::metadata::generic_metadata::GenericMetadata;
@@ -154,32 +155,33 @@ pub fn update(
     })
 }
 
-/// [`update`], off the async worker. With `expected_commit_id` set, the branch must exist and
-/// moves only if its head is still that commit, and otherwise stays where it is and the call
-/// returns [`OxenError::BranchHeadMismatch`].
+/// [`update`], off the async worker and under `name`'s branch lock. With `expected_commit_id` set,
+/// the branch must exist and moves only if its head is still that commit, and otherwise stays
+/// where it is and the call returns [`OxenError::BranchHeadMismatch`].
 pub async fn update_async(
     repo: &LocalRepository,
     name: &str,
     commit_id: &str,
     expected_commit_id: Option<&str>,
 ) -> Result<Branch, OxenError> {
-    let repo = repo.clone();
-    let name = name.to_string();
     let commit_id = commit_id.to_string();
     let expected_commit_id = expected_commit_id.map(str::to_string);
-    tasks::spawn_blocking(move || {
+    repo_locks::with_branch_lock(repo, name, move |repo, name| {
         let Some(expected) = expected_commit_id else {
-            return update(&repo, &name, &commit_id);
+            return update(repo, name, &commit_id);
         };
-        if !repositories::commits::commit_id_exists(&repo, &commit_id)? {
+        if !repositories::commits::commit_id_exists(repo, &commit_id)? {
             return Err(OxenError::commit_id_does_not_exist(&commit_id));
         }
-        with_ref_manager(&repo, |manager| {
-            manager.compare_and_swap_branch_commit_id(&name, Some(&expected), &commit_id)
+        with_ref_manager(repo, |manager| {
+            manager.compare_and_swap_branch_commit_id(name, Some(&expected), &commit_id)
         })?;
-        Ok(Branch { name, commit_id })
+        Ok(Branch {
+            name: name.to_string(),
+            commit_id,
+        })
     })
-    .await?
+    .await
 }
 
 /// Reject the ref advance unless the server can fully serve `head`: every merkle node and version
