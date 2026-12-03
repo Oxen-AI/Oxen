@@ -22,7 +22,7 @@ use zip::ZipArchive;
 use crate::core;
 use crate::core::repo_locks::{self, WorkspaceGuard};
 use crate::core::staged::staged_db_manager::{
-    StagedWriteBatch, get_staged_db_manager, read_from_db, staged_entries_under,
+    StagedDBManager, StagedWriteBatch, get_staged_db_manager, read_from_db, staged_entries_under,
 };
 use crate::core::v_latest::add::{
     get_file_node, process_add_file_with_staged_db_manager, stage_version_file, version_file_node,
@@ -468,20 +468,43 @@ pub(crate) fn track_modified_data_frame(
     Ok(relative_path)
 }
 
-pub async fn remove_files_from_staged_db(
+/// Unstage each of `paths` as [`unstage`] does, all under one hold of the workspace's lock, and
+/// return the ones that failed. Does not wait for the lock when none of `paths` is staged.
+pub async fn unstage_many(
     workspace: &Workspace,
     paths: Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>, OxenError> {
+    let (paths, any_staged) = {
+        let workspace = workspace.clone();
+        tasks::spawn_blocking(move || -> Result<_, OxenError> {
+            let staged_db = get_staged_db_manager(&workspace.workspace_repo)?;
+            // A path whose entry can't be read counts as staged, so the locked pass reports it.
+            let any_staged = paths.iter().any(|path| {
+                let staged = util::fs::path_relative_to_dir(path, &workspace.workspace_repo.path)
+                    .and_then(|path| staged_db.exists(&path));
+                !matches!(staged, Ok(false))
+            });
+            Ok((paths, any_staged))
+        })
+        .await??
+    };
+    if !any_staged {
+        return Ok(vec![]);
+    }
     repo_locks::with_workspace_lock_blocking(workspace, move |workspace, guard| {
-        // The paths that could not be unstaged.
-        let mut err_files = vec![];
+        let staged_db = get_staged_db_manager(&workspace.workspace_repo)?;
+        let mut failed = vec![];
         for path in paths {
-            if let Err(e) = unstage_locked(workspace, &path, guard) {
-                log::debug!("Error removing file path {path:?}: {e:?}");
-                err_files.push(path);
+            if let Err(e) = unstage_locked(workspace, &staged_db, &path, guard) {
+                tracing::error!(
+                    oxen.file_path = %path.display(),
+                    exception.message = ?e,
+                    "Failed to unstage a path in a batch"
+                );
+                failed.push(path);
             }
         }
-        Ok(err_files)
+        Ok(failed)
     })
     .await
 }
@@ -492,26 +515,29 @@ pub async fn remove_files_from_staged_db(
 pub async fn unstage(workspace: &Workspace, path: &Path) -> Result<bool, OxenError> {
     let path = path.to_path_buf();
     repo_locks::with_workspace_lock_blocking(workspace, move |workspace, guard| {
-        if !exists(workspace, &path)? {
-            return Ok(false);
-        }
-        unstage_locked(workspace, &path, guard)?;
-        Ok(true)
+        let staged_db = get_staged_db_manager(&workspace.workspace_repo)?;
+        unstage_locked(workspace, &staged_db, &path, guard)
     })
     .await
 }
 
+/// [`unstage`] for a caller that holds `workspace`'s lock. A path with nothing staged keeps its
+/// data frame index.
 fn unstage_locked(
     workspace: &Workspace,
+    staged_db: &StagedDBManager,
     path: &Path,
     _guard: &WorkspaceGuard,
-) -> Result<(), OxenError> {
-    let workspace_repo = &workspace.workspace_repo;
-    let path = util::fs::path_relative_to_dir(path, &workspace_repo.path)?;
+) -> Result<bool, OxenError> {
+    let path = util::fs::path_relative_to_dir(path, &workspace.workspace_repo.path)?;
+    if !staged_db.exists(&path)? {
+        return Ok(false);
+    }
     // Drop the index first: a failure here leaves the path staged and indexed, which is coherent,
     // where dropping the entry first would leave the discarded edits waiting to be re-staged.
     unindex_if_staged_table(workspace, &path)?;
-    get_staged_db_manager(workspace_repo)?.delete_entry(&path)
+    staged_db.delete_entry(&path)?;
+    Ok(true)
 }
 
 pub fn exists(workspace: &Workspace, path: impl AsRef<Path>) -> Result<bool, OxenError> {

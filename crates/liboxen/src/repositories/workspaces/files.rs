@@ -13,7 +13,7 @@ pub use crate::core::v_latest::workspaces::files::add;
 
 pub use crate::core::v_latest::workspaces::files::rm;
 
-pub use crate::core::v_latest::workspaces::files::{remove_files_from_staged_db, unstage};
+pub use crate::core::v_latest::workspaces::files::{unstage, unstage_many};
 
 /// What `workspace` stages at `path`, or `None` when it stages nothing there. A path staged for
 /// removal returns its entry, with the node it removes.

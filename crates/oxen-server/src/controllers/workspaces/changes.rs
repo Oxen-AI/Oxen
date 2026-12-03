@@ -5,7 +5,6 @@ use crate::tasks;
 
 use liboxen::constants;
 use liboxen::core::repo_locks;
-use liboxen::core::staged::get_staged_db_manager;
 use liboxen::error::OxenError;
 use liboxen::model::Workspace;
 use liboxen::repositories;
@@ -214,34 +213,12 @@ pub async fn unstage_many(
             .json(StatusMessageDescription::workspace_not_found(workspace_id)));
     };
 
-    let paths_to_remove: Vec<PathBuf> = payload.into_inner();
-
     // Note: we can't delete the version file here because it may be
     // referenced elsewhere. In order to cleanup eagerly here we would
     // need the staged DB to track whether the version was newly added
     // or already existed.
-    let workspace_repo = workspace.workspace_repo.clone();
-    let (staged, mut err_paths) = tasks::spawn_blocking(move || {
-        let staged_db = get_staged_db_manager(&workspace_repo)?;
-        let mut staged = vec![];
-        let mut err_paths = vec![];
-        for path in paths_to_remove {
-            match staged_db.read_from_staged_db(&path) {
-                Ok(Some(_)) => staged.push(path),
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::error!(oxen.file_path = %path.display(), exception.message = ?e, "Failed to read a staged entry");
-                    err_paths.push(path);
-                }
-            }
-        }
-        Ok::<_, OxenError>((staged, err_paths))
-    })
-    .await
-    .map_err(OxenError::from)??;
-    err_paths.extend(
-        repositories::workspaces::files::remove_files_from_staged_db(&workspace, staged).await?,
-    );
+    let err_paths =
+        repositories::workspaces::files::unstage_many(&workspace, payload.into_inner()).await?;
 
     if err_paths.is_empty() {
         Ok(HttpResponse::Ok().json(StatusMessage::resource_deleted()))

@@ -1830,7 +1830,8 @@ mod tests {
                     committed_rows + 1
                 );
 
-                files::unstage(&workspace, &path).await?;
+                let failed = files::unstage_many(&workspace, vec![path.clone()]).await?;
+                assert!(failed.is_empty(), "{failed:?}");
                 {
                     let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
                     assert!(
@@ -1845,6 +1846,43 @@ mod tests {
 
                 // Re-indexing rebuilds from the committed file, so the discarded row is really
                 // gone.
+                index(&repo, &workspace, &path).await?;
+                // An index with nothing staged at its path is not something to unstage.
+                assert!(!files::unstage(&workspace, &path).await?);
+                assert!(
+                    is_indexed(&workspace, &path)?,
+                    "an unstage should leave the index of a path the workspace does not stage"
+                );
+                let failed = files::unstage_many(&workspace, vec![path.clone()]).await?;
+                assert!(failed.is_empty(), "{failed:?}");
+                assert!(
+                    is_indexed(&workspace, &path)?,
+                    "a batch unstage should leave the index of a path the workspace does not stage"
+                );
+
+                // Nor is one unstaged while a batch unstage waits for the lock, as a commit
+                // landing in between unstages it.
+                rows::add(
+                    &workspace,
+                    &path,
+                    json!({"file": "images/raced.jpg", "label": "cat"}),
+                )
+                .await?;
+                let lock = repo_locks::lock_workspace(&workspace).await?;
+                let batch = {
+                    let (workspace, path) = (workspace.clone(), path.clone());
+                    tasks::spawn(async move { files::unstage_many(&workspace, vec![path]).await })
+                };
+                repo_locks::wait_for_lock_waiter(&workspace).await;
+                get_staged_db_manager(&workspace.workspace_repo)?.delete_entry(&path)?;
+                drop(lock);
+                let failed = batch.await??;
+                assert!(failed.is_empty(), "{failed:?}");
+                assert!(
+                    has_staged_table(&workspace, &path)?,
+                    "a batch unstage should leave the index of a path unstaged while it waited"
+                );
+                unindex(&workspace, &path).await?;
                 index(&repo, &workspace, &path).await?;
                 assert_eq!(
                     count(&workspace, &path)?,
