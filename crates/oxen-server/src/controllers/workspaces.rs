@@ -520,12 +520,7 @@ pub async fn rebase(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
     match repositories::workspaces::rebase(&workspace, &branch_name).await {
         Ok(workspace) => Ok(HttpResponse::Ok().json(WorkspaceResponseView {
             status: StatusMessage::resource_found(),
-            workspace: WorkspaceResponse {
-                id: workspace.id,
-                name: workspace.name,
-                commit: workspace.commit,
-                created_at: workspace.created_at,
-            },
+            workspace: workspace.into(),
         })),
         Err(OxenError::WorkspaceNotFound(_)) => Ok(HttpResponse::NotFound()
             .json(StatusMessageDescription::workspace_not_found(workspace_id))),

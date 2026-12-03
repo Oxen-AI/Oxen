@@ -3,7 +3,7 @@ use time::OffsetDateTime;
 use utoipa::ToSchema;
 
 use super::StatusMessage;
-use crate::model::Commit;
+use crate::model::{Commit, Workspace};
 
 #[derive(Deserialize, Serialize, Debug, ToSchema)]
 pub struct NewWorkspace {
@@ -23,6 +23,17 @@ pub struct WorkspaceResponse {
     /// `None` for a workspace created before the server recorded creation time.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub created_at: Option<OffsetDateTime>,
+}
+
+impl From<Workspace> for WorkspaceResponse {
+    fn from(workspace: Workspace) -> Self {
+        Self {
+            id: workspace.id,
+            name: workspace.name,
+            commit: workspace.commit,
+            created_at: workspace.created_at,
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
