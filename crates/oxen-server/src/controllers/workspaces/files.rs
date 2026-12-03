@@ -1,13 +1,12 @@
 use crate::errors::OxenHttpError;
 use crate::helpers::{
-    DerivedFileQuery, derived_file_response, get_repo, get_repo_async, receive_part_bytes,
+    DerivedFileQuery, derived_file_response, get_repo_async, receive_part_bytes,
     stored_file_response,
 };
 use crate::params::{app_data, path_param, request_relative_path};
 use crate::tasks;
 
 use liboxen::core::repo_locks;
-use liboxen::core::staged::get_staged_db_manager;
 use liboxen::core::v_latest::workspaces::files::{
     CommittedFiles, InspectedVersionFile, VersionFileToStage, add_version_files,
 };
@@ -92,49 +91,40 @@ pub async fn get(
     query: web::Query<DerivedFileQuery>,
 ) -> Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
-    let namespace = path_param(&req, "namespace")?.to_string();
-    let repo_name = path_param(&req, "repo_name")?.to_string();
-    let repo = get_repo(app_data, namespace, repo_name)?;
+    let namespace = path_param(&req, "namespace")?;
+    let repo_name = path_param(&req, "repo_name")?;
+    let repo = get_repo_async(app_data, namespace, repo_name).await?;
     // This GET writes a resized/thumbnail derived blob on a cache miss (tech-debt ENG-1373); guard
     // the whole handler so a stop-the-world op (migration/prune/fsck) blocks it.
     let _write = repo_locks::begin_write(&repo)?;
     let version_store = repo.version_store();
-    let workspace_id = path_param(&req, "workspace_id")?.to_string();
-    let Some(workspace) = repositories::workspaces::get(&repo, &workspace_id)? else {
+    let workspace_id = path_param(&req, "workspace_id")?;
+    let Some(workspace) = repositories::workspaces::get_async(&repo, workspace_id).await? else {
         return Err(OxenHttpError::NotFound);
     };
 
-    let path = path_param(&req, "path")?.to_string();
-    log::debug!("got workspace file path {:?}", path);
+    let path_str = path_param(&req, "path")?;
+    log::debug!("got workspace file path {:?}", path_str);
+    let path = Path::new(path_str);
 
-    // First, look for the file in the workspace staged_db. Scoped so the staged db handle is
-    // released before the awaits below, rather than held for the length of the response.
-    let staged_node = {
-        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-        staged_db_manager.read_from_staged_db(&path)?
-    };
-    let file_node = match staged_node {
-        Some(staged_node) => match staged_node.node.node {
-            EMerkleTreeNode::File(f) => Ok(f),
-            _ => Err(OxenError::NotAFile(PathBuf::from(&path).into())),
-        }?,
-        None => {
-            // If the file isn't in the workspace staged_db, look for it in the base repo
-            if let Some(file_node) = repositories::tree::get_file_by_path(
-                &workspace.base_repo,
-                &workspace.commit,
-                &path,
-            )? {
-                file_node
-            } else {
-                return Err(OxenHttpError::InternalOxenError(
-                    OxenError::resource_not_found(&path),
-                ));
-            }
+    // First, look for the file in the workspace staged_db.
+    let file_node = match repositories::workspaces::files::get_staged(&workspace, path).await? {
+        Some(staged_node) => {
+            let EMerkleTreeNode::File(file_node) = staged_node.node.node else {
+                return Err(OxenError::NotAFile(path.into()).into());
+            };
+            file_node
         }
+        // If the file isn't in the workspace staged_db, look for it in the base repo
+        None => repositories::tree::get_file_by_path_async(
+            &workspace.base_repo,
+            &workspace.commit,
+            path,
+        )
+        .await?
+        .ok_or_else(|| OxenError::resource_not_found(path_str))?,
     };
 
-    let path = Path::new(&path);
     let tmp_dir = workspace.dir();
     if let Some(response) =
         derived_file_response(&req, &version_store, &file_node, path, &query, &tmp_dir).await?
@@ -290,12 +280,12 @@ pub async fn rm_files(
 
 pub async fn validate(req: HttpRequest, _body: String) -> Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
-    let namespace = path_param(&req, "namespace")?.to_string();
-    let repo_name = path_param(&req, "repo_name")?.to_string();
-    let workspace_id = path_param(&req, "workspace_id")?.to_string();
-    let repo = get_repo(app_data, namespace, repo_name)?;
+    let namespace = path_param(&req, "namespace")?;
+    let repo_name = path_param(&req, "repo_name")?;
+    let workspace_id = path_param(&req, "workspace_id")?;
+    let repo = get_repo_async(app_data, namespace, repo_name).await?;
 
-    let Some(_workspace) = repositories::workspaces::get(&repo, &workspace_id)? else {
+    let Some(_workspace) = repositories::workspaces::get_async(&repo, workspace_id).await? else {
         return Ok(HttpResponse::NotFound()
             .json(StatusMessageDescription::workspace_not_found(workspace_id)));
     };
@@ -840,6 +830,14 @@ mod tests {
         let file_hash = util::hasher::hash_buffer(file_content.as_bytes());
         let stored = repo.version_store().get_version(&file_hash).await?;
         assert_eq!(stored, file_content.as_bytes());
+
+        let req = actix_web::test::TestRequest::get().uri(&uri).to_request();
+        let resp = actix_web::test::call_service(&app, req).await;
+        assert_eq!(
+            resp.status(),
+            actix_web::http::StatusCode::BAD_REQUEST,
+            "a GET of the directory the upload staged is refused as not a file"
+        );
 
         // A filename's subdirectory stays under the target directory, an empty target directory
         // (the URI the client builds for the root) stages at the workspace root, and a filename
