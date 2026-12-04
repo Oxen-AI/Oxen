@@ -3,7 +3,7 @@ use crate::constants::OXEN_HIDDEN_DIR;
 use crate::core;
 use crate::core::db::data_frames::df_db;
 use crate::core::repo_locks::{self, WorkspaceGuard};
-use crate::core::staged::staged_db_manager::get_staged_db_manager;
+use crate::core::staged::staged_db_manager::{close_staged_db, get_staged_db_manager};
 use crate::core::workspaces::workspace_name_index;
 use crate::error::OxenError;
 use crate::model::entry::metadata_entry::{WorkspaceChanges, WorkspaceMetadataEntry};
@@ -597,7 +597,7 @@ pub(crate) fn delete_locked(
 
     // Close the staged db before anything else is mutated: a refusal here leaves the whole
     // workspace intact for the caller to retry.
-    core::staged::close_staged_db(&workspace.workspace_repo.path)?;
+    close_staged_db(&workspace.workspace_repo.path)?;
 
     // Remove from name index before deleting the workspace directory
     if let Some(ref name) = workspace.name
@@ -1484,7 +1484,10 @@ mod tests {
             &path
         )?);
 
-        // An unstage with nothing staged to discard returns without waiting on the lock.
+        // An unstage with nothing staged to discard, read through the open staged db, returns
+        // without waiting on the lock. The pinned handle keeps the staged db open however many
+        // other tests open theirs.
+        let pinned = get_staged_db_manager(&locked_workspace.workspace_repo)?;
         let lock = repo_locks::lock_workspace(&locked_workspace).await?;
         let unstaged = tokio::time::timeout(
             StdDuration::from_secs(10),
@@ -1501,6 +1504,20 @@ mod tests {
         .expect("a batch unstage of paths with nothing staged should not wait on the lock")?;
         assert!(failed.is_empty(), "{failed:?}");
         drop(lock);
+        drop(pinned);
+
+        // With the staged db closed, the unstage leaves the check to the locked pass, which waits.
+        close_staged_db(&locked_workspace.workspace_repo.path)?;
+        let lock = repo_locks::lock_workspace(&locked_workspace).await?;
+        let waiting_unstage = {
+            let (workspace, path) = (locked_workspace.clone(), path.clone());
+            tasks::spawn(async move {
+                repositories::workspaces::files::unstage(&workspace, &path).await
+            })
+        };
+        repo_locks::wait_for_lock_waiter(&locked_workspace).await;
+        drop(lock);
+        assert!(!waiting_unstage.await??);
 
         // Nor does one recreate a workspace deleted after its caller looked it up.
         delete(&locked_workspace).await?;

@@ -19,11 +19,12 @@ use std::sync::Arc;
 use url::{Host, Url};
 use zip::ZipArchive;
 
+use crate::constants::STAGED_DIR;
 use crate::core;
 use crate::core::repo_locks::{self, WorkspaceGuard};
 use crate::core::staged::staged_db_manager::{
-    StagedDBManager, StagedWriteBatch, get_existing_staged_db_manager, get_staged_db_manager,
-    read_from_db, staged_entries_under,
+    StagedDBManager, StagedWriteBatch, get_staged_db_manager, live_staged_db_manager, read_from_db,
+    staged_entries_under,
 };
 use crate::core::v_latest::add::{
     get_file_node, process_add_file_with_staged_db_manager, stage_version_file, version_file_node,
@@ -470,7 +471,8 @@ pub(crate) fn track_modified_data_frame(
 }
 
 /// Unstage each of `paths` as [`unstage`] does, all under one hold of the workspace's lock, and
-/// return the ones that failed. Does not wait for the lock when none of `paths` is staged.
+/// return the ones that failed. Does not wait for the lock when none of `paths` is staged and the
+/// workspace's staged db is open or absent.
 pub async fn unstage_many(
     workspace: &Workspace,
     paths: Vec<PathBuf>,
@@ -499,7 +501,7 @@ pub async fn unstage_many(
 /// Discard the workspace's staged changes for `path`, including the staged edits held in a data
 /// frame's DuckDB index, and return whether it had any. Editing the path again re-indexes it from
 /// the committed file. A staged entry that can't be decoded is discarded like any other. Does not
-/// wait for the lock when `path` has nothing staged.
+/// wait for the lock when `path` has nothing staged and the workspace's staged db is open or absent.
 pub async fn unstage(workspace: &Workspace, path: &Path) -> Result<bool, OxenError> {
     let path = path.to_path_buf();
     if !any_staged(workspace, std::slice::from_ref(&path)).await? {
@@ -512,19 +514,19 @@ pub async fn unstage(workspace: &Workspace, path: &Path) -> Result<bool, OxenErr
     .await
 }
 
-/// Whether any of `paths` has a staged entry, checked without `workspace`'s lock. A path that can't
-/// be checked counts as staged, so the locked pass that follows reports its error. Without the
-/// lock, the workspace may be deleted at any moment, so the check never creates or writes its
-/// staged db.
+/// Whether any of `paths` might have a staged entry, checked without `workspace`'s lock. Without
+/// the lock, the workspace may be deleted at any moment, so the check never opens its staged db: a
+/// path counts as staged when the staged db exists but has no open handle to read through, or
+/// when the check fails, and the locked pass that follows settles it.
 async fn any_staged(workspace: &Workspace, paths: &[PathBuf]) -> Result<bool, OxenError> {
     let workspace_repo = workspace.workspace_repo.clone();
     let paths = paths.to_vec();
     Ok(tasks::spawn_blocking(move || {
-        let staged_db = match get_existing_staged_db_manager(&workspace_repo) {
-            Ok(Some(staged_db)) => staged_db,
-            Ok(None) => return false,
-            // The locked pass opens it again and reports the error.
-            Err(_) => return true,
+        let Some(staged_db) = live_staged_db_manager(&workspace_repo) else {
+            return util::fs::oxen_hidden_dir(&workspace_repo.path)
+                .join(STAGED_DIR)
+                .join("CURRENT")
+                .exists();
         };
         paths.iter().any(|path| {
             let staged = util::fs::path_relative_to_dir(path, &workspace_repo.path)

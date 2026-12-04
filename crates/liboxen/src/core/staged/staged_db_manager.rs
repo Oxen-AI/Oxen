@@ -148,31 +148,16 @@ fn open_staged_db(staged_db_dir: &Path) -> Result<Arc<RwLock<DB>>, OxenError> {
     })
 }
 
-/// [`get_staged_db_manager`] for a caller that holds no lock keeping the repository in place, such
-/// as a workspace's lock, and so must neither create nor write the staged db: it reads through the
-/// shared handle when one is open, and otherwise through a read-only open of its own, which writes
-/// nothing. Returns `None` when the repository has no staged db, as when a workspace was deleted
-/// after the caller looked it up.
-pub(crate) fn get_existing_staged_db_manager(
-    repository: &LocalRepository,
-) -> Result<Option<StagedDBManager>, OxenError> {
+/// The repository's staged db through the shared handle, when one is open. Opens nothing, so a
+/// caller that holds no lock keeping the repository in place can read through it.
+pub(crate) fn live_staged_db_manager(repository: &LocalRepository) -> Option<StagedDBManager> {
     let staged_db_dir = util::fs::oxen_hidden_dir(&repository.path).join(STAGED_DIR);
-    let staged_db = match STAGED_DBS.live_handle(&staged_db_dir) {
-        Some(staged_db) => staged_db,
-        None => {
-            if !staged_db_dir.join("CURRENT").exists() {
-                return Ok(None);
-            }
-            let opts = db::key_val::opts::default();
-            let staged_db = DB::open_for_read_only(&opts, dunce::simplified(&staged_db_dir), false)
-                .map_err(staged_db_open_failed)?;
-            Arc::new(RwLock::new(staged_db))
-        }
-    };
-    Ok(Some(StagedDBManager {
-        staged_db,
-        repository: repository.clone(),
-    }))
+    STAGED_DBS
+        .live_handle(&staged_db_dir)
+        .map(|staged_db| StagedDBManager {
+            staged_db,
+            repository: repository.clone(),
+        })
 }
 
 fn staged_db_open_failed(source: rocksdb::Error) -> OxenError {
