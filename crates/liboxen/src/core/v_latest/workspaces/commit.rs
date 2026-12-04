@@ -19,7 +19,8 @@ use crate::model::merkle_tree::node::{
 };
 use crate::model::metadata::generic_metadata::GenericMetadata;
 use crate::model::{
-    Branch, Commit, EntryDataType, MerkleHash, NewCommitBody, StagedEntryStatus, Workspace,
+    Branch, Commit, EntryDataType, LocalRepository, MerkleHash, NewCommitBody, StagedEntryStatus,
+    Workspace,
 };
 use crate::repositories;
 use crate::repositories::size;
@@ -38,6 +39,8 @@ struct CommitGuard {
     _branch: BranchGuard,
 }
 
+/// Commit what `workspace` stages onto `branch_name`, refusing with `BranchNotFound` when no such
+/// branch exists.
 pub async fn commit(
     workspace: &Workspace,
     new_commit: &NewCommitBody,
@@ -97,7 +100,7 @@ async fn commit_inner(
 ) -> Result<Commit, OxenError> {
     let staged_db_path = util::fs::oxen_hidden_dir(&workspace.workspace_repo.path).join(STAGED_DIR);
     log::debug!("workspaces::commit staged db path: {staged_db_path:?}");
-    let (workspace, dir_entries, staged_snapshot) = {
+    let (workspace, dir_entries, staged_snapshot, parent) = {
         let (workspace, branch_name, commit_guard) = (
             workspace.clone(),
             branch_name.to_string(),
@@ -106,15 +109,10 @@ async fn commit_inner(
         tasks::spawn_blocking(move || {
             let _commit_guard = commit_guard;
             let repo = &workspace.base_repo;
-            let branch = match repositories::branches::get_by_name(repo, &branch_name) {
-                Ok(branch) => branch,
-                Err(OxenError::BranchNotFound(_)) => {
-                    log::debug!("commit creating branch: {branch_name}");
-                    repositories::branches::create(repo, &branch_name, &workspace.commit.id)?
-                }
-                Err(e) => return Err(e),
-            };
-            log::debug!("commit looking up branch: {:#?}", branch);
+            // The head the conflict check runs against is the one the commit builds on and the
+            // one the branch has to still be at when it moves.
+            let branch = repositories::branches::get_by_name(repo, &branch_name)?;
+            let parent = branch_head(repo, &branch)?;
 
             let commit_progress_bar = FinishOnDropProgressBar(ProgressBar::new_spinner());
 
@@ -122,7 +120,7 @@ async fn commit_inner(
             let (dir_entries, staged_snapshot) = get_staged_db_manager(&workspace.workspace_repo)?
                 .read_staged_entries_for_commit(&commit_progress_bar)?;
 
-            let conflicts = list_conflicts(&workspace, &dir_entries, &branch)?;
+            let conflicts = list_conflicts(&workspace, &dir_entries, &parent)?;
             if !conflicts.is_empty() {
                 return Err(OxenError::WorkspaceBehind(Box::new(workspace.clone())));
             }
@@ -133,7 +131,7 @@ async fn commit_inner(
                 &workspace.workspace_repo.path,
             );
 
-            Ok((workspace, dir_entries, staged_snapshot))
+            Ok((workspace, dir_entries, staged_snapshot, parent))
         })
         .await??
     };
@@ -153,7 +151,7 @@ async fn commit_inner(
             &workspace.base_repo,
             dir_entries,
             &new_commit,
-            &branch_name,
+            &parent,
         )?;
 
         // DEBUG
@@ -167,21 +165,26 @@ async fn commit_inner(
             &workspace.workspace_repo.path,
         );
 
-        // Move the branch only from the head the commit was built on. A write outside workspace
-        // commits that moved it since fails this commit rather than being discarded.
         let commit_id = commit.id.to_owned();
-        let parent_id = commit.parent_ids.first().map(String::as_str);
         // Retire the indexes a named workspace's base move leaves out of date before the branch
         // moves, so a failure refuses the commit instead of failing it after it lands.
         if workspace.name.is_some() {
             let changed = repositories::workspaces::data_frames::files_changed_for_indexes(
-                &workspace,
-                parent_id.unwrap_or(&commit_id),
+                &workspace, &parent.id,
             )?;
             repositories::workspaces::data_frames::retire_indexes(&workspace, &changed)?;
         }
+        // Move the branch only from the head the commit was built on. A write outside workspace
+        // commits that moved it since fails this commit rather than being discarded, and one that
+        // deleted it fails the commit as a missing branch rather than recreating it.
         with_ref_manager(&workspace.base_repo, |manager| {
-            manager.compare_and_swap_branch_commit_id(&branch_name, parent_id, &commit_id)
+            manager.compare_and_swap_branch_commit_id(&branch_name, Some(&parent.id), &commit_id)
+        })
+        .map_err(|err| match err {
+            OxenError::BranchHeadMismatch { actual: None, .. } => {
+                OxenError::local_branch_not_found(&branch_name)
+            }
+            err => err,
         })?;
 
         // Unstage through the shared handle rather than dropping it and removing the directory:
@@ -233,8 +236,8 @@ async fn commit_inner(
 ///
 /// Fails with `WorkspaceBehind`, leaving the base commit and the staged entries as they were, when
 /// the branch changed a staged path since the base commit, as a commit to the branch would. Fails
-/// with `BranchNotFound` rather than creating a missing branch, and with `WorkspaceNotEditable`
-/// for a workspace that holds a read-only index of its commit.
+/// with `BranchNotFound` for a missing branch, and with `WorkspaceNotEditable` for a workspace
+/// that holds a read-only index of its commit.
 ///
 /// Takes the workspace's lock, so it never interleaves with an edit or a commit of the workspace.
 /// A branch that moves after the rebase read its head leaves the workspace behind again.
@@ -265,7 +268,8 @@ fn rebase_locked(
         &workspace.workspace_repo,
         &ProgressBar::hidden(),
     )?;
-    if !list_conflicts(workspace, &dir_entries, &branch)?.is_empty() {
+    let head = branch_head(&workspace.base_repo, &branch)?;
+    if !list_conflicts(workspace, &dir_entries, &head)?.is_empty() {
         return Err(OxenError::WorkspaceBehind(Box::new(workspace.clone())));
     }
     repositories::workspaces::update_commit_locked(workspace, &branch.commit_id, guard)?;
@@ -281,12 +285,7 @@ pub fn mergeability(
     let branch = repositories::branches::get_by_name(&workspace.base_repo, branch_name)?;
 
     let base = &workspace.commit;
-    let Some(head) = repositories::commits::get_by_id(&workspace.base_repo, &branch.commit_id)?
-    else {
-        return Err(OxenError::RevisionNotFound(
-            branch.commit_id.as_str().into(),
-        ));
-    };
+    let head = branch_head(&workspace.base_repo, &branch)?;
 
     log::debug!("workspaces::mergeability base: {base:?}");
     log::debug!("workspaces::mergeability head: {head:?}");
@@ -309,7 +308,7 @@ pub fn mergeability(
         &commit_progress_bar,
     )?;
 
-    let conflicts = list_conflicts(workspace, &dir_entries, &branch)?;
+    let conflicts = list_conflicts(workspace, &dir_entries, &head)?;
     if !conflicts.is_empty() {
         return Ok(Mergeable {
             is_mergeable: false,
@@ -330,30 +329,26 @@ pub fn mergeability(
     })
 }
 
+/// The commit `branch` points at.
+fn branch_head(repo: &LocalRepository, branch: &Branch) -> Result<Commit, OxenError> {
+    repositories::commits::get_by_id(repo, &branch.commit_id)?
+        .ok_or_else(|| OxenError::RevisionNotFound(branch.commit_id.as_str().into()))
+}
+
+/// The staged paths of `workspace` that `branch_commit`, a branch's head, changed since the
+/// workspace's base commit.
 fn list_conflicts(
     workspace: &Workspace,
     dir_entries: &HashMap<PathBuf, Vec<StagedMerkleTreeNode>>,
-    branch: &Branch,
+    branch_commit: &Commit,
 ) -> Result<Vec<PathBuf>, OxenError> {
     // Nothing staged conflicts with anything, so neither commit's directories need reading.
     if dir_entries.is_empty() {
         return Ok(vec![]);
     }
     let workspace_commit = &workspace.commit;
-    let Some(branch_commit) =
-        repositories::commits::get_by_id(&workspace.base_repo, &branch.commit_id)?
-    else {
-        return Err(OxenError::RevisionNotFound(
-            branch.commit_id.as_str().into(),
-        ));
-    };
-    log::debug!(
-        "checking if workspace is behind: {:?} {} == {}",
-        branch.name,
-        branch_commit,
-        workspace_commit
-    );
-    if branch.commit_id == workspace_commit.id {
+    log::debug!("checking if workspace is behind: {branch_commit} == {workspace_commit}");
+    if branch_commit.id == workspace_commit.id {
         // Nothing has changed on the branch since the workspace was created
         return Ok(vec![]);
     }
@@ -364,7 +359,7 @@ fn list_conflicts(
     // absent path as `None` but propagates read failures rather than masking them as a skipped
     // check. Loading each commit's dir hashes once and reading only the staged files keeps peak
     // memory flat, since neither whole Merkle tree is materialized.
-    let branch_dir_hashes = CommitMerkleTree::dir_hashes(&workspace.base_repo, &branch_commit)?;
+    let branch_dir_hashes = CommitMerkleTree::dir_hashes(&workspace.base_repo, branch_commit)?;
     let workspace_dir_hashes =
         CommitMerkleTree::dir_hashes(&workspace.base_repo, workspace_commit)?;
 
@@ -1015,12 +1010,12 @@ mod tests {
                 );
             }
 
-            // A write outside workspace commits that moves the branch while a commit is paused
-            // before its own move refuses that commit, and leaves the branch where the write put
-            // it and the commit's entries staged.
+            // A write outside workspace commits that moves the branch after a commit's conflict
+            // check refuses that commit, since the commit builds on the head it checked, and leaves
+            // the branch where the write put it and the commit's entries staged.
             let third = stage(second_commit.clone(), "third.txt").await?;
             let (reached, resume) =
-                pause_commit_at(PausePoint::BeforeRefUpdate, &third.workspace_repo.path);
+                pause_commit_at(PausePoint::AfterStagedRead, &third.workspace_repo.path);
             let move_branch = async {
                 if reached.await.is_err() {
                     return Ok(());
@@ -1032,13 +1027,14 @@ mod tests {
                 Ok::<_, OxenError>(())
             };
             let (refused, moved) = tokio::join!(
-                commit_then_clear_pause(PausePoint::BeforeRefUpdate, &third, &third_body),
+                commit_then_clear_pause(PausePoint::AfterStagedRead, &third, &third_body),
                 move_branch,
             );
             moved?;
             assert!(
                 matches!(refused, Err(OxenError::BranchHeadMismatch { .. })),
-                "a commit whose branch moved after it was built should be refused, got {refused:?}"
+                "a commit whose branch moved after its conflict check should be refused, got \
+                 {refused:?}"
             );
             assert_eq!(
                 repositories::branches::get_by_name(&repo, "main")?.commit_id,
@@ -1115,6 +1111,50 @@ mod tests {
                 repositories::branches::get_by_name(&repo, "main")?.commit_id,
                 empty_commit.id,
                 "main should end on the empty commit, which descends from the workspace commit"
+            );
+
+            // A branch deleted while a commit to it is paused after its conflict check is not
+            // recreated, and the commit fails as a commit to a missing branch.
+            repositories::branches::create(&repo, "deleted-mid-commit", &head.id)?;
+            let fifth = stage(head.clone(), "fifth.txt").await?;
+            let fifth_body = body("fifth.txt");
+            let (reached, resume) =
+                pause_commit_at(PausePoint::AfterStagedRead, &fifth.workspace_repo.path);
+            let delete_branch = async {
+                if reached.await.is_err() {
+                    return Ok(());
+                }
+                repositories::branches::force_delete(&repo, "deleted-mid-commit")?;
+                resume
+                    .send(())
+                    .expect("the paused commit should be waiting to resume");
+                Ok::<_, OxenError>(())
+            };
+            let (refused, deleted) = tokio::join!(
+                commit_to_then_clear_pause(
+                    PausePoint::AfterStagedRead,
+                    &fifth,
+                    &fifth_body,
+                    "deleted-mid-commit",
+                ),
+                delete_branch,
+            );
+            deleted?;
+            assert!(
+                matches!(refused, Err(OxenError::BranchNotFound(_))),
+                "a commit whose branch was deleted after its conflict check should be refused as \
+                 a commit to a missing branch, got {refused:?}"
+            );
+            assert!(
+                matches!(
+                    repositories::branches::get_by_name(&repo, "deleted-mid-commit"),
+                    Err(OxenError::BranchNotFound(_))
+                ),
+                "the refused commit should not recreate the deleted branch"
+            );
+            assert!(
+                get_staged_db_manager(&fifth.workspace_repo)?.exists("fifth.txt")?,
+                "the refused commit's entries should stay staged"
             );
 
             Ok(())
@@ -1402,7 +1442,17 @@ mod tests {
         workspace: &Workspace,
         body: &NewCommitBody,
     ) -> Result<Commit, OxenError> {
-        let result = commit(workspace, body, "main").await;
+        commit_to_then_clear_pause(point, workspace, body, "main").await
+    }
+
+    /// [`commit_then_clear_pause`] to `branch`.
+    async fn commit_to_then_clear_pause(
+        point: PausePoint,
+        workspace: &Workspace,
+        body: &NewCommitBody,
+        branch: &str,
+    ) -> Result<Commit, OxenError> {
+        let result = commit(workspace, body, branch).await;
         PAUSES
             .lock()
             .expect("no test should panic while holding the pause registry")
