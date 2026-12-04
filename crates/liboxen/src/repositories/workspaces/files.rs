@@ -13,7 +13,7 @@ pub use crate::core::v_latest::workspaces::files::add;
 
 pub use crate::core::v_latest::workspaces::files::rm;
 
-pub use crate::core::v_latest::workspaces::files::unstage;
+pub use crate::core::v_latest::workspaces::files::{unstage, unstage_many};
 
 /// What `workspace` stages at `path`, or `None` when it stages nothing there. A path staged for
 /// removal returns its entry, with the node it removes.
@@ -424,11 +424,11 @@ mod tests {
                 .await?;
             workspaces::data_frames::index(&repo, &workspace, edited).await?;
             workspaces::data_frames::rows::add(
-                &repo,
                 &workspace,
                 edited,
-                &json!({"x": 3, "y": 4}),
-            )?;
+                json!({"x": 3, "y": 4}),
+            )
+            .await?;
             stage_new_file(&workspace, "data/a.txt").await?;
             workspaces::files::rm(&workspace, &[PathBuf::from("data/sub/b.txt")]).await?;
             // A staged source copies what the workspace stages, and an edited data frame's copy
@@ -567,7 +567,7 @@ mod tests {
                 2,
                 "table.csv indexes the copy's two rows, not the committed file's one"
             );
-            workspaces::data_frames::rows::add(&repo, &workspace, table, &json!({"x": 9, "y": 9}))?;
+            workspaces::data_frames::rows::add(&workspace, table, json!({"x": 9, "y": 9})).await?;
             assert!(
                 workspaces::data_frames::is_indexed(&workspace, table)?,
                 "the row added to table.csv keeps the copy it was indexed from staged"
@@ -581,11 +581,11 @@ mod tests {
             let first_upload: MerkleHash = hasher::hash_file_contents(&replaced_file)?.parse()?;
             workspaces::data_frames::index(&repo, &workspace, replaced).await?;
             workspaces::data_frames::rows::add(
-                &repo,
                 &workspace,
                 replaced,
-                &json!({"x": 2, "y": 2}),
-            )?;
+                json!({"x": 2, "y": 2}),
+            )
+            .await?;
             fs::write_to_path(&replaced_file, "x,y\n3,3\n4,4\n5,5\n")?;
             workspaces::files::add(&workspace, &replaced_file).await?;
             assert_eq!(
@@ -598,11 +598,11 @@ mod tests {
             // commit commits the staged file rather than the index's rows.
             workspaces::data_frames::index(&repo, &workspace, replaced).await?;
             workspaces::data_frames::rows::add(
-                &repo,
                 &workspace,
                 replaced,
-                &json!({"x": 6, "y": 6}),
-            )?;
+                json!({"x": 6, "y": 6}),
+            )
+            .await?;
             let db_path = workspaces::data_frames::duckdb_path(&workspace, replaced);
             with_df_db_manager(&db_path, |manager| {
                 manager.with_conn(|conn| Ok(df_db::record_index_sources(conn, None, &[first_upload])?))

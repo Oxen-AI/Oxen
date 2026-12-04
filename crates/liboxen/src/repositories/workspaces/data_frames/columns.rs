@@ -1,7 +1,7 @@
 use crate::core;
 use crate::core::repo_locks;
 use crate::error::OxenError;
-use crate::model::{LocalRepository, Schema, Workspace};
+use crate::model::{Schema, Workspace};
 
 use crate::view::JsonDataFrameViews;
 use crate::view::data_frames::columns::{ColumnToDelete, ColumnToUpdate, NewColumn};
@@ -9,59 +9,66 @@ use crate::view::data_frames::columns::{ColumnToDelete, ColumnToUpdate, NewColum
 use polars::frame::DataFrame;
 use std::path::{Path, PathBuf};
 
-pub fn add(
-    _repo: &LocalRepository,
+pub async fn add(
     workspace: &Workspace,
-    file_path: impl AsRef<Path>,
-    new_column: &NewColumn,
+    file_path: &Path,
+    new_column: NewColumn,
 ) -> Result<DataFrame, OxenError> {
-    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::columns::add(
-        &workspace,
-        file_path.as_ref(),
-        new_column,
-    )
+    let file_path = file_path.to_path_buf();
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
+        core::v_latest::workspaces::data_frames::columns::add(workspace, &file_path, &new_column)
+    })
+    .await
 }
 
-pub fn update(
-    _repo: &LocalRepository,
+pub async fn update(
     workspace: &Workspace,
-    file_path: impl AsRef<Path>,
-    column_to_update: &ColumnToUpdate,
+    file_path: &Path,
+    column_to_update: ColumnToUpdate,
 ) -> Result<DataFrame, OxenError> {
-    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::columns::update(
-        &workspace,
-        file_path.as_ref(),
-        column_to_update,
-    )
+    let file_path = file_path.to_path_buf();
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
+        core::v_latest::workspaces::data_frames::columns::update(
+            workspace,
+            &file_path,
+            &column_to_update,
+        )
+    })
+    .await
 }
 
-pub fn delete(
-    _repo: &LocalRepository,
+pub async fn delete(
     workspace: &Workspace,
-    file_path: impl AsRef<Path>,
-    column_to_delete: &ColumnToDelete,
+    file_path: &Path,
+    column_to_delete: ColumnToDelete,
 ) -> Result<DataFrame, OxenError> {
-    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::columns::delete(
-        &workspace,
-        file_path.as_ref(),
-        column_to_delete,
-    )
+    let file_path = file_path.to_path_buf();
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
+        core::v_latest::workspaces::data_frames::columns::delete(
+            workspace,
+            &file_path,
+            &column_to_delete,
+        )
+    })
+    .await
 }
 
-pub fn add_column_metadata(
-    repo: &LocalRepository,
+pub async fn add_column_metadata(
     workspace: &Workspace,
     file_path: PathBuf,
     column: String,
-    metadata: &serde_json::Value,
+    metadata: serde_json::Value,
 ) -> Result<Schema, OxenError> {
-    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::columns::add_column_metadata(
-        repo, &workspace, &file_path, &column, metadata,
-    )
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
+        core::v_latest::workspaces::data_frames::columns::add_column_metadata(
+            &workspace.base_repo,
+            workspace,
+            &file_path,
+            &column,
+            &metadata,
+        )
+    })
+    .await
 }
 
 /// Carry schema and column metadata staged in the workspace into the response

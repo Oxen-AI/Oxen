@@ -11,53 +11,62 @@ use crate::constants::{OXEN_ID_COL, OXEN_ROW_ID_COL, TABLE_NAME};
 
 use crate::core::db::data_frames::df_db::{self, with_df_db_manager};
 use crate::core::repo_locks;
-use crate::model::LocalRepository;
 
 use std::path::Path;
 
 /// Append `data` as a new row and return it as staged, `_oxen_id` included.
-pub fn add(
-    _repo: &LocalRepository,
+pub async fn add(
     workspace: &Workspace,
     file_path: &Path,
-    data: &serde_json::Value,
+    data: serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
-    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::rows::add(&workspace, file_path, data)
+    let file_path = file_path.to_path_buf();
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
+        core::v_latest::workspaces::data_frames::rows::add(workspace, &file_path, &data)
+    })
+    .await
 }
 
 /// Overwrite the row `row_id` with `data` and return it as staged.
-pub fn update(
-    _repo: &LocalRepository,
+pub async fn update(
     workspace: &Workspace,
     path: &Path,
     row_id: &str,
-    data: &serde_json::Value,
+    data: serde_json::Value,
 ) -> Result<DataFrame, OxenError> {
-    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::rows::update(&workspace, path, row_id, data)
+    let path = path.to_path_buf();
+    let row_id = row_id.to_string();
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
+        core::v_latest::workspaces::data_frames::rows::update(workspace, &path, &row_id, &data)
+    })
+    .await
 }
 
 /// Overwrite each `{row_id, value}` pair in `data` and return the ids updated.
-pub fn batch_update(
-    _repo: &LocalRepository,
+pub async fn batch_update(
     workspace: &Workspace,
     path: &Path,
-    data: &serde_json::Value,
+    data: serde_json::Value,
 ) -> Result<Vec<UpdateResult>, OxenError> {
-    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::rows::batch_update(&workspace, path, data)
+    let path = path.to_path_buf();
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
+        core::v_latest::workspaces::data_frames::rows::batch_update(workspace, &path, &data)
+    })
+    .await
 }
 
 /// Remove the row `row_id` and return it as it was before the delete.
-pub fn delete(
-    _repo: &LocalRepository,
+pub async fn delete(
     workspace: &Workspace,
     path: &Path,
     row_id: &str,
 ) -> Result<DataFrame, OxenError> {
-    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    core::v_latest::workspaces::data_frames::rows::delete(&workspace, path, row_id)
+    let path = path.to_path_buf();
+    let row_id = row_id.to_string();
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
+        core::v_latest::workspaces::data_frames::rows::delete(workspace, &path, &row_id)
+    })
+    .await
 }
 
 pub fn get_by_id(

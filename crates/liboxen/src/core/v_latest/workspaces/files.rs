@@ -19,10 +19,12 @@ use std::sync::Arc;
 use url::{Host, Url};
 use zip::ZipArchive;
 
+use crate::constants::STAGED_DIR;
 use crate::core;
 use crate::core::repo_locks::{self, WorkspaceGuard};
 use crate::core::staged::staged_db_manager::{
-    StagedWriteBatch, get_staged_db_manager, read_from_db, staged_entries_under,
+    StagedDBManager, StagedWriteBatch, get_staged_db_manager, live_staged_db_manager, read_from_db,
+    staged_entries_under,
 };
 use crate::core::v_latest::add::{
     get_file_node, process_add_file_with_staged_db_manager, stage_version_file, version_file_node,
@@ -77,19 +79,17 @@ pub(crate) async fn add_locked(
 /// Stage each of `paths` for removal and return the ones that could not be staged. An error on one
 /// path stops the rest, leaving the paths before it staged.
 pub async fn rm(workspace: &Workspace, paths: &[PathBuf]) -> Result<Vec<ErrorFileInfo>, OxenError> {
-    let workspace = workspace.clone();
     let paths = paths.to_vec();
     // Staging a removal reads the committed tree (a directory's whole subtree) and writes the
     // staged db, all synchronously, so every path goes through one blocking hop off the worker.
-    tasks::spawn_blocking(move || {
-        let (_guard, workspace) = repo_locks::lock_workspace_blocking(&workspace)?;
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
         let mut err_files = vec![];
         for path in &paths {
-            err_files.extend(p_rm(&workspace, path)?);
+            err_files.extend(p_rm(workspace, path)?);
         }
         Ok(err_files)
     })
-    .await?
+    .await
 }
 
 pub async fn add_version_file(
@@ -470,44 +470,91 @@ pub(crate) fn track_modified_data_frame(
     Ok(relative_path)
 }
 
-pub async fn remove_files_from_staged_db(
+/// Unstage each of `paths` as [`unstage`] does, all under one hold of the workspace's lock, and
+/// return the ones that failed. Does not wait for the lock when none of `paths` is staged and the
+/// workspace's staged db is open or absent.
+pub async fn unstage_many(
     workspace: &Workspace,
     paths: Vec<PathBuf>,
 ) -> Result<Vec<PathBuf>, OxenError> {
-    let workspace = workspace.clone();
-    tasks::spawn_blocking(move || {
-        let (guard, workspace) = repo_locks::lock_workspace_blocking(&workspace)?;
-        // The paths that could not be unstaged.
-        let mut err_files = vec![];
+    if !any_staged(workspace, &paths).await? {
+        return Ok(vec![]);
+    }
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, guard| {
+        let staged_db = get_staged_db_manager(&workspace.workspace_repo)?;
+        let mut failed = vec![];
         for path in paths {
-            if let Err(e) = unstage_locked(&workspace, &path, &guard) {
-                log::debug!("Error removing file path {path:?}: {e:?}");
-                err_files.push(path);
+            if let Err(e) = unstage_locked(workspace, &staged_db, &path, guard) {
+                tracing::error!(
+                    oxen.file_path = %path.display(),
+                    exception.message = ?e,
+                    "Failed to unstage a path in a batch"
+                );
+                failed.push(path);
             }
         }
-        Ok(err_files)
+        Ok(failed)
     })
-    .await?
+    .await
 }
 
 /// Discard the workspace's staged changes for `path`, including the staged edits held in a data
-/// frame's DuckDB index. Editing the path again re-indexes it from the committed file.
-pub fn unstage(workspace: &Workspace, path: impl AsRef<Path>) -> Result<(), OxenError> {
-    let (guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    unstage_locked(&workspace, path.as_ref(), &guard)
+/// frame's DuckDB index, and return whether it had any. Editing the path again re-indexes it from
+/// the committed file. A staged entry that can't be decoded is discarded like any other. Does not
+/// wait for the lock when `path` has nothing staged and the workspace's staged db is open or absent.
+pub async fn unstage(workspace: &Workspace, path: &Path) -> Result<bool, OxenError> {
+    let path = path.to_path_buf();
+    if !any_staged(workspace, std::slice::from_ref(&path)).await? {
+        return Ok(false);
+    }
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, guard| {
+        let staged_db = get_staged_db_manager(&workspace.workspace_repo)?;
+        unstage_locked(workspace, &staged_db, &path, guard)
+    })
+    .await
 }
 
+/// Whether any of `paths` might have a staged entry, checked without `workspace`'s lock. Without
+/// the lock, the workspace may be deleted at any moment, so the check never opens its staged db: a
+/// path counts as staged when the staged db exists but has no open handle to read through, or
+/// when the check fails, and the locked pass that follows settles it.
+async fn any_staged(workspace: &Workspace, paths: &[PathBuf]) -> Result<bool, OxenError> {
+    let workspace_repo = workspace.workspace_repo.clone();
+    let paths = paths.to_vec();
+    Ok(tasks::spawn_blocking(move || {
+        let Some(staged_db) = live_staged_db_manager(&workspace_repo) else {
+            return util::fs::oxen_hidden_dir(&workspace_repo.path)
+                .join(STAGED_DIR)
+                .join("CURRENT")
+                .try_exists()
+                .unwrap_or(true);
+        };
+        paths.iter().any(|path| {
+            let staged = util::fs::path_relative_to_dir(path, &workspace_repo.path)
+                .and_then(|path| staged_db.exists(&path));
+            !matches!(staged, Ok(false))
+        })
+    })
+    .await?)
+}
+
+/// [`unstage`] for a caller that holds `workspace`'s lock. A path with nothing staged keeps its
+/// data frame index.
 fn unstage_locked(
     workspace: &Workspace,
+    staged_db: &StagedDBManager,
     path: &Path,
     _guard: &WorkspaceGuard,
-) -> Result<(), OxenError> {
-    let workspace_repo = &workspace.workspace_repo;
-    let path = util::fs::path_relative_to_dir(path, &workspace_repo.path)?;
+) -> Result<bool, OxenError> {
+    let path = util::fs::path_relative_to_dir(path, &workspace.workspace_repo.path)?;
+    if !staged_db.exists(&path)? {
+        return Ok(false);
+    }
     // Drop the index first: a failure here leaves the path staged and indexed, which is coherent,
     // where dropping the entry first would leave the discarded edits waiting to be re-staged.
     unindex_if_staged_table(workspace, &path)?;
-    get_staged_db_manager(workspace_repo)?.delete_entry(&path)
+    staged_db.delete_entry(&path)?;
+    Ok(true)
 }
 
 pub fn exists(workspace: &Workspace, path: impl AsRef<Path>) -> Result<bool, OxenError> {
@@ -1460,14 +1507,12 @@ fn has_dir_node(
 /// moves every live file under it. Refuses either path if it leaves the workspace or is empty, and a
 /// destination the commit already has or the workspace stages.
 pub async fn mv(workspace: &Workspace, path: &Path, new_path: &Path) -> Result<(), OxenError> {
-    let workspace = workspace.clone();
     let path = util::fs::validate_and_normalize_path(path)?;
     let new_path = util::fs::validate_and_normalize_path(new_path)?;
-    tasks::spawn_blocking(move || {
-        let (_guard, workspace) = repo_locks::lock_workspace_blocking(&workspace)?;
-        mv_sync(&workspace, &path, &new_path)
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
+        mv_sync(workspace, &path, &new_path)
     })
-    .await?
+    .await
 }
 
 /// The sync core of [`mv`]: Merkle reads and staged-db writes, all under one blocking hop.

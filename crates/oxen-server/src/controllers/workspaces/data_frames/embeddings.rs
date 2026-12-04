@@ -182,12 +182,11 @@ pub async fn post(req: HttpRequest, bytes: Bytes) -> Result<HttpResponse, OxenHt
     let column = request.column;
     let use_background_thread = request.use_background_thread.unwrap_or(false);
 
-    let columns = tasks::spawn_blocking(move || {
-        embeddings::index(&workspace, &file_path, &column, use_background_thread)?;
-        Ok::<_, OxenError>(embeddings::list_indexed_columns(&workspace, &file_path)?)
-    })
-    .await
-    .map_err(OxenError::from)??;
+    embeddings::index(&workspace, &file_path, &column, use_background_thread).await?;
+    let columns =
+        tasks::spawn_blocking(move || embeddings::list_indexed_columns(&workspace, &file_path))
+            .await
+            .map_err(OxenError::from)??;
 
     let response = EmbeddingColumnsResponse {
         columns,

@@ -22,6 +22,7 @@ use std::ops::ControlFlow;
 
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 fn embedding_config_path(workspace: &Workspace, path: &Path) -> PathBuf {
     let path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
@@ -131,7 +132,7 @@ fn perform_indexing(
     Ok(())
 }
 
-pub fn index(
+pub async fn index(
     workspace: &Workspace,
     path: &Path,
     column: &str,
@@ -141,14 +142,15 @@ pub fn index(
         "Indexing embeddings for column: {column} using background thread: {use_background_thread}"
     );
 
-    let (guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    let vector_length = get_embedding_length(&workspace, path, column)?;
-
-    if use_background_thread {
-        // Clone necessary values for the background thread
-        let path = path.to_path_buf();
-        let column = column.to_string();
+    let path = path.to_path_buf();
+    let column = column.to_string();
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, guard| {
+        let vector_length = get_embedding_length(workspace, &path, &column)?;
+        if !use_background_thread {
+            return Ok(perform_indexing(workspace, &path, &column, vector_length)?);
+        }
         // Spawn background thread for VSS setup, which keeps the workspace's lock until it is done
+        let (workspace, guard) = (workspace.clone(), Arc::clone(guard));
         std::thread::spawn(move || {
             let _guard = guard;
             if let Err(e) = perform_indexing(&workspace, &path, &column, vector_length) {
@@ -162,11 +164,9 @@ pub fn index(
                 );
             }
         });
-    } else {
-        perform_indexing(&workspace, path, column, vector_length)?;
-    }
-
-    Ok(())
+        Ok(())
+    })
+    .await
 }
 
 fn get_embedding_length(

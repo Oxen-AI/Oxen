@@ -148,6 +148,18 @@ fn open_staged_db(staged_db_dir: &Path) -> Result<Arc<RwLock<DB>>, OxenError> {
     })
 }
 
+/// The repository's staged db through the shared handle, when one is open. Opens nothing, so a
+/// caller that holds no lock keeping the repository in place can read through it.
+pub(crate) fn live_staged_db_manager(repository: &LocalRepository) -> Option<StagedDBManager> {
+    let staged_db_dir = util::fs::oxen_hidden_dir(&repository.path).join(STAGED_DIR);
+    STAGED_DBS
+        .live_handle(&staged_db_dir)
+        .map(|staged_db| StagedDBManager {
+            staged_db,
+            repository: repository.clone(),
+        })
+}
+
 fn staged_db_open_failed(source: rocksdb::Error) -> OxenError {
     log::error!("Failed to open staged db: {source}");
     OxenError::basic_str(format!("Failed to open staged db: {source}"))

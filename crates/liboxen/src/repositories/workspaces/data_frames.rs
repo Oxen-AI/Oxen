@@ -188,9 +188,12 @@ pub async fn reindex_preserving_rows(workspace: &Workspace, path: &Path) -> Resu
     .await
 }
 
-pub fn unindex(workspace: &Workspace, path: impl AsRef<Path>) -> Result<(), OxenError> {
-    let (_guard, workspace) = repo_locks::lock_workspace_blocking(workspace)?;
-    Ok(drop_staged_table(&workspace, path.as_ref())?)
+pub async fn unindex(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
+    let path = path.to_path_buf();
+    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
+        Ok(drop_staged_table(workspace, &path)?)
+    })
+    .await
 }
 
 /// Drop the DuckDB table holding `workspace`'s staged edits to `path`, for a caller that holds
@@ -531,7 +534,7 @@ pub async fn from_directory(
     repositories::workspaces::files::add(workspace, &output_path).await?;
 
     let files_vec: Vec<FileNodeWithDir> = files.iter().cloned().collect();
-    set_media_render_metadata_if_applicable(repo, workspace, &files_vec, &output_path).await?;
+    set_media_render_metadata_if_applicable(workspace, &files_vec, &output_path).await?;
 
     let commit =
         repositories::workspaces::commit(workspace, new_commit, branch.name.as_str()).await?;
@@ -580,10 +583,9 @@ fn get_uniform_media_type(files: &[FileNodeWithDir]) -> Option<&'static str> {
 /// or videos and sets appropriate render metadata so they can be displayed
 /// correctly in the UI.
 pub async fn set_media_render_metadata_if_applicable(
-    repo: &LocalRepository,
     workspace: &Workspace,
     files: &[FileNodeWithDir],
-    output_path: impl AsRef<Path>,
+    output_path: &Path,
 ) -> Result<(), OxenError> {
     if let Some(render_func) = get_uniform_media_type(files) {
         let render_metadata = serde_json::json!({
@@ -594,22 +596,13 @@ pub async fn set_media_render_metadata_if_applicable(
             }
         });
 
-        // Waits for the workspace's lock and writes DuckDB, so it runs off the async worker.
-        let (repo, workspace, output_path) = (
-            repo.clone(),
-            workspace.clone(),
-            output_path.as_ref().to_path_buf(),
-        );
-        tasks::spawn_blocking(move || {
-            repositories::workspaces::data_frames::columns::add_column_metadata(
-                &repo,
-                &workspace,
-                output_path,
-                "file_path".to_string(),
-                &render_metadata,
-            )
-        })
-        .await??;
+        repositories::workspaces::data_frames::columns::add_column_metadata(
+            workspace,
+            output_path.to_path_buf(),
+            "file_path".to_string(),
+            render_metadata,
+        )
+        .await?;
     }
 
     Ok(())
@@ -816,10 +809,9 @@ mod tests {
                 for round in 0..3 {
                     let mut handles = Vec::new();
                     for writer in 0..writers {
-                        let repo = repo.clone();
                         let workspace = workspace.clone();
                         let path = path.clone();
-                        handles.push(tasks::spawn_blocking(move || -> Result<(), OxenError> {
+                        handles.push(tasks::spawn(async move {
                             for i in 0..appends_per_writer {
                                 let json_data = json!({
                                     "file": format!("concurrent-{round}-{writer}-{i}.jpg"),
@@ -829,11 +821,9 @@ mod tests {
                                     "width": 10.0,
                                     "height": 10.0
                                 });
-                                rows::add(
-                                    &repo, &workspace, &path, &json_data,
-                                )?;
+                                rows::add(&workspace, &path, json_data).await?;
                             }
-                            Ok(())
+                            Ok::<(), OxenError>(())
                         }));
                     }
                     for handle in handles {
@@ -1070,7 +1060,7 @@ mod tests {
 
                 // A row naming a column the frame does not have is refused.
                 let json_data = json!({"NOT_REAL_COLUMN": "images/test.jpg"});
-                assert!(rows::add(&repo, &workspace, &path, &json_data).is_err());
+                assert!(rows::add(&workspace, &path, json_data).await.is_err());
 
                 // A batch update containing a row id that doesn't exist must fail before ANY row is
                 // written, not apply the valid rows and then report failure.
@@ -1080,7 +1070,7 @@ mod tests {
                     {"row_id": real_id, "value": {"label": "should-not-apply"}},
                     {"row_id": "no-such-row-id", "value": {"label": "phantom"}}
                 ]);
-                let result = rows::batch_update(&repo, &workspace, &path, &data);
+                let result = rows::batch_update(&workspace, &path, data.clone()).await;
                 assert!(result.is_err(), "batch with a missing row id must fail");
                 let row = rows::get_by_id(&workspace, &path, &real_id)?;
                 let label = row.column("label")?.get(0)?;
@@ -1132,7 +1122,7 @@ mod tests {
                     })
                 };
 
-                let first = rows::add(&repo, &workspace, &path, &dog("dawg1.jpg"))?;
+                let first = rows::add(&workspace, &path, dog("dawg1.jpg")).await?;
                 assert_eq!(staged_files()?, 1);
                 assert_eq!(row_count()?, committed_rows + 1);
 
@@ -1141,7 +1131,7 @@ mod tests {
                 let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
                 let (_, snapshot) =
                     staged_db_manager.read_staged_entries_for_commit(&ProgressBar::hidden())?;
-                let second = rows::add(&repo, &workspace, &path, &dog("dawg2.jpg"))?;
+                let second = rows::add(&workspace, &path, dog("dawg2.jpg")).await?;
                 staged_db_manager.remove_unchanged(&snapshot)?;
                 drop(staged_db_manager);
                 assert_eq!(
@@ -1155,7 +1145,7 @@ mod tests {
                     "both appended rows are in the staged table"
                 );
 
-                rows::delete(&repo, &workspace, &path, &first_row_id(&first)?)?;
+                rows::delete(&workspace, &path, &first_row_id(&first)?).await?;
                 assert_eq!(
                     row_count()?,
                     committed_rows + 1,
@@ -1166,7 +1156,7 @@ mod tests {
                 // contents, the data frame stays staged as modified. Un-staging is an explicit
                 // operation (`restore`), not an automatic side effect of
                 // edits cancelling out.
-                rows::delete(&repo, &workspace, &path, &first_row_id(&second)?)?;
+                rows::delete(&workspace, &path, &first_row_id(&second)?).await?;
                 assert_eq!(row_count()?, committed_rows);
                 assert_eq!(staged_files()?, 1);
 
@@ -1176,12 +1166,12 @@ mod tests {
                 let committed_id = first_row_id(&staged_df)?;
                 for label in ["doggo", "dog"] {
                     rows::update(
-                        &repo,
                         &workspace,
                         &path,
                         &committed_id,
-                        &json!({"label": label}),
-                    )?;
+                        json!({"label": label}),
+                    )
+                    .await?;
                     let row = rows::get_by_id(&workspace, &path, &committed_id)?;
                     assert_eq!(row.column("label")?.get(0)?.get_str(), Some(label));
                 }
@@ -1193,16 +1183,16 @@ mod tests {
 
                 // An update applies in place to the row it addresses.
                 let json_data = json!({"min_x": 13, "min_y": 14, "width": 100, "height": 100});
-                let new_row = rows::add(&repo, &workspace, &path, &json_data)?;
+                let new_row = rows::add(&workspace, &path, json_data).await?;
                 assert_eq!(row_count()?, committed_rows + 1);
                 let id_to_modify = first_row_id(&new_row)?;
                 rows::update(
-                    &repo,
                     &workspace,
                     &path,
                     &id_to_modify,
-                    &json!({"height": 101}),
-                )?;
+                    json!({"height": 101}),
+                )
+                .await?;
                 assert_eq!(staged_files()?, 1);
                 let row = rows::get_by_id(&workspace, &path, &id_to_modify)?;
                 assert_eq!(row.height(), 1);
@@ -1216,12 +1206,12 @@ mod tests {
                 let opts = DFOpts::empty();
                 let ids_before = column_values(&query(&workspace, &path, &opts)?, OXEN_ID_COL)?;
                 rows::update(
-                    &repo,
                     &workspace,
                     &path,
                     &ids_before[0],
-                    &json!({ "height": 999 }),
-                )?;
+                    json!({ "height": 999 }),
+                )
+                .await?;
                 let df_after = query(&workspace, &path, &opts)?;
                 assert_eq!(
                     column_values(&df_after, OXEN_ID_COL)?,
@@ -1245,21 +1235,19 @@ mod tests {
                     "_oxen_id": "someone-elses-id",
                     "_oxen_row_id": 1
                 });
-                let updated = rows::update(&repo, &workspace, &path, &committed_id, &json_data)?;
+                let updated = rows::update(&workspace, &path, &committed_id, json_data).await?;
                 assert_eq!(updated.column("label")?.get(0)?.get_str(), Some("doggo"));
 
                 // A legacy tracking key names a column this table doesn't have: rejected as a
                 // schema mismatch rather than silently stripped.
                 let json_data = json!({"label": "doggo", DIFF_STATUS_COL: "unchanged"});
-                let result = rows::update(&repo, &workspace, &path, &committed_id, &json_data);
+                let result = rows::update(&workspace, &path, &committed_id, json_data).await;
                 assert!(result.is_err(), "unknown columns must be rejected");
 
                 // List columns of each element type round-trip through a row add. list[u32] once
                 // panicked in value_to_tosql, which handled only
                 // Int32/Int64/Float32/Float64/String/Boolean.
-                let series = add_row_with_list_column(
-                    &repo,
-                    &workspace,
+                let series = add_row_with_list_column(&workspace,
                     &path,
                     "scores",
                     "list[i64]",
@@ -1273,9 +1261,7 @@ mod tests {
                 let values: Vec<i64> = inner.i64()?.iter().map(|v| v.unwrap()).collect();
                 assert_eq!(values, vec![10, 20, 30]);
 
-                let series = add_row_with_list_column(
-                    &repo,
-                    &workspace,
+                let series = add_row_with_list_column(&workspace,
                     &path,
                     "tags",
                     "list[str]",
@@ -1296,9 +1282,7 @@ mod tests {
                     vec![Some("a".to_string()), None, Some("b".to_string())]
                 );
 
-                let series = add_row_with_list_column(
-                    &repo,
-                    &workspace,
+                let series = add_row_with_list_column(&workspace,
                     &path,
                     "ids",
                     "list[u32]",
@@ -1312,9 +1296,7 @@ mod tests {
                 let values: Vec<u32> = inner.u32()?.iter().map(|v| v.unwrap()).collect();
                 assert_eq!(values, vec![1, 2, 3]);
 
-                let series = add_row_with_list_column(
-                    &repo,
-                    &workspace,
+                let series = add_row_with_list_column(&workspace,
                     &path,
                     "embedding",
                     "list[f64]",
@@ -1335,7 +1317,7 @@ mod tests {
                     name: "my col".to_string(),
                     data_type: "str".to_string(),
                 };
-                let df = columns::add(&repo, &workspace, &path, &new_column)?;
+                let df = columns::add(&workspace, &path, new_column).await?;
                 assert!(df.column("my col").is_ok());
 
                 let rename = ColumnToUpdate {
@@ -1345,7 +1327,7 @@ mod tests {
                 };
                 let (_, snapshot) = get_staged_db_manager(&workspace.workspace_repo)?
                     .read_staged_entries_for_commit(&ProgressBar::hidden())?;
-                let df = columns::update(&repo, &workspace, &path, &rename)?;
+                let df = columns::update(&workspace, &path, rename).await?;
                 assert!(df.column("my col 2").is_ok());
                 assert!(df.column("my col").is_err());
                 get_staged_db_manager(&workspace.workspace_repo)?.remove_unchanged(&snapshot)?;
@@ -1358,16 +1340,16 @@ mod tests {
                 // The renamed column must be usable through the row paths too: append a row with a
                 // value in it, then edit that value.
                 let json_data = json!({ "file": "spaced.jpg", "my col 2": "hello" });
-                let added = rows::add(&repo, &workspace, &path, &json_data)?;
+                let added = rows::add(&workspace, &path, json_data).await?;
                 let json_data = json!({ "my col 2": "world" });
                 let updated =
-                    rows::update(&repo, &workspace, &path, &first_row_id(&added)?, &json_data)?;
+                    rows::update(&workspace, &path, &first_row_id(&added)?, json_data).await?;
                 assert_eq!(updated.column("my col 2")?.get(0)?.get_str(), Some("world"));
 
                 let delete = ColumnToDelete {
                     name: "my col 2".to_string(),
                 };
-                let df = columns::delete(&repo, &workspace, &path, &delete)?;
+                let df = columns::delete(&workspace, &path, delete).await?;
                 assert!(df.column("my col 2").is_err());
 
                 // An embedded double quote is the hardest identifier case: every SQL builder must
@@ -1377,15 +1359,15 @@ mod tests {
                     name: quoted_name.to_string(),
                     data_type: "str".to_string(),
                 };
-                let df = columns::add(&repo, &workspace, &path, &new_column)?;
+                let df = columns::add(&workspace, &path, new_column).await?;
                 assert!(df.column(quoted_name).is_ok());
                 let json_data = json!({ "file": "quoted.jpg", quoted_name: "hi" });
-                let added = rows::add(&repo, &workspace, &path, &json_data)?;
+                let added = rows::add(&workspace, &path, json_data).await?;
                 assert_eq!(added.column(quoted_name)?.get(0)?.get_str(), Some("hi"));
                 let delete = ColumnToDelete {
                     name: quoted_name.to_string(),
                 };
-                let df = columns::delete(&repo, &workspace, &path, &delete)?;
+                let df = columns::delete(&workspace, &path, delete).await?;
                 assert!(df.column(quoted_name).is_err());
             }
 
@@ -1405,7 +1387,7 @@ mod tests {
                 // A schema-metadata write must be readable back through the staged schema, which is
                 // where the read path picks it up when building a response.
                 let settings = json!({"_oxen": {"view": {"columns": ["label", "file"]}}});
-                schemas::add_schema_metadata(&repo, &workspace, &path, &settings)?;
+                schemas::add_schema_metadata(&workspace, &path, settings.clone()).await?;
                 let staged = staged_schema()?.expect("a staged schema exists after the write");
                 assert_eq!(
                     staged.metadata,
@@ -1417,14 +1399,14 @@ mod tests {
                 // of workspace metadata edits, so schema settings and column render funcs staged
                 // beforehand must survive the write.
                 columns::add_column_metadata(
-                    &repo,
                     &workspace,
                     path.clone(),
                     "file".to_string(),
-                    &render_image,
-                )?;
+                    render_image.clone(),
+                )
+                .await?;
                 let row = json!({"file": "images/x.jpg", "label": "cat"});
-                rows::add(&repo, &workspace, &path, &row)?;
+                rows::add(&workspace, &path, row.clone()).await?;
                 let staged = staged_schema()?.expect("a staged schema still exists after the row write");
                 assert_eq!(
                     staged.metadata,
@@ -1446,7 +1428,7 @@ mod tests {
                 // clobber a column's metadata.
                 let view = json!({"_oxen": {"view": {"columns": ["file", "label"]}}});
                 let schema =
-                    schemas::add_schema_metadata(&repo, &workspace, &path, &view)?;
+                    schemas::add_schema_metadata(&workspace, &path, view.clone()).await?;
                 assert_eq!(schema.metadata, Some(view), "schema metadata should be written");
                 let file_field = schema
                     .fields
@@ -1463,20 +1445,20 @@ mod tests {
                 // table: a column deleted by a workspace edit is dropped from the schema (not left
                 // as a phantom), and the reconciled schema matches the table's columns.
                 columns::delete(
-                    &repo,
                     &workspace,
                     &path,
-                    &ColumnToDelete {
+                    ColumnToDelete {
                         name: "label".to_string(),
                     },
-                )?;
+                )
+                .await?;
                 let schema = columns::add_column_metadata(
-                    &repo,
                     &workspace,
                     path.clone(),
                     "file".to_string(),
-                    &json!({"root": "images"}),
-                )?;
+                    json!({"root": "images"}),
+                )
+                .await?;
                 let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
                 assert!(
                     !names.contains(&"label"),
@@ -1504,11 +1486,11 @@ mod tests {
 
                 staged_db_manager.upsert_file_node(&path, StagedEntryStatus::Added, &file_node)?;
                 schemas::add_schema_metadata(
-                    &repo,
                     &workspace,
                     &path,
-                    &json!({"edited": "while added"}),
-                )?;
+                    json!({"edited": "while added"}),
+                )
+                .await?;
                 let staged = staged_db_manager
                     .read_from_staged_db(&path)?
                     .expect("the metadata edit should remain staged");
@@ -1520,11 +1502,11 @@ mod tests {
 
                 staged_db_manager.upsert_file_node(&path, StagedEntryStatus::Removed, &file_node)?;
                 let result = schemas::add_schema_metadata(
-                    &repo,
                     &workspace,
                     &path,
-                    &json!({"edited": "while removed"}),
-                );
+                    json!({"edited": "while removed"}),
+                )
+                .await;
                 assert!(
                     matches!(result, Err(OxenError::PathStagedForRemoval(_))),
                     "editing a path staged for removal must be refused, got {result:?}"
@@ -1545,12 +1527,12 @@ mod tests {
                 // an unchanged file and dropped.
                 let workspace = indexed_workspace(&repo, &commit, "metadata-only").await?;
                 columns::add_column_metadata(
-                    &repo,
                     &workspace,
                     path.clone(),
                     "file".to_string(),
-                    &render_image,
-                )?;
+                    render_image,
+                )
+                .await?;
                 let committed = workspaces::commit(
                     &workspace,
                     &body("Metadata-only edit"),
@@ -1575,7 +1557,7 @@ mod tests {
                 // away, not tombstoned, and the commit removes it from the file.
                 let workspace = indexed_workspace(&repo, &commit, "delete-committed-row").await?;
                 let staged_df = query(&workspace, &path, &page_opts(0, 10, None))?;
-                rows::delete(&repo, &workspace, &path, &first_row_id(&staged_df)?)?;
+                rows::delete(&workspace, &path, &first_row_id(&staged_df)?).await?;
                 assert_eq!(count(&workspace, &path)?, 5);
                 assert_eq!(status::status(&workspace)?.staged_files.len(), 1);
                 let committed = workspaces::commit(
@@ -1618,7 +1600,7 @@ mod tests {
                 let workspace = indexed_workspace(&repo, &commit, "append").await?;
                 let user = UserConfig::get()?.to_user();
                 let json_data = json!({"file": "images/test.jpg", "label": "dog", "min_x": 2.0, "min_y": 3.0, "width": 100, "height": 120});
-                rows::add(&repo, &workspace, &path, &json_data)?;
+                rows::add(&workspace, &path, json_data.clone()).await?;
                 let new_commit = NewCommitBody {
                     author: user.name.to_owned(),
                     email: user.email,
@@ -1674,7 +1656,7 @@ mod tests {
                 )
                 .await?;
                 index(&repo, &before, &path).await?;
-                rows::add(&repo, &before, &path, &json_data)?;
+                rows::add(&before, &path, json_data).await?;
                 let first =
                     workspaces::commit(&before, &body("Add a row in a named workspace"), "kept-index")
                         .await?;
@@ -1689,7 +1671,7 @@ mod tests {
                 // before it, which the index still matches, so the data frame stays indexed and the
                 // edit lands on the committed rows.
                 let second_row = json!({"file": "images/second.jpg", "label": "cat", "min_x": 4.0, "min_y": 5.0, "width": 6, "height": 7});
-                rows::add(&repo, &before, &path, &second_row)?;
+                rows::add(&before, &path, second_row).await?;
                 assert!(
                     is_indexed(&workspace, &path)?,
                     "an edit through the workspace as loaded before its commit keeps the data \
@@ -1711,7 +1693,7 @@ mod tests {
                 // and three commits stage the file of the commit the workspace is on now, which
                 // the index matches, rather than the older file it loaded.
                 let settings = json!({"_oxen": {"view": {"columns": ["label", "file"]}}});
-                schemas::add_schema_metadata(&repo, &before, &path, &settings)?;
+                schemas::add_schema_metadata(&before, &path, settings.clone()).await?;
                 assert!(
                     is_indexed(&workspace, &path)?,
                     "a metadata edit through the workspace as loaded before two commits keeps the \
@@ -1731,7 +1713,7 @@ mod tests {
                     "the commit after the metadata edit keeps both added rows and the view"
                 );
                 let third_row = json!({"file": "images/third.jpg", "label": "dog", "min_x": 7.0, "min_y": 8.0, "width": 9, "height": 10});
-                rows::add(&repo, &before, &path, &third_row)?;
+                rows::add(&before, &path, third_row).await?;
                 assert!(
                     is_indexed(&workspace, &path)?,
                     "a row edit through the workspace as loaded before three commits keeps the \
@@ -1772,7 +1754,7 @@ mod tests {
                     "file": "stale.jpg", "label": "dog",
                     "min_x": 1, "min_y": 2, "width": 3, "height": 4
                 });
-                rows::add(&repo, &workspace, &path, &json_data)?;
+                rows::add(&workspace, &path, json_data).await?;
 
                 // Downgrade the DuckDB table to what an older version of oxen left behind: legacy
                 // tracking columns, one committed row tombstoned as 'removed', no `_oxen_row_id`
@@ -1838,17 +1820,18 @@ mod tests {
                 let workspace = indexed_workspace(&repo, &commit, "unstage-discards").await?;
                 let committed_rows = count(&workspace, &path)?;
                 rows::add(
-                    &repo,
                     &workspace,
                     &path,
-                    &json!({"file": "images/discarded.jpg", "label": "cat"}),
-                )?;
+                    json!({"file": "images/discarded.jpg", "label": "cat"}),
+                )
+                .await?;
                 assert_eq!(
                     count(&workspace, &path)?,
                     committed_rows + 1
                 );
 
-                files::unstage(&workspace, &path)?;
+                let failed = files::unstage_many(&workspace, vec![path.clone()]).await?;
+                assert!(failed.is_empty(), "{failed:?}");
                 {
                     let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
                     assert!(
@@ -1864,6 +1847,43 @@ mod tests {
                 // Re-indexing rebuilds from the committed file, so the discarded row is really
                 // gone.
                 index(&repo, &workspace, &path).await?;
+                // An index with nothing staged at its path is not something to unstage.
+                assert!(!files::unstage(&workspace, &path).await?);
+                assert!(
+                    is_indexed(&workspace, &path)?,
+                    "an unstage should leave the index of a path the workspace does not stage"
+                );
+                let failed = files::unstage_many(&workspace, vec![path.clone()]).await?;
+                assert!(failed.is_empty(), "{failed:?}");
+                assert!(
+                    is_indexed(&workspace, &path)?,
+                    "a batch unstage should leave the index of a path the workspace does not stage"
+                );
+
+                // Nor is one unstaged while a batch unstage waits for the lock, as a commit
+                // landing in between unstages it.
+                rows::add(
+                    &workspace,
+                    &path,
+                    json!({"file": "images/raced.jpg", "label": "cat"}),
+                )
+                .await?;
+                let lock = repo_locks::lock_workspace(&workspace).await?;
+                let batch = {
+                    let (workspace, path) = (workspace.clone(), path.clone());
+                    tasks::spawn(async move { files::unstage_many(&workspace, vec![path]).await })
+                };
+                repo_locks::wait_for_lock_waiter(&workspace).await;
+                get_staged_db_manager(&workspace.workspace_repo)?.delete_entry(&path)?;
+                drop(lock);
+                let failed = batch.await??;
+                assert!(failed.is_empty(), "{failed:?}");
+                assert!(
+                    has_staged_table(&workspace, &path)?,
+                    "a batch unstage should leave the index of a path unstaged while it waited"
+                );
+                unindex(&workspace, &path).await?;
+                index(&repo, &workspace, &path).await?;
                 assert_eq!(
                     count(&workspace, &path)?,
                     committed_rows,
@@ -1871,11 +1891,11 @@ mod tests {
                 );
 
                 rows::add(
-                    &repo,
                     &workspace,
                     &path,
-                    &json!({"file": "images/kept.jpg", "label": "dog"}),
-                )?;
+                    json!({"file": "images/kept.jpg", "label": "dog"}),
+                )
+                .await?;
                 let new_commit = workspaces::commit(
                     &workspace,
                     &body("Keep only the second row"),
@@ -1895,11 +1915,11 @@ mod tests {
                 // replacement, and discards the row edits its index holds, as unstaging does.
                 let workspace = indexed_workspace(&repo, &commit, "add-reverts").await?;
                 rows::add(
-                    &repo,
                     &workspace,
                     &path,
-                    &json!({"file": "images/reverted.jpg", "label": "cat"}),
-                )?;
+                    json!({"file": "images/reverted.jpg", "label": "cat"}),
+                )
+                .await?;
                 let workspace_file = workspace.workspace_repo.path.join(&path);
                 write_to_path(&workspace_file, "file,label\nreplaced.jpg,dog\n")?;
                 files::add(&workspace, &workspace_file).await?;
@@ -1939,7 +1959,7 @@ mod tests {
                 // The edit that used to resurrect the file now has no index to edit.
                 let row = json!({"file": "images/x.jpg", "label": "cat"});
                 assert!(
-                    rows::add(&repo, &workspace, &path, &row).is_err(),
+                    rows::add(&workspace, &path, row).await.is_err(),
                     "editing rows of a removed data frame must not succeed"
                 );
 
@@ -1962,7 +1982,7 @@ mod tests {
                 let workspace = indexed_workspace(&repo, &commit, "move-edited").await?;
                 let committed_rows = count(&workspace, &path)?;
                 let row = json!({"file": "dawg1.jpg", "label": "dog", "min_x": 13, "min_y": 14, "width": 100, "height": 100});
-                rows::add(&repo, &workspace, &path, &row)?;
+                rows::add(&workspace, &path, row.clone()).await?;
                 files::mv(&workspace, train, &moved).await?;
                 assert_eq!(count(&workspace, &moved_path)?, committed_rows + 1);
                 let moved_commit = workspaces::commit(
@@ -1991,7 +2011,7 @@ mod tests {
                 let workspace = workspaces::create(&repo, &two_frames, "failed-move", true)?;
                 index(&repo, &workspace, &path).await?;
                 index(&repo, &workspace, &second).await?;
-                rows::add(&repo, &workspace, &path, &row)?;
+                rows::add(&workspace, &path, row).await?;
                 // Indexes move in path order, so `path` moves before `second` hits this file where
                 // its index directory would go.
                 let blocker = duckdb_path(&workspace, &moved.join("second.csv"))
@@ -2197,18 +2217,18 @@ mod tests {
                 let row = json!({"file": "x.jpg", "label": "dog", "min_x": 1, "min_y": 2, "width": 3, "height": 4});
                 assert!(
                     matches!(
-                        rows::add(&repo, &recorded, &changed, &row),
+                        rows::add(&recorded, &changed, row).await,
                         Err(OxenError::WorkspaceStaleStagedIndex(_))
                     ),
                     "an edit to an index of the file before the rebase should be refused"
                 );
                 let schema = columns::add_column_metadata(
-                    &repo,
                     &recorded,
                     changed.clone(),
                     "added_on_branch".to_string(),
-                    &json!({"note": "added on the branch"}),
-                )?;
+                    json!({"note": "added on the branch"}),
+                )
+                .await?;
                 assert!(
                     schema.fields.iter().any(|field| field.name == "added_on_branch"),
                     "column metadata should be set against the file at the path, not the old index"
@@ -2306,7 +2326,7 @@ mod tests {
             let staged = query(&workspace, diff_output, &page_opts(0, 10, None))?;
             let id = first_row_id(&staged)?;
             let json_data = json!({ DIFF_STATUS_COL: "changed" });
-            rows::update(&repo, &workspace, diff_output, &id, &json_data)?;
+            rows::update(&workspace, diff_output, &id, json_data).await?;
             let row = rows::get_by_id(&workspace, diff_output, &id)?;
             let val = row.column(DIFF_STATUS_COL)?.get(0)?;
             assert_eq!(val.get_str(), Some("changed"), "the update applies");
@@ -2323,7 +2343,7 @@ mod tests {
                 let workspace = workspaces::create(&repo, &commit, workspace_name, true)?;
                 index(&repo, &workspace, path).await?;
                 let staged = query(&workspace, path, &page_opts(0, 10, None))?;
-                rows::delete(&repo, &workspace, path, &first_row_id(&staged)?)?;
+                rows::delete(&workspace, path, &first_row_id(&staged)?).await?;
                 let result =
                     workspaces::commit(&workspace, &body("Delete all rows"), DEFAULT_BRANCH_NAME)
                         .await;
@@ -2348,7 +2368,7 @@ mod tests {
             let appended = json!({"id": 3, "error_details": {"code": 500, "msg": "err"}});
             let workspace = workspaces::create(&repo, &commit, "json-round-trip", true)?;
             index(&repo, &workspace, media).await?;
-            rows::add(&repo, &workspace, media, &appended)?;
+            rows::add(&workspace, media, appended.clone()).await?;
             let committed = workspaces::commit(
                 &workspace,
                 &body("Commit workspace with JSON column"),
@@ -2376,7 +2396,7 @@ mod tests {
             branches::create(&repo, "stale-jsonl", &commit.id)?;
             let workspace = workspaces::create(&repo, &commit, "stale-jsonl", true)?;
             index(&repo, &workspace, media).await?;
-            rows::add(&repo, &workspace, media, &appended)?;
+            rows::add(&workspace, media, appended).await?;
 
             // Downgrade to a table left by an older version of oxen: legacy tracking columns, one
             // committed row tombstoned as 'removed', no `_oxen_row_id` ordering column, and no
@@ -2495,7 +2515,6 @@ mod tests {
     /// adds a single row whose `column_name` is `list_value`, and returns the polars list series
     /// for that column read back from the staged DuckDB.
     async fn add_row_with_list_column(
-        repo: &crate::model::LocalRepository,
         workspace: &crate::model::Workspace,
         file_path: &Path,
         column_name: &str,
@@ -2508,7 +2527,7 @@ mod tests {
             name: column_name.to_string(),
             data_type: data_type.to_string(),
         };
-        workspaces::data_frames::columns::add(repo, workspace, file_path, &new_column)?;
+        workspaces::data_frames::columns::add(workspace, file_path, new_column).await?;
 
         let json_data = json!({
             "file": "list_row.jpg",
@@ -2519,7 +2538,8 @@ mod tests {
             "height": 4,
             column_name: list_value,
         });
-        let added = workspaces::data_frames::rows::add(repo, workspace, file_path, &json_data)?;
+        let added =
+            workspaces::data_frames::rows::add(workspace, file_path, json_data.clone()).await?;
         let row_id = added
             .column(OXEN_ID_COL)?
             .get(0)?
