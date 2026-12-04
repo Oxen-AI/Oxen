@@ -230,6 +230,7 @@ pub async fn list_conflicts_between_commits(
 /// - `OxenError::UpstreamMergeConflict` if the branches have conflicting changes.
 /// - `OxenError::BranchHeadMismatch` if the base branch is no longer at `base_branch.commit_id`,
 ///   which leaves it where it is.
+/// - `OxenError::BranchNotFound` if the base branch has been deleted.
 /// - Other `OxenError` variants for internal failures (missing commits, tree corruption, etc.).
 pub async fn merge_into_base(
     repo: &LocalRepository,
@@ -435,6 +436,7 @@ pub async fn merge_commit_into_base(
 /// - `OxenError::UpstreamMergeConflict` if the branches have conflicting changes.
 /// - `OxenError::BranchHeadMismatch` if `branch` is no longer at `base_commit`, which leaves it
 ///   where it is.
+/// - `OxenError::BranchNotFound` if `branch` has been deleted.
 /// - Other `OxenError` variants for internal failures (missing commits, tree corruption, etc.).
 pub async fn merge_commit_into_base_on_branch(
     repo: &LocalRepository,

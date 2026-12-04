@@ -449,11 +449,12 @@ fn with_parent_dirs(
     dir_entries
 }
 
-pub fn commit_dir_entries(
+/// Write a commit of `dir_entries` on top of `parent`, the head the caller read the branch at.
+pub(crate) fn commit_dir_entries(
     repo: &LocalRepository,
     dir_entries: HashMap<PathBuf, Vec<StagedMerkleTreeNode>>,
     new_commit: &NewCommitBody,
-    target_branch: impl AsRef<str>,
+    parent: &Commit,
 ) -> Result<Commit, OxenError> {
     log::debug!("commit_dir_entries got {} entries", dir_entries.len());
     if log::max_level() == log::Level::Debug {
@@ -471,20 +472,7 @@ pub fn commit_dir_entries(
     }
 
     let message = &new_commit.message;
-    // if the HEAD file exists, we have parents
-    // otherwise this is the first commit
-    let head_path = util::fs::oxen_hidden_dir(&repo.path).join(HEAD_FILE);
-
-    let maybe_head_commit = if head_path.exists() {
-        repositories::revisions::get(repo, target_branch)?
-    } else {
-        None
-    };
-
-    let mut parent_ids = vec![];
-    if let Some(parent) = &maybe_head_commit {
-        parent_ids.push(parent.hash()?);
-    }
+    let parent_hash = parent.hash()?;
 
     let dir_entries = with_parent_dirs(dir_entries);
     let directories = dir_entries
@@ -493,10 +481,7 @@ pub fn commit_dir_entries(
         .collect::<Vec<_>>();
     log::debug!("commit_dir_entries directories: {directories:?}");
 
-    let mut existing_nodes: HashMap<PathBuf, MerkleTreeNode> = HashMap::new();
-    if let Some(commit) = &maybe_head_commit {
-        existing_nodes = repositories::tree::list_nodes_from_paths(repo, commit, &directories)?;
-    }
+    let existing_nodes = repositories::tree::list_nodes_from_paths(repo, parent, &directories)?;
 
     // Sort children and split into VNodes
     let vnode_entries = split_into_vnodes(repo, &dir_entries, &existing_nodes, new_commit)?;
@@ -504,7 +489,7 @@ pub fn commit_dir_entries(
     // Compute the commit hash
     let timestamp = commit_timestamp(&repo.path);
     let new_commit = NewCommit {
-        parent_ids: parent_ids.iter().map(|id| id.to_string()).collect(),
+        parent_ids: vec![parent_hash.to_string()],
         message: message.to_string(),
         author: new_commit.author.clone(),
         email: new_commit.email.clone(),
@@ -515,7 +500,7 @@ pub fn commit_dir_entries(
 
     let node = CommitNode::new(CommitNodeOpts {
         hash: commit_id,
-        parent_ids,
+        parent_ids: vec![parent_hash],
         email: new_commit.email.clone(),
         author: new_commit.author.clone(),
         message: message.to_string(),
@@ -528,10 +513,7 @@ pub fn commit_dir_entries(
         CommitMerkleTree::dir_hash_db_path_from_commit_id(repo, &commit_id_string);
     let dir_hash_db: DB = DB::open(&opts, dunce::simplified(&dir_hash_db_path))?;
 
-    let dir_hashes = match &maybe_head_commit {
-        Some(commit) => CommitMerkleTree::dir_hashes(repo, commit)?,
-        None => HashMap::new(),
-    };
+    let dir_hashes = CommitMerkleTree::dir_hashes(repo, parent)?;
 
     put_dir_hashes(&dir_hash_db, &dir_hashes)?;
 

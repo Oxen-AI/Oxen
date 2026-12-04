@@ -307,7 +307,7 @@ pub fn create_empty_commit(
     with_ref_manager(repo, |manager| {
         manager.compare_and_swap_branch_commit_id(
             branch_name,
-            Some(&existing_commit.id),
+            &existing_commit.id,
             &commit_node.hash().to_string(),
         )
     })?;

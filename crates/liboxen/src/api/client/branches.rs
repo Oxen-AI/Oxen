@@ -115,7 +115,8 @@ pub async fn list(repository: &RemoteRepository) -> Result<Vec<Branch>, OxenErro
 }
 
 /// Update a remote branch to point to a new commit. With `expected_commit_id` set, the server moves
-/// the branch only if its head is still that commit, and answers HTTP 409 otherwise.
+/// the branch only if its head is still that commit, answers HTTP 409 when it has moved, and
+/// answers HTTP 404 when it has been deleted.
 pub async fn update(
     repository: &RemoteRepository,
     branch_name: &str,

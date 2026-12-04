@@ -619,16 +619,15 @@ pub enum OxenError {
     #[error("'{0}' is not a valid branch name.")]
     InvalidBranchName(String),
 
-    /// `compare_and_swap_branch_commit_id` saw a branch head that did not match the expected
-    /// previous value. `expected = None` means the caller expected the branch to be absent;
-    /// `actual = None` means the branch was absent at the time of the swap attempt. oxen-server
-    /// maps this to HTTP 429 with `Retry-After`, except on `PUT branches/{name}` and
-    /// `PUT branches/{name}/merge`, which answer 409.
-    #[error("Branch '{branch}' head mismatch: expected {expected:?}, found {actual:?}")]
+    /// A write that moves a branch only from an `expected` head found it at `actual`. A branch
+    /// that no longer exists is `BranchNotFound` instead. oxen-server maps this to HTTP 429 with
+    /// `Retry-After`, except on `PUT branches/{name}` and `PUT branches/{name}/merge`, which
+    /// answer 409.
+    #[error("Branch '{branch}' head mismatch: expected {expected}, found {actual}")]
     BranchHeadMismatch {
         branch: String,
-        expected: Option<String>,
-        actual: Option<String>,
+        expected: String,
+        actual: String,
     },
 
     /// A push refused because the remote branch is at `commit_id`, which the pushed commit does not
@@ -956,7 +955,7 @@ impl OxenError {
                 "Another commit with the same parent, message, author, and email was made in the same second. Retry the commit."
             }
             BranchHeadMismatch { .. } => {
-                "Another write moved the branch while this commit was being written. Retry the commit."
+                "Another write moved the branch first. Retry against its new head."
             }
             RemoteBranchAhead { .. } => {
                 "Run `oxen pull` to bring in the remote's commits and push again, or replace them with `oxen push --force`."

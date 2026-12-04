@@ -157,8 +157,9 @@ pub fn update(
 
 /// [`update`], off the async worker, moving the branch under `name`'s branch lock. A `commit_id`
 /// missing from the repository is refused with [`OxenError::RevisionNotFound`] in every case.
-/// With `expected_commit_id` set, the branch must exist and moves only if its head is still that
-/// commit, and otherwise stays where it is and the call returns [`OxenError::BranchHeadMismatch`].
+/// With `expected_commit_id` set, the branch moves only if its head is still that commit, and
+/// otherwise stays where it is and the call returns [`OxenError::BranchHeadMismatch`], or
+/// [`OxenError::BranchNotFound`] when the branch does not exist.
 pub async fn update_async(
     repo: &LocalRepository,
     name: &str,
@@ -166,7 +167,7 @@ pub async fn update_async(
     expected_commit_id: Option<&str>,
 ) -> Result<Branch, OxenError> {
     // Moving a branch onto the head it is expected at only checks that the commit exists and the
-    // branch is still there, which needs neither the lock nor a write.
+    // branch is still at it, which needs neither the lock nor a write.
     if let Some(expected) = expected_commit_id
         && expected == commit_id
     {
@@ -175,15 +176,9 @@ pub async fn update_async(
             if !repositories::commits::commit_id_exists(&repo, &expected)? {
                 return Err(OxenError::RevisionNotFound(expected.into()));
             }
-            let actual =
-                with_ref_manager(&repo, |manager| manager.get_commit_id_for_branch(&name))?;
-            if actual.as_deref() != Some(expected.as_str()) {
-                return Err(OxenError::BranchHeadMismatch {
-                    branch: name,
-                    expected: Some(expected),
-                    actual,
-                });
-            }
+            with_ref_manager(&repo, |manager| {
+                manager.check_branch_commit_id(&name, &expected)
+            })?;
             Ok(Branch {
                 name,
                 commit_id: expected,
@@ -201,7 +196,7 @@ pub async fn update_async(
             return Err(OxenError::RevisionNotFound(commit_id.as_str().into()));
         }
         with_ref_manager(repo, |manager| {
-            manager.compare_and_swap_branch_commit_id(name, Some(&expected), &commit_id)
+            manager.compare_and_swap_branch_commit_id(name, &expected, &commit_id)
         })?;
         Ok(Branch {
             name: name.to_string(),
@@ -694,6 +689,27 @@ mod tests {
             assert!(
                 matches!(result, Err(OxenError::RevisionNotFound(ref id)) if id.to_string() == missing),
                 "a no-op update must still refuse a missing commit"
+            );
+
+            // An update that expects a head finds a branch that does not exist missing, rather
+            // than moved, whether or not it would move the branch, and does not create it.
+            for expected in [commit_1.id.as_str(), missing] {
+                let result = repositories::branches::update_async(
+                    &repo,
+                    "never-created",
+                    &commit_1.id,
+                    Some(expected),
+                )
+                .await;
+                assert!(
+                    matches!(result, Err(OxenError::BranchNotFound(_))),
+                    "an update expecting {expected} of a missing branch should find it missing, \
+                     got {result:?}"
+                );
+            }
+            assert!(
+                !repositories::branches::exists(&repo, "never-created")?,
+                "an update expecting a head must not create the branch"
             );
 
             // Force update a branch that doesn't exist yet

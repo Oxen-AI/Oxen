@@ -1284,8 +1284,8 @@ pub(crate) fn branch_head_mismatch_body(
     {
         tracing::warn!(
             oxen.branch_name = %branch,
-            oxen.expected_commit_id = ?expected,
-            oxen.actual_commit_id = ?actual,
+            oxen.expected_commit_id = %expected,
+            oxen.actual_commit_id = %actual,
             "Refused to move a branch another write moved first"
         );
     }

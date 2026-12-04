@@ -72,6 +72,23 @@ where
     operation(&manager)
 }
 
+/// [`OxenError::BranchNotFound`] when `branch` has no head, and
+/// [`OxenError::BranchHeadMismatch`] when its head `actual` is not `expected`.
+fn require_head(branch: &str, expected: &str, actual: Option<&[u8]>) -> Result<(), OxenError> {
+    let Some(actual) = actual else {
+        return Err(OxenError::local_branch_not_found(branch));
+    };
+    let actual = str::from_utf8(actual)?;
+    if actual != expected {
+        return Err(OxenError::BranchHeadMismatch {
+            branch: branch.to_string(),
+            expected: expected.to_string(),
+            actual: actual.to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Return the shared refs-DB handle for `refs_dir`, opening it when no live handle exists.
 /// A cache hit does no filesystem work.
 fn open_refs_db(refs_dir: &Path) -> Result<Arc<RwLock<DB>>, OxenError> {
@@ -299,31 +316,31 @@ impl RefManager {
         Ok(())
     }
 
-    /// Atomically replace the commit id for `branch` only if its current value matches
-    /// `expected_old`. Pass `expected_old = None` to require the branch be absent.
-    /// Returns [`OxenError::BranchHeadMismatch`] when the observed value diverges from
-    /// `expected_old` (in which case the DB is left unchanged).
+    /// Atomically replace the commit id for `branch` only if its current value is `expected_old`.
+    /// Returns [`OxenError::BranchNotFound`] when the branch does not exist, and
+    /// [`OxenError::BranchHeadMismatch`] when its head is another commit, either way leaving the
+    /// DB unchanged.
     pub fn compare_and_swap_branch_commit_id(
         &self,
         branch: &str,
-        expected_old: Option<&str>,
+        expected_old: &str,
         new_commit_id: &str,
     ) -> Result<(), OxenError> {
         let db = self.refs_db.write();
-        let actual_bytes = db.get(branch.as_bytes())?;
-        let actual = match &actual_bytes {
-            Some(bytes) => Some(str::from_utf8(bytes)?),
-            None => None,
-        };
-        if actual != expected_old {
-            return Err(OxenError::BranchHeadMismatch {
-                branch: branch.to_string(),
-                expected: expected_old.map(str::to_string),
-                actual: actual.map(str::to_string),
-            });
-        }
+        require_head(branch, expected_old, db.get(branch.as_bytes())?.as_deref())?;
         db.put(branch.as_bytes(), new_commit_id.as_bytes())?;
         Ok(())
+    }
+
+    /// Check that `branch` is at `expected`, with the errors of
+    /// [`Self::compare_and_swap_branch_commit_id`], without writing.
+    pub(crate) fn check_branch_commit_id(
+        &self,
+        branch: &str,
+        expected: &str,
+    ) -> Result<(), OxenError> {
+        let db = self.refs_db.read();
+        require_head(branch, expected, db.get(branch.as_bytes())?.as_deref())
     }
 
     pub fn set_head_commit_id(&self, commit_id: &str) -> Result<(), OxenError> {
@@ -412,20 +429,21 @@ mod tests {
                 assert!(branches.iter().any(|b| b.name == "new-name"));
 
                 manager.create_branch("feature", "c1")?;
-                manager.compare_and_swap_branch_commit_id("feature", Some("c1"), "c2")?;
+                manager.compare_and_swap_branch_commit_id("feature", "c1", "c2")?;
                 assert_eq!(
                     manager.get_commit_id_for_branch("feature")?.as_deref(),
                     Some("c2")
                 );
-                match manager.compare_and_swap_branch_commit_id("feature", Some("wrong"), "c3") {
+                manager.check_branch_commit_id("feature", "c2")?;
+                match manager.compare_and_swap_branch_commit_id("feature", "wrong", "c3") {
                     Err(OxenError::BranchHeadMismatch {
                         branch,
                         expected,
                         actual,
                     }) => {
                         assert_eq!(branch, "feature");
-                        assert_eq!(expected.as_deref(), Some("wrong"));
-                        assert_eq!(actual.as_deref(), Some("c2"));
+                        assert_eq!(expected, "wrong");
+                        assert_eq!(actual, "c2");
                     }
                     other => panic!("expected BranchHeadMismatch, got {other:?}"),
                 }
@@ -434,23 +452,14 @@ mod tests {
                     Some("c2"),
                     "a mismatched swap leaves the value unchanged"
                 );
-
-                // expected = None means "the branch must be absent" — succeeds and creates it.
-                manager.compare_and_swap_branch_commit_id("new-branch", None, "c1")?;
-                assert_eq!(
-                    manager.get_commit_id_for_branch("new-branch")?.as_deref(),
-                    Some("c1"),
+                // A swap that expects a head finds a deleted branch missing, and does not
+                // recreate it.
+                let result = manager.compare_and_swap_branch_commit_id("delete-me", "1234", "c2");
+                assert!(
+                    matches!(result, Err(OxenError::BranchNotFound(_))),
+                    "a swap expecting a head of a deleted branch should find it missing, got {result:?}"
                 );
-                // Once present, a second swap with expected = None must fail with the actual.
-                match manager.compare_and_swap_branch_commit_id("new-branch", None, "c2") {
-                    Err(OxenError::BranchHeadMismatch {
-                        expected, actual, ..
-                    }) => {
-                        assert_eq!(expected, None);
-                        assert_eq!(actual.as_deref(), Some("c1"));
-                    }
-                    other => panic!("expected BranchHeadMismatch, got {other:?}"),
-                }
+                assert_eq!(manager.get_commit_id_for_branch("delete-me")?, None);
                 Ok(())
             })?;
 

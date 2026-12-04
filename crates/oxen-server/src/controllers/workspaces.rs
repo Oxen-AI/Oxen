@@ -443,9 +443,6 @@ pub async fn commit(req: HttpRequest, body: String) -> Result<HttpResponse, Oxen
             .json(StatusMessageDescription::workspace_not_found(workspace_id)));
     };
 
-    // A workspace commit creates a branch that does not exist, so refuse one here.
-    repositories::branches::get_by_name_async(&repo, &branch_name).await?;
-
     match repositories::workspaces::commit(&workspace, &data, &branch_name).await {
         Ok(commit) => {
             log::debug!("workspace::commit ✅ success! commit {commit:?}");
@@ -459,9 +456,11 @@ pub async fn commit(req: HttpRequest, body: String) -> Result<HttpResponse, Oxen
         Err(OxenError::WorkspaceBehind(workspace)) => {
             Err(workspace_behind(&repo, &branch_name, *workspace).await)
         }
-        Err(err @ (OxenError::CommitIdTaken(_) | OxenError::BranchHeadMismatch { .. })) => {
-            Err(err.into())
-        }
+        Err(
+            err @ (OxenError::BranchNotFound(_)
+            | OxenError::CommitIdTaken(_)
+            | OxenError::BranchHeadMismatch { .. }),
+        ) => Err(err.into()),
         Err(err) => {
             // The 422 below already tells the caller they got this wrong, so `warn!` rather than
             // `error!` — an `error!` here reports every rejected commit as a server fault.

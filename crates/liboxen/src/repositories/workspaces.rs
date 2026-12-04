@@ -920,6 +920,7 @@ mod tests {
     use crate::constants::DEFAULT_BRANCH_NAME;
     use crate::model::{NewCommitBody, RemoteRepository};
     use crate::repositories;
+    use crate::repositories::branches;
     use crate::repositories::commits::commit_writer::{
         pin_commit_timestamp, unpin_commit_timestamp,
     };
@@ -968,7 +969,8 @@ mod tests {
 
     /// Named workspaces a branch has moved past are rebased onto it: with nothing staged, with a
     /// staged file the branch has not touched, before moving a file the branch edited, and with a
-    /// staged edit of that file, which is refused.
+    /// staged edit of that file, which is refused. Neither a rebase nor a commit creates a branch
+    /// that does not exist.
     async fn case_rebase_onto_a_branch_that_moved(repo: &LocalRepository) -> Result<(), OxenError> {
         const BRANCH: &str = "rebased-onto";
         const EDITED_ON_BRANCH: &str = "Edited on the branch";
@@ -1105,6 +1107,21 @@ mod tests {
         let added = Path::new("rebase").join("added.txt");
         stage(&unrelated_staged, &added, "Added in the workspace").await?;
         let staged_before = staged_entries(&unrelated_staged)?;
+        // Nor does a commit create one, and the refused commit leaves its entries staged.
+        assert!(matches!(
+            commit(
+                &unrelated_staged,
+                &commit_body("Committing to a branch that does not exist"),
+                "rebase-no-such-branch",
+            )
+            .await,
+            Err(OxenError::BranchNotFound(_))
+        ));
+        assert!(matches!(
+            branches::get_by_name(repo, "rebase-no-such-branch"),
+            Err(OxenError::BranchNotFound(_))
+        ));
+        assert_eq!(staged_entries(&unrelated_staged)?, staged_before);
         let rebased = rebase(&unrelated_staged, BRANCH).await?;
         assert_eq!(rebased.commit.id, moved.id);
         assert_eq!(staged_entries(&rebased)?, staged_before);
@@ -1825,30 +1842,31 @@ mod tests {
         repo: &LocalRepository,
     ) -> Result<(), OxenError> {
         let head = repositories::commits::head_commit(repo)?;
+        // Both commits carry one timestamp, and each goes to a branch of its own made at `head`,
+        // so both share that parent: only their contents differ.
         let mut staged = vec![];
         for name in ["first.txt", "second.txt"] {
             let workspace = create(repo, &head, Uuid::new_v4().to_string(), true)?;
             let path = workspace.workspace_repo.path.join(name);
             util::fs::write_to_path(&path, format!("content of {name}"))?;
             repositories::workspaces::files::add(&workspace, &path).await?;
-            staged.push((workspace, name));
+            let branch = format!("branch-{name}");
+            branches::create(repo, &branch, &head.id)?;
+            staged.push((workspace, name, branch));
         }
         let body = commit_body("Same message");
 
-        // Both commits carry one timestamp, and each goes to its own new branch, which starts
-        // at `head`, so both share that parent: only their contents differ.
         let now = OffsetDateTime::now_utc();
         pin_commit_timestamp(&repo.path, now);
         let [
-            (first_workspace, first_name),
-            (second_workspace, second_name),
+            (first_workspace, first_name, first_branch),
+            (second_workspace, second_name, second_branch),
         ] = &staged[..]
         else {
             unreachable!("two workspaces were staged");
         };
-        let second_branch = format!("branch-{second_name}");
-        let first = commit(first_workspace, &body, format!("branch-{first_name}")).await?;
-        let refused = commit(second_workspace, &body, &second_branch).await;
+        let first = commit(first_workspace, &body, first_branch).await?;
+        let refused = commit(second_workspace, &body, second_branch).await;
         assert!(
             matches!(refused, Err(OxenError::CommitIdTaken(id)) if id.to_string() == first.id),
             "a commit whose id is already taken is refused, got {refused:?}"
@@ -1860,13 +1878,13 @@ mod tests {
             "the refused commit leaves the first commit's tree as it was"
         );
         assert_eq!(
-            repositories::branches::get_by_name(repo, &second_branch)?.commit_id,
+            branches::get_by_name(repo, second_branch)?.commit_id,
             head.id,
             "the refused commit leaves its branch where it was"
         );
 
         pin_commit_timestamp(&repo.path, now + Duration::seconds(1));
-        let second = commit(second_workspace, &body, &second_branch).await?;
+        let second = commit(second_workspace, &body, second_branch).await?;
         assert_eq!(
             second.parent_ids, first.parent_ids,
             "the retry shares the parent"
