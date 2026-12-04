@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path;
 use crate::core::refs::with_ref_manager;
+use crate::core::repo_locks;
 use crate::core::v_latest::branches::OnConflict;
 use crate::error::OxenError;
 use crate::model::metadata::generic_metadata::GenericMetadata;
@@ -139,7 +140,7 @@ pub fn update(
     let commit_id = commit_id.as_ref();
 
     if !repositories::commits::commit_id_exists(repo, commit_id)? {
-        return Err(OxenError::commit_id_does_not_exist(commit_id));
+        return Err(OxenError::RevisionNotFound(commit_id.into()));
     }
 
     with_ref_manager(repo, |manager| {
@@ -154,32 +155,60 @@ pub fn update(
     })
 }
 
-/// [`update`], off the async worker. With `expected_commit_id` set, the branch must exist and
-/// moves only if its head is still that commit, and otherwise stays where it is and the call
-/// returns [`OxenError::BranchHeadMismatch`].
+/// [`update`], off the async worker, moving the branch under `name`'s branch lock. A `commit_id`
+/// missing from the repository is refused with [`OxenError::RevisionNotFound`] in every case.
+/// With `expected_commit_id` set, the branch must exist and moves only if its head is still that
+/// commit, and otherwise stays where it is and the call returns [`OxenError::BranchHeadMismatch`].
 pub async fn update_async(
     repo: &LocalRepository,
     name: &str,
     commit_id: &str,
     expected_commit_id: Option<&str>,
 ) -> Result<Branch, OxenError> {
-    let repo = repo.clone();
-    let name = name.to_string();
+    // Moving a branch onto the head it is expected at only checks that the commit exists and the
+    // branch is still there, which needs neither the lock nor a write.
+    if let Some(expected) = expected_commit_id
+        && expected == commit_id
+    {
+        let (repo, name, expected) = (repo.clone(), name.to_string(), expected.to_string());
+        return tasks::spawn_blocking(move || {
+            if !repositories::commits::commit_id_exists(&repo, &expected)? {
+                return Err(OxenError::RevisionNotFound(expected.into()));
+            }
+            let actual =
+                with_ref_manager(&repo, |manager| manager.get_commit_id_for_branch(&name))?;
+            if actual.as_deref() != Some(expected.as_str()) {
+                return Err(OxenError::BranchHeadMismatch {
+                    branch: name,
+                    expected: Some(expected),
+                    actual,
+                });
+            }
+            Ok(Branch {
+                name,
+                commit_id: expected,
+            })
+        })
+        .await?;
+    }
     let commit_id = commit_id.to_string();
     let expected_commit_id = expected_commit_id.map(str::to_string);
-    tasks::spawn_blocking(move || {
+    repo_locks::with_branch_lock(repo, name, move |repo, name| {
         let Some(expected) = expected_commit_id else {
-            return update(&repo, &name, &commit_id);
+            return update(repo, name, &commit_id);
         };
-        if !repositories::commits::commit_id_exists(&repo, &commit_id)? {
-            return Err(OxenError::commit_id_does_not_exist(&commit_id));
+        if !repositories::commits::commit_id_exists(repo, &commit_id)? {
+            return Err(OxenError::RevisionNotFound(commit_id.as_str().into()));
         }
-        with_ref_manager(&repo, |manager| {
-            manager.compare_and_swap_branch_commit_id(&name, Some(&expected), &commit_id)
+        with_ref_manager(repo, |manager| {
+            manager.compare_and_swap_branch_commit_id(name, Some(&expected), &commit_id)
         })?;
-        Ok(Branch { name, commit_id })
+        Ok(Branch {
+            name: name.to_string(),
+            commit_id,
+        })
     })
-    .await?
+    .await
 }
 
 /// Reject the ref advance unless the server can fully serve `head`: every merkle node and version
@@ -650,7 +679,22 @@ mod tests {
 
             let result =
                 repositories::branches::update(&repo, "test-branch", "nonexistent_commit_id");
-            assert!(result.is_err(), "a branch cannot move to a missing commit");
+            assert!(
+                matches!(result, Err(OxenError::RevisionNotFound(_))),
+                "a branch cannot move to a missing commit"
+            );
+
+            // A branch already at a missing commit is refused even when the update would not
+            // move it.
+            let missing = "0123456789abcdef0123456789abcdef";
+            with_ref_manager(&repo, |manager| manager.create_branch("dangling", missing))?;
+            let result =
+                repositories::branches::update_async(&repo, "dangling", missing, Some(missing))
+                    .await;
+            assert!(
+                matches!(result, Err(OxenError::RevisionNotFound(ref id)) if id.to_string() == missing),
+                "a no-op update must still refuse a missing commit"
+            );
 
             // Force update a branch that doesn't exist yet
             let branch = repositories::branches::update(&repo, "new-branch", &commit_1.id)?;

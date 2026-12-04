@@ -753,7 +753,21 @@ mod tests {
 
         // Re-fetch branches to get current commit IDs
         let merge_branch = repositories::branches::get_by_name(repo, "feature")?;
-        let base_branch = repositories::branches::get_by_name(repo, &base_branch.name)?;
+        let read_before_hello = base_branch;
+        let base_branch = repositories::branches::get_by_name(repo, &read_before_hello.name)?;
+
+        // A merge computed from a head the base branch has since moved off is refused, and leaves
+        // the branch where it is.
+        let stale = merge_into_base(repo, &merge_branch, &read_before_hello, &test_author()).await;
+        assert!(
+            matches!(stale, Err(OxenError::BranchHeadMismatch { .. })),
+            "a merge from a base the branch moved off should be refused, got {stale:?}"
+        );
+        assert_eq!(
+            repositories::branches::get_by_name(repo, &base_branch.name)?.commit_id,
+            base_branch.commit_id,
+            "the refused merge should leave the base branch where it was"
+        );
 
         // Server-side merge: should succeed and update the branch ref
         let merge_commit =
@@ -785,6 +799,24 @@ mod tests {
         // The base branch ref must still point at the same commit.
         let updated_base = repositories::branches::get_by_name(repo, &base_branch.name)?;
         assert_eq!(updated_base.commit_id, base_branch.commit_id);
+
+        // Once the base branch moves, the same merge, which adds nothing, is refused rather than
+        // answering for a base the branch is no longer at.
+        let moved_file = repo.path.join("moved.txt");
+        util::fs::write_to_path(&moved_file, "moved")?;
+        repositories::add(repo, &moved_file).await?;
+        let moved = repositories::commit(repo, "Move the base branch")?;
+        let stale = merge_into_base(repo, &merge_branch, &base_branch, &test_author()).await;
+        assert!(
+            matches!(stale, Err(OxenError::BranchHeadMismatch { .. })),
+            "a merge that adds nothing to a base the branch moved off should be refused, got \
+             {stale:?}"
+        );
+        assert_eq!(
+            repositories::branches::get_by_name(repo, &base_branch.name)?.commit_id,
+            moved.id,
+            "the refused merge should leave the base branch where it was"
+        );
 
         Ok(())
     }
@@ -1357,6 +1389,38 @@ mod tests {
         // Branch ref must still point at the original head commit.
         let branch_after = repositories::branches::get_by_name(repo, &base_branch.name)?;
         assert_eq!(branch_after.commit_id, head_commit.id);
+
+        // A merge computed from a commit the branch has since moved off is refused, and leaves the
+        // branch where it is.
+        let stale = repositories::merge::merge_commit_into_base_on_branch(
+            repo,
+            &head_commit,
+            &ancestor_commit,
+            &base_branch,
+        )
+        .await;
+        assert!(
+            matches!(stale, Err(OxenError::BranchHeadMismatch { .. })),
+            "a merge onto a commit the branch moved off should be refused, got {stale:?}"
+        );
+        // So is one that adds nothing to that commit.
+        let stale_no_op = repositories::merge::merge_commit_into_base_on_branch(
+            repo,
+            &ancestor_commit,
+            &ancestor_commit,
+            &base_branch,
+        )
+        .await;
+        assert!(
+            matches!(stale_no_op, Err(OxenError::BranchHeadMismatch { .. })),
+            "a merge that adds nothing to a commit the branch moved off should be refused, got \
+             {stale_no_op:?}"
+        );
+        assert_eq!(
+            repositories::branches::get_by_name(repo, &base_branch.name)?.commit_id,
+            head_commit.id,
+            "the refused merges should leave the branch where it was"
+        );
 
         Ok(())
     }

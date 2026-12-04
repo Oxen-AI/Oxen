@@ -622,8 +622,8 @@ pub enum OxenError {
     /// `compare_and_swap_branch_commit_id` saw a branch head that did not match the expected
     /// previous value. `expected = None` means the caller expected the branch to be absent;
     /// `actual = None` means the branch was absent at the time of the swap attempt. oxen-server
-    /// maps this to HTTP 429 with `Retry-After`, except on `PUT branches/{name}`, which answers
-    /// 409.
+    /// maps this to HTTP 429 with `Retry-After`, except on `PUT branches/{name}` and
+    /// `PUT branches/{name}/merge`, which answer 409.
     #[error("Branch '{branch}' head mismatch: expected {expected:?}, found {actual:?}")]
     BranchHeadMismatch {
         branch: String,

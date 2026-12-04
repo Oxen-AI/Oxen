@@ -228,6 +228,8 @@ pub async fn list_conflicts_between_commits(
 ///
 /// # Errors
 /// - `OxenError::UpstreamMergeConflict` if the branches have conflicting changes.
+/// - `OxenError::BranchHeadMismatch` if the base branch is no longer at `base_branch.commit_id`,
+///   which leaves it where it is.
 /// - Other `OxenError` variants for internal failures (missing commits, tree corruption, etc.).
 pub async fn merge_into_base(
     repo: &LocalRepository,
@@ -250,22 +252,28 @@ pub async fn merge_into_base(
         merge: merge_commit,
     };
 
-    let result = if commits.is_already_up_to_date() {
+    let commit = if commits.is_already_up_to_date() {
         // Merge branch is an ancestor of base (or equal tips) — base already contains everything
         // from merge. Mirrors `git merge`'s "Already up to date" outcome: no merge commit, base
         // unchanged.
-        Ok(commits.base.clone())
+        commits.base
     } else if commits.is_fast_forward_merge() {
-        Ok(commits.merge)
+        commits.merge
     } else {
-        server_three_way_merge(repo, &commits, author).await
+        server_three_way_merge(repo, &commits, author).await?
     };
 
-    if let Ok(ref commit) = result {
-        repositories::branches::update(repo, &base_branch.name, &commit.id)?;
-    }
-
-    result
+    // Move the base branch only from the head the merge was computed from, so a write that moved
+    // it since fails this merge rather than being discarded. A merge that adds nothing goes
+    // through the same check, so it never reports success for a head the branch has left.
+    repositories::branches::update_async(
+        repo,
+        &base_branch.name,
+        &commit.id,
+        Some(&base_branch.commit_id),
+    )
+    .await?;
+    Ok(commit)
 }
 
 /// Server-side three-way merge: creates a merge commit from tree data without touching the working
@@ -425,6 +433,8 @@ pub async fn merge_commit_into_base(
 ///
 /// # Errors
 /// - `OxenError::UpstreamMergeConflict` if the branches have conflicting changes.
+/// - `OxenError::BranchHeadMismatch` if `branch` is no longer at `base_commit`, which leaves it
+///   where it is.
 /// - Other `OxenError` variants for internal failures (missing commits, tree corruption, etc.).
 pub async fn merge_commit_into_base_on_branch(
     repo: &LocalRepository,
@@ -445,27 +455,28 @@ pub async fn merge_commit_into_base_on_branch(
         merge: merge_commit.to_owned(),
     };
 
-    let result = if merge_commits.is_already_up_to_date() {
+    let commit = if merge_commits.is_already_up_to_date() {
         // Merge is an ancestor of base (or equal tips) — base already contains everything from
         // merge. Return base unchanged rather than fabricating an empty merge commit via
         // `server_three_way_merge`. Mirrors `git merge`'s "Already up to date" outcome.
-        Ok(merge_commits.base.clone())
+        merge_commits.base
     } else if merge_commits.is_fast_forward_merge() {
-        Ok(merge_commits.merge)
+        merge_commits.merge
     } else {
         // Attribute the merge commit to the author of the incoming commit (the user who pushed).
         let author = User {
             name: merge_commit.author.clone(),
             email: merge_commit.email.clone(),
         };
-        server_three_way_merge(repo, &merge_commits, &author).await
+        server_three_way_merge(repo, &merge_commits, &author).await?
     };
 
-    if let Ok(ref commit) = result {
-        repositories::branches::update(repo, &branch.name, &commit.id)?;
-    }
-
-    result
+    // Move the branch only from the commit the merge was computed from, so a write that moved it
+    // since fails this merge rather than being discarded. A merge that adds nothing goes through
+    // the same check, so it never reports success for a head the branch has left.
+    repositories::branches::update_async(repo, &branch.name, &commit.id, Some(&base_commit.id))
+        .await?;
+    Ok(commit)
 }
 
 pub fn has_file(repo: &LocalRepository, path: &Path) -> Result<bool, OxenError> {
