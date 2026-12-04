@@ -443,15 +443,8 @@ pub async fn commit(req: HttpRequest, body: String) -> Result<HttpResponse, Oxen
             .json(StatusMessageDescription::workspace_not_found(workspace_id)));
     };
 
-    match repositories::branches::get_by_name_async(&repo, &branch_name).await {
-        Ok(_) => {}
-        Err(OxenError::BranchNotFound(_)) => {
-            return Ok(
-                HttpResponse::NotFound().json(StatusMessageDescription::not_found(branch_name))
-            );
-        }
-        Err(e) => return Err(e.into()),
-    }
+    // A workspace commit creates a branch that does not exist, so refuse one here.
+    repositories::branches::get_by_name_async(&repo, &branch_name).await?;
 
     match repositories::workspaces::commit(&workspace, &data, &branch_name).await {
         Ok(commit) => {
@@ -591,12 +584,12 @@ mod tests {
         repositories::workspaces::create(&repo, &base, "read-only", false)?;
         stage_edit("conflicting", "Hello from the workspace").await?;
         let writer = stage_edit("writer", "Hello from the branch").await?;
-        let body = NewCommitBody {
+        let new_commit = NewCommitBody {
             author: "Bessie".to_string(),
             email: "bessie@oxen.ai".to_string(),
             message: "Edit hello.txt on the branch".to_string(),
         };
-        let head = repositories::workspaces::commit(&writer, &body, branch_name).await?;
+        let head = repositories::workspaces::commit(&writer, &new_commit, branch_name).await?;
         // A workspace holds the repository open, which the cleanup below waits on.
         drop(writer);
 
@@ -633,6 +626,19 @@ mod tests {
         let (status, body) = rebase("nothing-staged", "no/such/branch").await?;
         assert_eq!(status, StatusCode::NOT_FOUND);
         assert_eq!(body["error"]["title"], "Branch does not exist");
+        let request = TestRequest::post()
+            .uri(&format!(
+                "/api/repos/{namespace}/{repo_name}/workspaces/nothing-staged/commit/no/such/branch"
+            ))
+            .set_json(&new_commit)
+            .to_request();
+        let response = call_service(&app, request).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let commit_body: Value = serde_json::from_slice(&read_body(response).await)?;
+        assert_eq!(
+            commit_body["error"], body["error"],
+            "a commit to a missing branch answers as a rebase onto it does"
+        );
 
         let (status, _) = rebase("read-only", branch_name).await?;
         assert_eq!(status, StatusCode::BAD_REQUEST);
