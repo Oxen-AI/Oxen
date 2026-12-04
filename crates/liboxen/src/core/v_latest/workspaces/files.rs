@@ -526,7 +526,8 @@ async fn any_staged(workspace: &Workspace, paths: &[PathBuf]) -> Result<bool, Ox
             return util::fs::oxen_hidden_dir(&workspace_repo.path)
                 .join(STAGED_DIR)
                 .join("CURRENT")
-                .exists();
+                .try_exists()
+                .unwrap_or(true);
         };
         paths.iter().any(|path| {
             let staged = util::fs::path_relative_to_dir(path, &workspace_repo.path)
