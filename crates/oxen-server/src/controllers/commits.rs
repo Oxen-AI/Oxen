@@ -524,7 +524,7 @@ fn compress_commit(repository: &LocalRepository, commit: &Commit) -> Result<Vec<
         (status = 200, description = "Commit created", body = CommitResponse),
         (status = 400, description = "Invalid commit data or mismatched remote history"),
         (status = 404, description = "Branch not found"),
-        (status = 429, description = "The branch was deleted or moved while the commit was written. Retry after Retry-After"),
+        (status = 429, description = "Another write moved the branch while the commit was written. Retry after Retry-After"),
     )
 )]
 pub async fn create(

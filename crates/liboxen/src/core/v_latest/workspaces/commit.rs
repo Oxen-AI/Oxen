@@ -178,13 +178,7 @@ async fn commit_inner(
         // commits that moved it since fails this commit rather than being discarded, and one that
         // deleted it fails the commit as a missing branch rather than recreating it.
         with_ref_manager(&workspace.base_repo, |manager| {
-            manager.compare_and_swap_branch_commit_id(&branch_name, Some(&parent.id), &commit_id)
-        })
-        .map_err(|err| match err {
-            OxenError::BranchHeadMismatch { actual: None, .. } => {
-                OxenError::local_branch_not_found(&branch_name)
-            }
-            err => err,
+            manager.compare_and_swap_branch_commit_id(&branch_name, &parent.id, &commit_id)
         })?;
 
         // Unstage through the shared handle rather than dropping it and removing the directory:
