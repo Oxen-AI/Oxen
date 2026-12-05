@@ -795,6 +795,11 @@ pub enum OxenError {
         last_error: String,
     },
 
+    /// A download's archive left out version files the remote has not acknowledged as lost, so
+    /// the bytes are unaccounted for rather than known to be gone.
+    #[error("{} version file(s) the remote did not send: {}", hashes.len(), hashes.join(", "))]
+    VersionsAbsentFromDownload { hashes: Vec<String> },
+
     /// The version store could not produce a stream for a specific content hash — usually
     /// because the file is missing on disk (or in object storage) despite the merkle tree
     /// referencing it. The hash is preserved so the failure can be tied to a specific blob
@@ -1003,6 +1008,11 @@ impl OxenError {
             VersionStoreBlobMissing { .. } => {
                 "Run `oxen fetch --missing-files` to re-fetch missing version-store data."
             }
+            VersionsAbsentFromDownload { .. } => {
+                "The remote is missing these version files and has not acknowledged them as lost. \
+                 Push them from a clone that still holds them, or have an operator acknowledge \
+                 the loss."
+            }
             RestoreFailed { failures } => {
                 if failures.iter().any(|(_, err)| {
                     matches!(
@@ -1165,6 +1175,7 @@ impl OxenError {
             OxenError::DirHashIndexMissing { .. } => true,
             OxenError::VersionStoreDataMissing { .. } => true,
             OxenError::VersionStoreBlobMissing { .. } => true,
+            OxenError::VersionsAbsentFromDownload { .. } => true,
             OxenError::InvalidVersionHash(_) => true,
             OxenError::RemotePointsAtDifferentRepo { .. } => true,
             OxenError::RemoteBranchAhead { .. } => true,

@@ -18,6 +18,13 @@ pub fn versions() -> Scope {
             "/{version_id}/metadata",
             web::get().to(controllers::versions::metadata),
         )
+        // Registered ahead of the `{resource:.*}` download route below, which would otherwise
+        // take this path.
+        .route("/lost", web::get().to(controllers::versions::lost::list))
+        .route(
+            "/{version_id}/lost",
+            web::post().to(controllers::versions::lost::acknowledge),
+        )
         // Deprecated, with `/complete` and `/create`: clients upload in parts through `/uploads`.
         // Removal is tracked in docs/deprecations.md.
         .route(

@@ -52,8 +52,9 @@ use liboxen::view::repository::{
 };
 use liboxen::view::tree::merkle_hashes::MerkleHashes;
 use liboxen::view::versions::{
-    BeginVersionUploadRequest, VersionFile, VersionFileResponse, VersionUploadPartResponse,
-    VersionUploadResponse, VersionUploadStart, WorkspaceDestination,
+    AcknowledgeLostVersionRequest, BeginVersionUploadRequest, LostVersionsResponse, VersionFile,
+    VersionFileResponse, VersionUploadPartResponse, VersionUploadResponse, VersionUploadStart,
+    WorkspaceDestination,
 };
 use liboxen::view::workspaces::{ListWorkspaceResponseView, NewWorkspace, WorkspaceResponse};
 use liboxen::view::{
@@ -219,6 +220,8 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::versions::batch_upload,
         crate::controllers::versions::uploads::begin,
         crate::controllers::versions::uploads::upload_part,
+        crate::controllers::versions::lost::list,
+        crate::controllers::versions::lost::acknowledge,
     ),
     components(
         // TODO: I'm not sure if these are all necessary to include
@@ -268,6 +271,7 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
             // Version Schemas,
             VersionFile, VersionFileResponse, BeginVersionUploadRequest, WorkspaceDestination,
             VersionUploadResponse, VersionUploadStart, VersionUploadPartResponse,
+            AcknowledgeLostVersionRequest, LostVersionsResponse,
             // Size Schemas
             RepoSizeFile, SizeStatus,
         ),

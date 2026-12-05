@@ -44,6 +44,7 @@ pub mod fetch;
 pub mod fsck;
 pub mod init;
 pub mod load;
+pub mod lost_versions;
 pub mod merge;
 pub mod metadata;
 pub mod name_table;

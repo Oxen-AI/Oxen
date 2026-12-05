@@ -106,6 +106,9 @@ pub struct StagedData {
     /// restore from. Surfaced separately so the user knows to run `oxen fetch
     /// --missing-files` first.
     pub unrestorable_files: HashSet<PathBuf>,
+    /// Files whose version file the repository has acknowledged as permanently lost, which no
+    /// fetch can put back. Mutually exclusive with `unrestorable_files` for the same path.
+    pub lost_files: HashSet<PathBuf>,
     pub merge_conflicts: Vec<EntryMergeConflict>,
 }
 
@@ -122,6 +125,7 @@ impl StagedData {
             modified_files: HashSet::new(),
             removed_files: HashSet::new(),
             unrestorable_files: HashSet::new(),
+            lost_files: HashSet::new(),
             moved_files: vec![],
             merge_conflicts: vec![],
         }
@@ -137,6 +141,7 @@ impl StagedData {
             && self.modified_files.is_empty()
             && self.removed_files.is_empty()
             && self.unrestorable_files.is_empty()
+            && self.lost_files.is_empty()
             && self.merge_conflicts.is_empty()
             && self.moved_files.is_empty()
     }
@@ -150,7 +155,9 @@ impl StagedData {
     }
 
     pub fn has_modified_entries(&self) -> bool {
-        !self.modified_files.is_empty() || !self.unrestorable_files.is_empty()
+        !self.modified_files.is_empty()
+            || !self.unrestorable_files.is_empty()
+            || !self.lost_files.is_empty()
     }
 
     pub fn has_merge_conflicts(&self) -> bool {
@@ -185,6 +192,7 @@ impl StagedData {
         self.staged_schemas(&mut outputs, opts);
         self.__collect_modified_files(&mut outputs, opts);
         self.collect_unrestorable_files(&mut outputs, opts);
+        self.collect_lost_files(&mut outputs, opts);
         self.__collect_merge_conflicts(&mut outputs, opts);
         self.__collect_unsynced_dirs(&mut outputs, opts);
         self.__collect_unsynced_files(&mut outputs, opts);
@@ -485,6 +493,39 @@ impl StagedData {
                 vec![
                     "  modified: ".to_string().yellow(),
                     format!("{}\n", file.to_str().unwrap()).yellow().bold(),
+                ]
+            },
+            outputs,
+            opts,
+        );
+        outputs.push("\n".normal());
+    }
+
+    fn collect_lost_files(&self, outputs: &mut Vec<ColoredString>, opts: &StagedDataOpts) {
+        if self.lost_files.is_empty() {
+            return;
+        }
+
+        outputs.push(
+            "Files whose version file is gone for good:"
+                .to_string()
+                .normal(),
+        );
+        outputs.push(
+            "  (acknowledged as permanently lost, so no fetch can put them back)\n"
+                .to_string()
+                .normal(),
+        );
+
+        let mut files: Vec<PathBuf> = self.lost_files.iter().cloned().collect();
+        files.sort();
+
+        self.__collapse_outputs(
+            &files,
+            |file| {
+                vec![
+                    "  lost: ".to_string().red(),
+                    format!("{}\n", file.to_str().unwrap()).red().bold(),
                 ]
             },
             outputs,

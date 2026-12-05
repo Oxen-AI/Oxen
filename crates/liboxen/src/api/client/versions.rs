@@ -3,10 +3,14 @@ use crate::api::client;
 use crate::constants::max_retries;
 use crate::error::OxenError;
 use crate::model::{CommitEntry, LocalRepository, MerkleHash, RemoteRepository};
+use crate::repositories;
+use crate::repositories::lost_versions::LostVersion;
+use crate::tasks;
 use crate::util::concurrency;
 use crate::view::versions::{
-    BeginVersionUploadRequest, CleanCorruptedVersionsResponse, VersionFile, VersionFileResponse,
-    VersionUploadPartResponse, VersionUploadResponse, VersionUploadStart, WorkspaceDestination,
+    BeginVersionUploadRequest, CleanCorruptedVersionsResponse, LostVersionsResponse, VersionFile,
+    VersionFileResponse, VersionUploadPartResponse, VersionUploadResponse, VersionUploadStart,
+    WorkspaceDestination,
 };
 use crate::view::{ErrorFileInfo, ErrorFilesResponse};
 
@@ -25,6 +29,7 @@ use tokio_util::io::ReaderStream;
 use std::collections::HashSet;
 use std::io::{SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -353,6 +358,68 @@ pub async fn download_data_from_version_paths(
     })
 }
 
+/// The version files `remote_repo` has acknowledged as permanently lost.
+async fn list_lost(remote_repo: &RemoteRepository) -> Result<Vec<LostVersion>, OxenError> {
+    let url = api::endpoint::url_from_repo(remote_repo, "/versions/lost")?;
+    let client = client::new_for_url(&url)?;
+    let res = client.get(&url).send().await?;
+    let body = client::parse_json_body(&url, res).await?;
+    let response: LostVersionsResponse = serde_json::from_str(&body).map_err(|err| {
+        OxenError::basic_str(format!(
+            "api::client::versions::list_lost() Could not deserialize response [{err}]\n{body}"
+        ))
+    })?;
+    Ok(response.lost)
+}
+
+/// Record in `local_repo` the version files a download of `absent` did not deliver, each of which
+/// the remote has to have acknowledged as lost. Answers
+/// [`OxenError::VersionsAbsentFromDownload`] for any the remote has not, since those are a download
+/// that lost data rather than a loss anyone acknowledged.
+async fn record_lost_versions(
+    remote_repo: &RemoteRepository,
+    local_repo: &LocalRepository,
+    absent: Vec<String>,
+) -> Result<(), OxenError> {
+    let acknowledged: HashSet<String> = match list_lost(remote_repo).await {
+        Ok(acknowledged) => acknowledged.into_iter().map(|lost| lost.hash).collect(),
+        // A remote that cannot say what it has acknowledged, such as one reached through a proxy
+        // that does not forward the route, leaves the download failing on what it did not send.
+        Err(err) => {
+            tracing::warn!(
+                exception.message = %err,
+                "Could not read the version files the remote has acknowledged as lost"
+            );
+            return Err(OxenError::VersionsAbsentFromDownload { hashes: absent });
+        }
+    };
+    let mut lost = Vec::new();
+    let mut missing = Vec::new();
+    for hash in absent {
+        match MerkleHash::from_str(&hash) {
+            Ok(parsed) if acknowledged.contains(&parsed.to_string()) => lost.push(parsed),
+            _ => missing.push(hash),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(OxenError::VersionsAbsentFromDownload { hashes: missing });
+    }
+
+    let count = lost.len();
+    let repo = local_repo.clone();
+    let by = remote_repo.remote.url.clone();
+    tasks::spawn_blocking(move || {
+        let reason = format!("{by} acknowledged the loss");
+        repositories::lost_versions::acknowledge_lost(&repo, &lost, &by, &reason)
+    })
+    .await??;
+    tracing::warn!(
+        oxen.lost_version_count = count,
+        "The remote left out version files it has acknowledged as lost"
+    );
+    Ok(())
+}
+
 #[tracing::instrument(skip_all)]
 pub async fn try_download_data_from_version_paths(
     remote_repo: &RemoteRepository,
@@ -384,10 +451,11 @@ pub async fn try_download_data_from_version_paths(
 
         let version_store = local_repo.version_store();
         let mut size: u64 = 0;
+        let mut received: HashSet<String> = HashSet::new();
 
         // Iterate over archive entries and stream them to version store
-        let mut entries = archive.entries()?;
-        while let Some(file) = entries.next().await {
+        let mut archive_entries = archive.entries()?;
+        while let Some(file) = archive_entries.next().await {
             let file = match file {
                 Ok(file) => file,
                 Err(err) => {
@@ -415,6 +483,7 @@ pub async fn try_download_data_from_version_paths(
                     log::debug!(
                         "Successfully stored file {file_hash} ({file_size} bytes) to version store"
                     );
+                    received.insert(file_hash);
                 }
                 Err(err) => {
                     let err =
@@ -422,6 +491,15 @@ pub async fn try_download_data_from_version_paths(
                     return Err(OxenError::basic_str(err));
                 }
             }
+        }
+
+        let absent: Vec<String> = entries
+            .iter()
+            .filter(|(hash, _)| !received.contains(hash))
+            .map(|(hash, _)| hash.clone())
+            .collect();
+        if !absent.is_empty() {
+            record_lost_versions(remote_repo, local_repo, absent).await?;
         }
 
         Ok(size)

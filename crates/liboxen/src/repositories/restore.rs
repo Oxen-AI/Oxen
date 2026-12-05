@@ -575,6 +575,58 @@ mod tests {
         .await
     }
 
+    /// A restore of a file whose version file is gone fails, and leaves the file out once the
+    /// repository has acknowledged that loss, so the rest of the commit still restores.
+    #[tokio::test]
+    async fn test_restore_leaves_out_a_version_acknowledged_as_lost() -> Result<(), OxenError> {
+        test::run_empty_local_repo_test_async(|repo| async move {
+            let file = Path::new("hello.txt");
+            let path = repo.path.join(file);
+            util::fs::write_to_path(&path, "Hello World")?;
+            repositories::add(&repo, &path).await?;
+            let commit = repositories::commit(&repo, "Add hello.txt")?;
+
+            let node = repositories::entries::get_file(&repo, &commit, file)?
+                .ok_or_else(|| OxenError::basic_str("the commit has no hello.txt"))?;
+            let hash = node.hash();
+            repo.version_store()
+                .delete_version(&hash.to_string())
+                .await?;
+            util::fs::remove_file(&path)?;
+
+            let opts = RestoreOpts::from_path_ref(file, commit.id.clone());
+            let err = repositories::restore::restore(&repo, opts)
+                .await
+                .expect_err("a version file that is gone fails the restore");
+            let OxenError::RestoreFailed { failures } = &err else {
+                panic!("unexpected error: {err:?}");
+            };
+            assert!(
+                matches!(
+                    failures.as_slice(),
+                    [(_, failure)] if matches!(**failure, OxenError::VersionStoreDataMissing { .. })
+                ),
+                "unexpected failures: {failures:?}"
+            );
+            assert!(!path.exists());
+
+            repositories::lost_versions::acknowledge_lost(
+                &repo,
+                &[*hash],
+                "operator",
+                "no clone can supply it",
+            )?;
+            let opts = RestoreOpts::from_path_ref(file, commit.id);
+            repositories::restore::restore(&repo, opts).await?;
+            assert!(
+                !path.exists(),
+                "the file stays out of the working tree, with the restore reporting no error"
+            );
+            Ok(())
+        })
+        .await
+    }
+
     #[tokio::test]
     async fn test_restore_training_data_paths() -> Result<(), OxenError> {
         test::run_training_data_repo_test_no_commits_async(|repo| async move {

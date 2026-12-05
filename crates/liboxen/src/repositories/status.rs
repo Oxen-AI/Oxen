@@ -159,6 +159,37 @@ mod tests {
             );
             assert_eq!(util::fs::read_from_path(&path)?, "drifted");
 
+            // Once the repository acknowledges that the version file is gone for good, the file
+            // moves to its own heading, since the fetch the unrestorable hint asks for would
+            // succeed and bring nothing back.
+            repositories::lost_versions::acknowledge_lost(
+                &repo,
+                &[head_node.hash],
+                "operator",
+                "no clone can supply it",
+            )?;
+            let acknowledged = repositories::status(&repo).await?;
+            assert!(
+                acknowledged
+                    .lost_files
+                    .iter()
+                    .any(|p| p.ends_with("hello.txt")),
+                "expected hello.txt under lost_files, got: {:?}",
+                acknowledged.lost_files
+            );
+            assert!(acknowledged.unrestorable_files.is_empty());
+            assert!(!acknowledged.is_clean());
+
+            // A clone that left the file out has nothing on disk for it, which is not a deletion
+            // anyone made, so it is reported as lost rather than as removed.
+            util::fs::remove_file(&path)?;
+            let absent = repositories::status(&repo).await?;
+            assert!(
+                absent.lost_files.iter().any(|p| p.ends_with("hello.txt")),
+                "expected hello.txt under lost_files, got: {absent:?}"
+            );
+            assert!(absent.removed_files.is_empty());
+
             Ok(())
         })
         .await

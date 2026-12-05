@@ -77,6 +77,7 @@ pub async fn status_from_opts(
     staged_data.untracked_files = out.untracked.files;
     staged_data.modified_files = out.modified;
     staged_data.unrestorable_files = out.unrestorable;
+    staged_data.lost_files = out.lost;
     staged_data.removed_files = out.removed;
 
     // Find merge conflicts
@@ -153,6 +154,7 @@ pub async fn status_from_opts_and_staged_data(
     staged_data.unsynced_files = out.unsynced.files;
     staged_data.modified_files = out.modified;
     staged_data.unrestorable_files = out.unrestorable;
+    staged_data.lost_files = out.lost;
     staged_data.removed_files = out.removed;
 
     // Find merge conflicts
@@ -522,6 +524,9 @@ struct WalkOutput {
     /// status surfaces them separately so the user knows to run `oxen fetch --missing-files` first.
     /// Mutually exclusive with `modified` for the same path.
     unrestorable: HashSet<PathBuf>,
+    /// The same, for a version file the repository has acknowledged as permanently lost, which no
+    /// fetch can put back.
+    lost: HashSet<PathBuf>,
     removed: HashSet<PathBuf>,
 }
 
@@ -532,6 +537,7 @@ impl WalkOutput {
             unsynced: UnsyncedData::new(),
             modified: HashSet::new(),
             unrestorable: HashSet::new(),
+            lost: HashSet::new(),
             removed: HashSet::new(),
         }
     }
@@ -541,6 +547,7 @@ impl WalkOutput {
         self.unsynced.merge(other.unsynced);
         self.modified.extend(other.modified);
         self.unrestorable.extend(other.unrestorable);
+        self.lost.extend(other.lost);
         self.removed.extend(other.removed);
     }
 }
@@ -606,6 +613,8 @@ struct DirState {
     modified: HashSet<PathBuf>,
     /// See [`WalkOutput::unrestorable`].
     unrestorable: HashSet<PathBuf>,
+    /// See [`WalkOutput::lost`].
+    lost: HashSet<PathBuf>,
     removed: HashSet<PathBuf>,
     untracked_count: usize,
     /// The merkle node this path resolves to, if any. Read at FinalizeDir time both to
@@ -640,6 +649,7 @@ async fn walk_status(
     dir_hashes: &HashMap<PathBuf, MerkleHash>,
     gitignore: &Option<Gitignore>,
     version_store: &Arc<dyn VersionStore>,
+    acknowledged_lost: &HashSet<String>,
     progress: &ProgressBar,
     total_entries: &mut usize,
 ) -> Result<WalkOutput, OxenError> {
@@ -680,6 +690,7 @@ async fn walk_status(
                     unsynced: UnsyncedData::new(),
                     modified: HashSet::new(),
                     unrestorable: HashSet::new(),
+                    lost: HashSet::new(),
                     removed: HashSet::new(),
                     untracked_count: 0,
                     search_node: search_node.clone(),
@@ -761,6 +772,8 @@ async fn walk_status(
                                 let blob_hash = file_node.hash().to_string();
                                 if version_store.version_exists(&blob_hash).await? {
                                     current.modified.insert(relative_path.clone());
+                                } else if acknowledged_lost.contains(&blob_hash) {
+                                    current.lost.insert(relative_path.clone());
                                 } else {
                                     current.unrestorable.insert(relative_path.clone());
                                 }
@@ -781,6 +794,8 @@ async fn walk_status(
                                 let blob_hash = file_node.hash().to_string();
                                 if version_store.version_exists(&blob_hash).await? {
                                     current.modified.insert(relative_path.clone());
+                                } else if acknowledged_lost.contains(&blob_hash) {
+                                    current.lost.insert(relative_path.clone());
                                 } else {
                                     current.unrestorable.insert(relative_path.clone());
                                 }
@@ -831,16 +846,22 @@ async fn walk_status(
                 if !dir_state.is_dir
                     && !dir_state.full_path.exists()
                     && let Some(node) = &dir_state.search_node
-                    && let EMerkleTreeNode::File(_) = &node.node
+                    && let EMerkleTreeNode::File(file_node) = &node.node
                 {
                     let relative_file_path = dir_state.search_node_path.clone();
-                    match missing {
-                        MissingClassification::AsRemoved => {
-                            dir_state.removed.insert(relative_file_path);
-                        }
-                        MissingClassification::AsUnsynced => {
-                            if !staged.is_removal_staged(&relative_file_path)? {
-                                dir_state.unsynced.add_file(relative_file_path);
+                    // A file the repository acknowledged as lost is absent because nothing can
+                    // supply it, not because anyone deleted it.
+                    if acknowledged_lost.contains(&file_node.hash().to_string()) {
+                        dir_state.lost.insert(relative_file_path);
+                    } else {
+                        match missing {
+                            MissingClassification::AsRemoved => {
+                                dir_state.removed.insert(relative_file_path);
+                            }
+                            MissingClassification::AsUnsynced => {
+                                if !staged.is_removal_staged(&relative_file_path)? {
+                                    dir_state.unsynced.add_file(relative_file_path);
+                                }
                             }
                         }
                     }
@@ -870,9 +891,15 @@ async fn walk_status(
                                     if let EMerkleTreeNode::File(file_node) = &child.node {
                                         let file_path = dir_state.full_path.join(file_node.name());
                                         if !file_path.exists() {
-                                            dir_state.removed.insert(
-                                                dir_state.search_node_path.join(file_node.name()),
-                                            );
+                                            let relative_file_path =
+                                                dir_state.search_node_path.join(file_node.name());
+                                            if acknowledged_lost
+                                                .contains(&file_node.hash().to_string())
+                                            {
+                                                dir_state.lost.insert(relative_file_path);
+                                            } else {
+                                                dir_state.removed.insert(relative_file_path);
+                                            }
                                         }
                                     }
                                 }
@@ -889,6 +916,10 @@ async fn walk_status(
                                 let relative_file_path =
                                     dir_state.search_node_path.join(file_node.name());
                                 if !file_path.exists() {
+                                    if acknowledged_lost.contains(&file_node.hash().to_string()) {
+                                        dir_state.lost.insert(relative_file_path);
+                                        continue;
+                                    }
                                     match missing {
                                         MissingClassification::AsRemoved => {
                                             dir_state.removed.insert(relative_file_path);
@@ -946,6 +977,7 @@ async fn walk_status(
                     parent.unsynced.merge(dir_state.unsynced);
                     parent.modified.extend(dir_state.modified);
                     parent.unrestorable.extend(dir_state.unrestorable);
+                    parent.lost.extend(dir_state.lost);
                     parent.removed.extend(dir_state.removed);
                 } else {
                     return Ok(WalkOutput {
@@ -953,6 +985,7 @@ async fn walk_status(
                         unsynced: dir_state.unsynced,
                         modified: dir_state.modified,
                         unrestorable: dir_state.unrestorable,
+                        lost: dir_state.lost,
                         removed: dir_state.removed,
                     });
                 }
@@ -979,6 +1012,9 @@ async fn walk_paths(
     let gitignore: Option<Gitignore> = oxenignore::create(repo);
     // Get the version-store handle so walk_status can check existence of version files.
     let version_store = repo.version_store();
+    // Read once, so a file whose version file the repository has acknowledged as lost is reported
+    // as lost rather than as one a fetch could put back.
+    let acknowledged_lost = repositories::lost_versions::hashes(repo)?;
     let mut total_entries = 0;
     let mut out = WalkOutput::empty();
     for dir in opts.paths.iter() {
@@ -992,6 +1028,7 @@ async fn walk_paths(
             dir_hashes,
             &gitignore,
             &version_store,
+            &acknowledged_lost,
             progress,
             &mut total_entries,
         )
