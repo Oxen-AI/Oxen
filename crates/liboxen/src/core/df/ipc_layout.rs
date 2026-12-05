@@ -33,8 +33,8 @@ const CONTINUATION_MARKER: [u8; 4] = [0xff; 4];
 /// record batch lies outside the file or a buffer outside its batch's body, a length is negative,
 /// a column runs past its batch, the rows pass polars' limit or disagree with polars' row counts,
 /// a compressed buffer a read decompresses is empty, a compressed offsets buffer decompresses to
-/// less than one offset, or the compressed buffers decompress to more than 32 times the file's
-/// size and more than 1 GiB.
+/// less than one offset, a compressed buffer of values aligned to 16 bytes is stored as is, or the
+/// compressed buffers decompress to more than 32 times the file's size and more than 1 GiB.
 pub(super) fn rows(reader: impl Read + Seek) -> Result<usize, OxenError> {
     let mut reader = BufReader::new(reader);
     let file_len = reader.seek(SeekFrom::End(0))?;
@@ -236,6 +236,10 @@ enum BufferUse {
     Bitmap(u64),
     /// As values of a fixed width, decompressed to at most this many bytes.
     Fixed(u64),
+    /// As values of a type aligned to 16 bytes, decompressed to at most this many bytes. A read
+    /// uses a buffer stored as is in place, where the 8-byte length before it leaves it off that
+    /// alignment.
+    Wide(u64),
     /// As the offsets of this many rows, each `width` bytes, decompressed to at most one more
     /// offset than the rows. A read takes the last offset, so it needs at least one.
     Offsets { rows: u64, width: u64 },
@@ -325,9 +329,13 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
             }
             PhysicalType::Primitive(primitive) => {
                 self.buffer(validity)?;
-                self.buffer(BufferUse::Fixed(
-                    len.saturating_mul(primitive_width(primitive)),
-                ))?;
+                let bytes = len.saturating_mul(primitive_width(primitive));
+                self.buffer(match primitive {
+                    PrimitiveType::Int128 | PrimitiveType::UInt128 | PrimitiveType::Int256 => {
+                        BufferUse::Wide(bytes)
+                    }
+                    _ => BufferUse::Fixed(bytes),
+                })?;
             }
             PhysicalType::Binary | PhysicalType::Utf8 => {
                 self.buffer(validity)?;
@@ -385,7 +393,11 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
             }
             PhysicalType::Dictionary(key) => {
                 self.buffer(validity)?;
-                self.buffer(BufferUse::Fixed(len.saturating_mul(integer_width(key))))?;
+                let bytes = len.saturating_mul(integer_width(key));
+                self.buffer(match key {
+                    IntegerType::Int128 | IntegerType::UInt128 => BufferUse::Wide(bytes),
+                    _ => BufferUse::Fixed(bytes),
+                })?;
             }
             PhysicalType::BinaryView | PhysicalType::Utf8View => {
                 self.buffer(validity)?;
@@ -415,13 +427,16 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
             .pop_front()
             .ok_or_else(|| malformed("a record batch has fewer buffers than its schema"))?;
         let decompressed = match read {
-            BufferUse::Skipped | BufferUse::Bitmap(0) | BufferUse::Fixed(0) => return Ok(()),
+            BufferUse::Skipped
+            | BufferUse::Bitmap(0)
+            | BufferUse::Fixed(0)
+            | BufferUse::Wide(0) => return Ok(()),
             BufferUse::Values if len == 0 => return Ok(()),
             _ if !self.compressed => return Ok(()),
-            _ => self.declared_len(offset, len)?,
+            _ => self.declared_len(offset, len, &read)?,
         };
         let decompressed = match read {
-            BufferUse::Fixed(most) => decompressed.min(most),
+            BufferUse::Fixed(most) | BufferUse::Wide(most) => decompressed.min(most),
             BufferUse::Offsets { width, .. } if decompressed < width => {
                 return Err(malformed("a compressed offsets buffer holds no offset"));
             }
@@ -434,8 +449,9 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
         Ok(())
     }
 
-    /// The length the compressed buffer at `offset` declares it decompresses to.
-    fn declared_len(&mut self, offset: u64, len: u64) -> Result<u64, OxenError> {
+    /// The length the compressed buffer at `offset`, which a read uses as `read`, declares it
+    /// decompresses to.
+    fn declared_len(&mut self, offset: u64, len: u64, read: &BufferUse) -> Result<u64, OxenError> {
         // A compressed buffer opens with its decompressed length, or -1 when the rest is stored
         // as is.
         if len < 8 {
@@ -448,6 +464,9 @@ impl<'r, R: Read + Seek> Columns<'r, R> {
         let mut declared = [0u8; 8];
         self.reader.read_exact(&mut declared)?;
         match i64::from_le_bytes(declared) {
+            -1 if matches!(read, BufferUse::Wide(_)) => Err(malformed(
+                "a compressed buffer of values aligned to 16 bytes is stored as is",
+            )),
             -1 => Ok(len - 8),
             declared => non_negative(declared, "decompressed buffer length"),
         }
@@ -691,6 +710,25 @@ pub(super) mod tests {
         assert_eq!(count, 1, "the offsets buffer's length");
         stored[start..start + as_is.len()].copy_from_slice(&as_is);
         assert_eq!(rows_of(&stored), 1, "offsets stored as is");
+
+        // A read uses 16-byte values stored as is in place, after their 8-byte length. Spread
+        // values compress to more bytes than they take.
+        let spread = (0..64i128)
+            .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835_u128 as i128))
+            .collect::<Vec<_>>();
+        let mut wide = Series::new("w".into(), spread).into_frame();
+        let wide_lz4 = ipc(&mut wide, Some(IpcCompression::LZ4));
+        assert_eq!(rows_of(&wide_lz4), 64, "compressed 16-byte values read");
+        let (start, len) = first_batch_buffer(&wide_lz4, 1);
+        let as_is = 8 + 64 * 16;
+        assert!(
+            len >= as_is,
+            "the compressed values buffer has room for the values as is"
+        );
+        let (mut stored, count) = patched(&wide_lz4, 4096, len, as_is);
+        assert_eq!(count, 1, "the values buffer's length");
+        stored[start..start + 8].copy_from_slice(&(-1i64).to_le_bytes());
+        assert!(refused(stored), "16-byte values stored as is");
 
         assert!(refused(b"ARROW1".to_vec()), "a file too short for a footer");
     }
