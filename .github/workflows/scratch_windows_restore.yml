@@ -1,8 +1,10 @@
 name: 📏🪟 Measure the Windows dependency restore
 
 # Scratch measurement for the Windows release's dependency-tree restore (ENG-2811). It runs only on
-# a push to its own branch, starts the release's Windows runner, and times each way of getting the
-# newest saved tree onto the disk. The branch is deleted once the numbers are recorded.
+# a push to its own branch, starts the release's Windows runner, and times the release's restore and
+# a zstd-compressed one, each as a write to fresh disk blocks and again after a delete, with disk,
+# network, and per-process CPU counters, to show which side limits the restore. The branch is
+# deleted once the numbers are recorded.
 
 on:
   push:
@@ -57,19 +59,20 @@ jobs:
     name: Measure the restore
     needs: start-self-hosted-runner
     runs-on: ${{ needs.start-self-hosted-runner.outputs.label }}
-    timeout-minutes: 150
+    timeout-minutes: 100
     permissions:
       contents: read
     defaults:
       run:
         shell: powershell
     env:
-      BUCKET: oxen-release-build-cache
-      PREFIX: deptree/v5
+      # The tree the first scratch run measured (19.83 GiB), so the two runs compare, and so two
+      # extracted copies fit on the 100 GiB volume at once. Newer trees are larger.
+      TAR_URL: s3://oxen-release-build-cache/deptree/v5/0DECE76C3ADE90F7E301882FB0490C46.tar
+      ZST_URL: s3://oxen-release-build-cache/scratch/oxen-ci-2.2/tree.tar.zst
       # Excluded from Defender below, as the release's workspace is, and kept short so the tree's
       # deepest paths are only a few characters longer than in the release's extraction into C:\.
       W: C:\db
-      SCRATCH_KEY: scratch/oxen-ci-2.2/tree.tar
 
     steps:
       - name: Exclude paths from Windows Defender
@@ -83,8 +86,6 @@ jobs:
           } catch {
             Write-Host "Defender configuration unavailable: $_"
           }
-          $long = (Get-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Control\FileSystem -ErrorAction SilentlyContinue).LongPathsEnabled
-          Write-Host "LongPathsEnabled: $long"
 
       - name: Install tools
         run: |
@@ -96,7 +97,7 @@ jobs:
           if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { exit $LASTEXITCODE }
           exit 0
 
-      - name: Describe the machine and pick the tree
+      - name: Describe the machine and the tree
         run: |
           refreshenv
           $token = Invoke-RestMethod -Method PUT http://169.254.169.254/latest/api/token -Headers @{ "X-aws-ec2-metadata-token-ttl-seconds" = "300" }
@@ -104,265 +105,133 @@ jobs:
           Write-Host "Instance type: $(Invoke-RestMethod http://169.254.169.254/latest/meta-data/instance-type -Headers $imds)"
           Write-Host "Logical CPUs: $([Environment]::ProcessorCount)"
           Write-Host "Memory: $([math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB, 1)) GiB"
-          Get-PhysicalDisk | Format-Table FriendlyName, MediaType, BusType, @{ n = "SizeGiB"; e = { [math]::Round($_.Size / 1GB) } } | Out-String | Write-Host
-          Write-Host "C: free: $([math]::Round((Get-PSDrive C).Free / 1GB, 1)) GiB"
-          tar --version
-          aws --version
-          zstd --version
-          # Listing lines are "<date> <time> <bytes> <key>", so a plain sort is oldest-first.
-          $line = aws s3 ls "s3://$env:BUCKET/$env:PREFIX/" | Where-Object { $_ -match '\.tar$' } | Sort-Object | Select-Object -Last 1
-          if (-not $line) { throw "no tree under $env:PREFIX" }
-          $date, $time, $bytes, $key = -split $line
-          $gib = [math]::Round([int64]$bytes / 1GB, 2)
-          Write-Host "Tree: $key, $gib GiB, written $date $time"
-          echo "OBJ=$key" >> $env:GITHUB_ENV
+          $free = (Get-PSDrive C).Free
+          Write-Host "C: free: $([math]::Round($free / 1GB, 1)) GiB"
+          $key = $env:TAR_URL -replace '^s3://[^/]+/', ''
+          $bucket = ($env:TAR_URL -split '/')[2]
+          $bytes = (aws s3api head-object --bucket $bucket --key $key --query ContentLength --output text) -join ''
+          if ($bytes -notmatch '^\d+$') { throw "the tree is gone: $env:TAR_URL" }
+          # Two extracted copies sit on the disk at once, plus room for the rest of the job.
+          if ($free -lt 2 * [int64]$bytes + 8GB) { throw "not enough free space for two copies of a $bytes-byte tree" }
           echo "OBJ_BYTES=$bytes" >> $env:GITHUB_ENV
-          New-Item -ItemType Directory -Force $env:W | Out-Null
-          Add-Content $env:GITHUB_STEP_SUMMARY "Tree $key, $gib GiB`n"
-          Add-Content $env:GITHUB_STEP_SUMMARY "| Measurement | Time | Rate over the tar's size |`n| -- | -- | -- |"
+          New-Item -ItemType Directory -Force "$env:W\a", "$env:W\b", "$env:W\c", "$env:W\d" | Out-Null
+          Add-Content $env:GITHUB_STEP_SUMMARY ("Tree {0}, {1:N2} GiB`n" -f $key, ([int64]$bytes / 1GB))
           exit 0
 
-      - name: Disk sequential write (8 GiB, write-through)
+      - name: Write the measurement helper
         run: |
-          $path = "$env:W\seq.bin"
-          $buf = New-Object byte[] (4MB)
-          (New-Object Random 1).NextBytes($buf)
+          # Each step below runs one command through this helper, which times it and logs disk,
+          # network, and CPU counters with typeperf every 5 s while it runs. The runner ends every
+          # process a step leaves behind, so typeperf starts and stops inside each step.
+          Set-Content -Path "$env:W\measure.ps1" -Value @'
+          param([string]$Label, [string]$Command, [string[]]$Procs)
+          $csv = "$env:W\perf.csv"
+          $fail = "$env:W\pipe-failed"
+          Remove-Item $csv, $fail -ErrorAction SilentlyContinue
+          # A pipe in cmd reports only its last process's exit, and tar exits 0 on an empty or cut
+          # stream, so a command marks an earlier stage's failure by writing the marker file.
           $sw = [Diagnostics.Stopwatch]::StartNew()
-          $fs = New-Object IO.FileStream($path, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::None, 4MB, [IO.FileOptions]::WriteThrough)
-          for ($i = 0; $i -lt 2048; $i++) { $fs.Write($buf, 0, $buf.Length) }
-          $fs.Close()
+          $cmd = Start-Process cmd -ArgumentList "/c $Command" -NoNewWindow -PassThru
+          # Windows PowerShell leaves ExitCode empty unless the handle is opened before exit.
+          $null = $cmd.Handle
+          # typeperf resolves a process counter's instance when it starts, so it starts once the
+          # pipeline's processes exist, and only with the ones this step runs.
+          Start-Sleep -Seconds 3
+          $counters = @(
+            '"\PhysicalDisk(_Total)\Disk Write Bytes/sec"', '"\PhysicalDisk(_Total)\Disk Read Bytes/sec"',
+            '"\PhysicalDisk(_Total)\Avg. Disk sec/Write"', '"\PhysicalDisk(_Total)\Avg. Disk Queue Length"',
+            '"\Network Interface(*)\Bytes Received/sec"') + @($Procs | ForEach-Object { "`"\Process($_)\% Processor Time`"" })
+          $tp = Start-Process typeperf -ArgumentList ($counters + @("-si", "5", "-f", "CSV", "-o", $csv, "-y")) -NoNewWindow -PassThru
+          $cmd.WaitForExit()
+          $exit = $cmd.ExitCode
           $s = $sw.Elapsed.TotalSeconds
-          $line = "| Disk sequential write, 8 GiB | {0:N0} s | {1:N0} MiB/s over 8 GiB |" -f $s, (8192 / $s)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-          Remove-Item $path -Force
-
-      - name: Download through stdout into NUL
-        run: |
-          refreshenv
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "aws s3 cp s3://%BUCKET%/%PREFIX%/%OBJ% - > NUL"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $s = $sw.Elapsed.TotalSeconds
-          $line = "| aws s3 cp to stdout, into NUL | {0:N0} s | {1:N0} MiB/s |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-
-      - name: Release pipeline (stdout into tar -x), with counters
-        run: |
-          refreshenv
-          New-Item -ItemType Directory -Force "$env:W\pipe" | Out-Null
-          # Sample CPU per process, the disk queue, and network receive every 5 s, to tell a
-          # pipeline that one side caps from one whose two sides never overlap. A process's
-          # % Processor Time runs to 100 per busy core.
-          $job = Start-Job {
-            Get-Counter -SampleInterval 5 -Continuous -ErrorAction SilentlyContinue -Counter @(
-              '\Process(*)\% Processor Time', '\PhysicalDisk(_Total)\Avg. Disk Queue Length',
-              '\PhysicalDisk(_Total)\Disk Write Bytes/sec', '\Network Interface(*)\Bytes Received/sec')
-          }
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "aws s3 cp s3://%BUCKET%/%PREFIX%/%OBJ% - | tar -C %W%\pipe -xf -"
-          $exit = $LASTEXITCODE
-          $s = $sw.Elapsed.TotalSeconds
-          Stop-Job $job
-          if ($exit -ne 0) { exit $exit }
-          $line = "| Release pipeline, aws s3 cp to stdout into tar -x | {0:N0} s | {1:N0} MiB/s |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-          (Receive-Job $job).CounterSamples |
-            Where-Object { $_.Path -notmatch '\\process\(' -or $_.InstanceName -match '^(aws|tar|python)' } |
-            Group-Object Path | ForEach-Object {
-              $v = $_.Group.CookedValue | Measure-Object -Average -Maximum
-              Write-Host ("{0}: average {1:N1}, max {2:N1}, {3} samples" -f $_.Name, $v.Average, $v.Maximum, $v.Count)
+          Stop-Process -Id $tp.Id -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 1
+          if (Test-Path $fail) { $exit = 99 }
+          $stats = "n/a | n/a | n/a | n/a | n/a | n/a"
+          if (Test-Path $csv) {
+            $rows = @(Import-Csv $csv)
+            $cols = $rows[0].PSObject.Properties.Name
+            # A row's value for a counter is the sum over its matching columns (one per network
+            # interface), and rows with no parsable value (typeperf's first) are skipped.
+            function Stat([string]$pattern, [double]$scale, [string]$fmt) {
+              $vals = @(foreach ($r in $rows) {
+                $t = 0.0; $n = 0
+                foreach ($c in $cols) {
+                  $v = 0.0
+                  if ($c -match $pattern -and [double]::TryParse([string]$r.$c, [ref]$v)) { $t += $v; $n++ }
+                }
+                if ($n) { $t / $scale }
+              })
+              if ($vals.Count) { $m = $vals | Measure-Object -Average -Maximum; (("$fmt avg, " + ($fmt -replace '\{0', '{1') + " max") -f $m.Average, $m.Maximum) } else { "n/a" }
             }
-          cmd /c "rmdir /s /q %W%\pipe"
-          exit 0
-
-      - name: Download to disk, default transfer settings
-        run: |
-          refreshenv
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          aws s3 cp "s3://$env:BUCKET/$env:PREFIX/$env:OBJ" "$env:W\tree.tar" --only-show-errors
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $s = $sw.Elapsed.TotalSeconds
-          $line = "| aws s3 cp to disk, defaults | {0:N0} s | {1:N0} MiB/s |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-          Remove-Item "$env:W\tree.tar" -Force
-
-      - name: Download through stdout into NUL, 64 concurrent 64 MiB parts
-        run: |
-          refreshenv
-          # Set for this step and the next. The step after them puts the defaults back.
-          aws configure set default.s3.max_concurrent_requests 64
-          aws configure set default.s3.multipart_chunksize 64MB
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "aws s3 cp s3://%BUCKET%/%PREFIX%/%OBJ% - > NUL"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $s = $sw.Elapsed.TotalSeconds
-          $line = "| aws s3 cp to stdout into NUL, 64 concurrent 64 MiB parts | {0:N0} s | {1:N0} MiB/s |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-
-      - name: Download to disk, 64 concurrent 64 MiB parts
-        run: |
-          refreshenv
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          aws s3 cp "s3://$env:BUCKET/$env:PREFIX/$env:OBJ" "$env:W\tree.tar" --only-show-errors
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $s = $sw.Elapsed.TotalSeconds
-          $line = "| aws s3 cp to disk, 64 concurrent 64 MiB parts | {0:N0} s | {1:N0} MiB/s |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-          Remove-Item "$env:W\tree.tar" -Force
-
-      - name: Download to disk, CRT transfer client
-        run: |
-          refreshenv
-          # The defaults again (10 requests, 8 MiB parts), so only the client differs.
-          aws configure set default.s3.max_concurrent_requests 10
-          aws configure set default.s3.multipart_chunksize 8MB
-          aws configure set default.s3.preferred_transfer_client crt
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          aws s3 cp "s3://$env:BUCKET/$env:PREFIX/$env:OBJ" "$env:W\tree.tar" --only-show-errors
-          $exit = $LASTEXITCODE
-          $s = $sw.Elapsed.TotalSeconds
-          # The copy step at the end runs with the classic client, as the release's save does.
-          aws configure set default.s3.preferred_transfer_client classic
-          if ($exit -ne 0) { exit $exit }
-          $line = "| aws s3 cp to disk, CRT client | {0:N0} s | {1:N0} MiB/s |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-
-      - name: Extract from the local tar
-        run: |
-          New-Item -ItemType Directory -Force "$env:W\x" | Out-Null
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "tar -C %W%\x -xf %W%\tree.tar"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $s = $sw.Elapsed.TotalSeconds
-          $line = "| tar -x from the downloaded file | {0:N0} s | {1:N0} MiB/s |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-          # What the tree holds, by top-level directory, for weighing what it could leave out.
-          $roots = Get-Item -Force "$env:W\x\actions-runner\_work\*\*\target\release\*", "$env:W\x\actions-runner\_work\*\*\target\maturin", "$env:W\x\Users\*\.cargo\registry\*" -ErrorAction SilentlyContinue
-          # robocopy /L lists without copying, in one native pass per root, and prints its totals.
-          foreach ($r in $roots) {
-            Write-Host $r.FullName.Substring($env:W.Length)
-            robocopy $r.FullName NUL /L /E /NJH /NFL /NDL /NP /BYTES /R:0 | Select-String '^\s+(Files|Bytes) :' | Write-Host
+            $stats = @(
+              (Stat "Disk Write Bytes" 1MB "{0:N0}"), (Stat "Disk Read Bytes" 1MB "{0:N0}"),
+              (Stat "sec/Write" 0.001 "{0:N1}"), (Stat "Network Interface" 1MB "{0:N0}"),
+              ((@($Procs | ForEach-Object { "$_ " + (Stat "process\($_\)" 1 "{0:N0}") })) -join ", "),
+              (Stat "Queue Length" 1 "{0:N1}")) -join " | "
           }
-          cmd /c "rmdir /s /q %W%\x"
-          exit 0
+          $line = "| $Label (exit $exit) | {0:N0} s | {1:N0} MiB/s | $stats |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
+          Write-Host $line
+          Add-Content $env:GITHUB_STEP_SUMMARY $line
+          exit $exit
+          '@
+          $header = "| Measurement | Time | Rate over the tar's size | Disk write MiB/s | Disk read MiB/s | Write latency ms | Network receive MiB/s | Process CPU % (100 per busy core) | Disk queue |"
+          Add-Content $env:GITHUB_STEP_SUMMARY "$header`n| -- | -- | -- | -- | -- | -- | -- | -- | -- |"
 
-      - name: Extract from the local tar, six tar processes at once
+      - name: Build the zstd tree in S3, streaming with no disk writes
+        timeout-minutes: 20
         run: |
-          # Each process reads the whole (cached) tar and writes only the entries under its
-          # directory, which stands in for a tree saved as one tar per top-level directory. bsdtar
-          # anchors an --include pattern at the path's start, lets * cross slashes, and takes in
-          # everything below a match. The file count printed below checks the six cover the tree.
-          $patterns = @('*/target/release/deps', '*/target/release/build', '*/target/release/.fingerprint', '*/target/maturin', '*/.cargo/registry/src', '*/.cargo/registry/cache')
-          New-Item -ItemType Directory -Force "$env:W\par" | Out-Null
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          $procs = foreach ($p in $patterns) {
-            $proc = Start-Process tar -ArgumentList @('-C', "$env:W\par", '-xf', "$env:W\tree.tar", '--include', "`"$p`"") -NoNewWindow -PassThru
-            # Windows PowerShell leaves ExitCode empty unless the handle is opened before exit.
-            $null = $proc.Handle
-            $proc
+          refreshenv
+          $zkey = $env:ZST_URL -replace '^s3://[^/]+/', ''
+          $bucket = ($env:ZST_URL -split '/')[2]
+          $existing = (cmd /c "aws s3api head-object --bucket $bucket --key $zkey --query ContentLength --output text 2>nul") -join ''
+          if ($existing -match '^\d+$') {
+            Write-Host "The zstd tree is already in S3 ($existing bytes), from an earlier run of this workflow"
+          } else {
+            & "$env:W\measure.ps1" -Label "Build the zstd tree: aws s3 cp - into zstd -3 into aws s3 cp -" -Command "(aws s3 cp %TAR_URL% - || echo fail>%W%\pipe-failed) | (zstd -T0 -3 -q || echo fail>%W%\pipe-failed) | aws s3 cp - %ZST_URL%" -Procs aws, zstd
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $existing = (cmd /c "aws s3api head-object --bucket $bucket --key $zkey --query ContentLength --output text") -join ''
           }
-          $procs | Wait-Process
-          $s = $sw.Elapsed.TotalSeconds
-          $codes = ($procs | ForEach-Object { $_.ExitCode }) -join ','
-          $files = (robocopy "$env:W\par" NUL /L /E /NJH /NFL /NDL /NP /R:0 | Select-String '^\s+Files :') -join ''
-          $line = "| Six tar -x processes, one per top-level directory (exits $codes) | {0:N0} s | {1:N0} MiB/s |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
-          Write-Host $line
-          Write-Host "Extracted: $files"
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-          cmd /c "rmdir /s /q %W%\par"
+          Add-Content $env:GITHUB_STEP_SUMMARY ("| zstd tree, {0:N2} GiB | | | | | | | | |" -f ([int64]$existing / 1GB))
           exit 0
 
-      - name: Extract from the local tar, Defender real-time scanning off
-        run: |
-          try {
-            Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction Stop
-            Write-Host "Defender real-time protection: $((Get-MpComputerStatus).RealTimeProtectionEnabled)"
-          } catch {
-            Write-Host "Could not turn real-time scanning off: $_"
-          }
-          New-Item -ItemType Directory -Force "$env:W\d" | Out-Null
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "tar -C %W%\d -xf %W%\tree.tar"
-          $exit = $LASTEXITCODE
-          $s = $sw.Elapsed.TotalSeconds
-          try { Set-MpPreference -DisableRealtimeMonitoring $false -ErrorAction Stop } catch { Write-Host "Could not turn real-time scanning back on: $_" }
-          if ($exit -ne 0) { exit $exit }
-          $line = "| tar -x from the downloaded file, Defender real-time scanning off | {0:N0} s | {1:N0} MiB/s |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-          cmd /c "rmdir /s /q %W%\d"
-          exit 0
-
-      - name: Compress with zstd, then decompress into tar -x
+      - name: Release pipeline, as the job's first large write
+        timeout-minutes: 20
+        continue-on-error: true
         run: |
           refreshenv
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          zstd -T0 -3 -q "$env:W\tree.tar" -o "$env:W\tree.tar.zst"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $c = $sw.Elapsed.TotalSeconds
-          $zbytes = (Get-Item "$env:W\tree.tar.zst").Length
-          $line = "| zstd -3 -T0 compress (save side), {0:N2} GiB to {1:N2} GiB | {2:N0} s | {3:N0} MiB/s |" -f ($env:OBJ_BYTES / 1GB), ($zbytes / 1GB), $c, ($env:OBJ_BYTES / 1MB / $c)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-          Remove-Item "$env:W\tree.tar" -Force
-          New-Item -ItemType Directory -Force "$env:W\z" | Out-Null
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "zstd -d -q -c %W%\tree.tar.zst | tar -C %W%\z -xf -"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $s = $sw.Elapsed.TotalSeconds
-          $line = "| zstd -d from local file into tar -x | {0:N0} s | {1:N0} MiB/s |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-          # The repeat of the release pipeline next needs the space.
-          cmd /c "rmdir /s /q %W%\z"
-          Remove-Item "$env:W\tree.tar.zst" -Force
-          exit 0
+          & "$env:W\measure.ps1" -Label "Release pipeline into a, first large write" -Command "(aws s3 cp %TAR_URL% - || echo fail>%W%\pipe-failed) | tar -C %W%\a -xf -" -Procs aws, tar
 
-      - name: Release pipeline again, for drift since the first run
+      - name: zstd pipeline, with the first tree still on disk
+        timeout-minutes: 20
+        continue-on-error: true
         run: |
           refreshenv
-          New-Item -ItemType Directory -Force "$env:W\pipe" | Out-Null
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "aws s3 cp s3://%BUCKET%/%PREFIX%/%OBJ% - | tar -C %W%\pipe -xf -"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $s = $sw.Elapsed.TotalSeconds
-          $line = "| Release pipeline again, after every other step | {0:N0} s | {1:N0} MiB/s |" -f $s, ($env:OBJ_BYTES / 1MB / $s)
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
+          & "$env:W\measure.ps1" -Label "zstd pipeline into b, first tree still on disk" -Command "(aws s3 cp %ZST_URL% - || echo fail>%W%\pipe-failed) | (zstd -d -q || echo fail>%W%\pipe-failed) | tar -C %W%\b -xf -" -Procs aws, zstd, tar
 
-      - name: Copy a tree onto itself, as the save step's refresh does
+      - name: Release pipeline, after deleting the first tree
+        timeout-minutes: 20
+        continue-on-error: true
         run: |
-          # The refresh copies the live tree onto itself on every exact hit. This exercises the
-          # same command on a copy under a scratch key, so the live trees are never written, and
-          # the bucket's expiry rule removes the copy after 30 days.
           refreshenv
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "aws s3 cp s3://%BUCKET%/%PREFIX%/%OBJ% s3://%BUCKET%/%SCRATCH_KEY% --storage-class INTELLIGENT_TIERING --only-show-errors"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $line = "| S3 copy of the tree to a scratch key | {0:N0} s | |" -f $sw.Elapsed.TotalSeconds
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-          $before = (cmd /c "aws s3api head-object --bucket %BUCKET% --key %SCRATCH_KEY% --query LastModified --output text") -join ''
-          Start-Sleep -Seconds 5
-          $sw = [Diagnostics.Stopwatch]::StartNew()
-          cmd /c "aws s3 cp s3://%BUCKET%/%SCRATCH_KEY% s3://%BUCKET%/%SCRATCH_KEY% --metadata-directive REPLACE --storage-class INTELLIGENT_TIERING"
-          $exit = $LASTEXITCODE
-          $s = $sw.Elapsed.TotalSeconds
-          $after = (cmd /c "aws s3api head-object --bucket %BUCKET% --key %SCRATCH_KEY% --query LastModified --output text") -join ''
-          $line = "| Same-key copy with REPLACE: exit $exit, LastModified $before to $after | {0:N0} s | |" -f $s
-          Write-Host $line
-          Add-Content $env:GITHUB_STEP_SUMMARY $line
-          if ($exit -ne 0) { exit $exit }
-          if ($before -eq $after) { throw "the same-key copy left LastModified unchanged" }
-          exit 0
+          cmd /c "rmdir /s /q %W%\a"
+          & "$env:W\measure.ps1" -Label "Release pipeline into c, after deleting a" -Command "(aws s3 cp %TAR_URL% - || echo fail>%W%\pipe-failed) | tar -C %W%\c -xf -" -Procs aws, tar
+
+      - name: zstd pipeline, after deleting the second tree
+        timeout-minutes: 20
+        continue-on-error: true
+        run: |
+          refreshenv
+          cmd /c "rmdir /s /q %W%\b"
+          & "$env:W\measure.ps1" -Label "zstd pipeline into d, after deleting b" -Command "(aws s3 cp %ZST_URL% - || echo fail>%W%\pipe-failed) | (zstd -d -q || echo fail>%W%\pipe-failed) | tar -C %W%\d -xf -" -Procs aws, zstd, tar
+
+      - name: Download alone into NUL
+        timeout-minutes: 15
+        continue-on-error: true
+        run: |
+          refreshenv
+          & "$env:W\measure.ps1" -Label "aws s3 cp to stdout into NUL" -Command "(aws s3 cp %TAR_URL% - || echo fail>%W%\pipe-failed) > NUL" -Procs aws
 
   stop-self-hosted-runner:
     name: Stop self-hosted EC2 runner
