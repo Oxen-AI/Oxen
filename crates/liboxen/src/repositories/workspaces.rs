@@ -9,7 +9,8 @@ use crate::error::OxenError;
 use crate::model::entry::metadata_entry::{WorkspaceChanges, WorkspaceMetadataEntry};
 use crate::model::{MetadataEntry, ParsedResource, StagedData, StagedEntryStatus};
 use crate::repositories;
-use crate::repositories::merkle_tree::node::EMerkleTreeNode;
+use crate::repositories::merkle_tree::node::{EMerkleTreeNode, StagedMerkleTreeNode};
+use crate::repositories::metadata::{from_dir_node, from_file_node};
 use crate::tasks;
 use crate::util;
 
@@ -775,19 +776,7 @@ pub fn populate_entries_with_workspace_data(
                     ))
                 })?;
 
-            let metadata = match staged_node.node.node {
-                EMerkleTreeNode::File(file_node) => {
-                    repositories::metadata::from_file_node(repo, &file_node, &workspace.commit)?
-                }
-                EMerkleTreeNode::Directory(dir_node) => {
-                    repositories::metadata::from_dir_node(repo, &dir_node, &workspace.commit)?
-                }
-                _ => {
-                    return Err(OxenError::basic_str(
-                        "Unexpected node type found in staged db",
-                    ));
-                }
-            };
+            let metadata = staged_node_metadata(repo, staged_node, &workspace.commit)?;
 
             let mut ws_entry = WorkspaceMetadataEntry::from_metadata_entry(metadata);
             ws_entry.changes = Some(WorkspaceChanges {
@@ -800,68 +789,70 @@ pub fn populate_entries_with_workspace_data(
     Ok(dir_entries)
 }
 
-pub fn populate_entry_with_workspace_data(
+/// `entry`, the commit's entry at `file_path`, with what `workspace` stages there.
+pub async fn populate_entry_with_workspace_data(
     file_path: &Path,
     entry: MetadataEntry,
     workspace: &Workspace,
 ) -> Result<EMetadataEntry, OxenError> {
-    let workspace_changes =
-        repositories::workspaces::status::status_from_dir(workspace, file_path)?;
-    let (_additions_map, other_changes_map) = build_file_status_maps_for_file(&workspace_changes);
-    let mut entry = WorkspaceMetadataEntry::from_metadata_entry(entry.clone());
-    let changes = other_changes_map.get(file_path.to_str().unwrap()).cloned();
-    if let Some(status) = changes {
+    let workspace_changes = status::status_from_dir_async(workspace, file_path).await?;
+    let mut entry = WorkspaceMetadataEntry::from_metadata_entry(entry);
+    if let Some(staged) = workspace_changes.staged_files.get(file_path)
+        && staged.status != StagedEntryStatus::Added
+    {
         entry.changes = Some(WorkspaceChanges {
-            status: status.clone(),
+            status: staged.status.clone(),
         });
     }
     Ok(EMetadataEntry::WorkspaceMetadataEntry(entry))
 }
 
-pub fn get_added_entry(
+/// The entry for `file_path`, a path `workspace` stages as added.
+pub async fn get_added_entry(
     repo: &LocalRepository,
     file_path: &Path,
     workspace: &Workspace,
     resource: &ParsedResource,
 ) -> Result<EMetadataEntry, OxenError> {
-    let workspace_changes =
-        repositories::workspaces::status::status_from_dir(workspace, file_path)?;
-    let (additions_map, _other_changes_map) = build_file_status_maps_for_file(&workspace_changes);
-    if let Some(status) = additions_map.get(file_path.to_str().unwrap()).cloned() {
-        if status != StagedEntryStatus::Added {
-            return Err(OxenError::basic_str(
-                "Entry is not in the workspace's staged database",
-            ));
+    let (repo, file_path, workspace) = (repo.clone(), file_path.to_path_buf(), workspace.clone());
+    let mut ws_entry = tasks::spawn_blocking(move || {
+        let not_added = || OxenError::basic_str("Entry is not in the workspace's staged database");
+        // Workspace status reads nothing when the workspace has no staged db, which opening it
+        // here would create.
+        let workspace_changes = status::status_from_dir(&workspace, &file_path)?;
+        if !workspace_changes
+            .staged_files
+            .get(&file_path)
+            .is_some_and(|staged| staged.status == StagedEntryStatus::Added)
+        {
+            return Err(not_added());
         }
-
         let staged_node = get_staged_db_manager(&workspace.workspace_repo)?
-            .read_from_staged_db(file_path)?
-            .expect("Staged node found in status not present in staged db");
+            .read_from_staged_db(&file_path)?
+            .ok_or_else(not_added)?;
+        let metadata = staged_node_metadata(&repo, staged_node, &workspace.commit)?;
+        Ok(WorkspaceMetadataEntry::from_metadata_entry(metadata))
+    })
+    .await??;
+    ws_entry.changes = Some(WorkspaceChanges {
+        status: StagedEntryStatus::Added,
+    });
+    ws_entry.resource = Some(resource.clone().into());
+    Ok(EMetadataEntry::WorkspaceMetadataEntry(ws_entry))
+}
 
-        let metadata = match staged_node.node.node {
-            EMerkleTreeNode::File(file_node) => {
-                repositories::metadata::from_file_node(repo, &file_node, &workspace.commit)?
-            }
-            EMerkleTreeNode::Directory(dir_node) => {
-                repositories::metadata::from_dir_node(repo, &dir_node, &workspace.commit)?
-            }
-            _ => {
-                return Err(OxenError::basic_str(
-                    "Unexpected node type found in staged db",
-                ));
-            }
-        };
-
-        let mut ws_entry = WorkspaceMetadataEntry::from_metadata_entry(metadata);
-        ws_entry.changes = Some(WorkspaceChanges {
-            status: StagedEntryStatus::Added,
-        });
-        ws_entry.resource = Some(resource.clone().into());
-        Ok(EMetadataEntry::WorkspaceMetadataEntry(ws_entry))
-    } else {
-        Err(OxenError::basic_str(
-            "Entry is not in the workspace's staged database",
-        ))
+/// The metadata entry for `staged_node`, a file or directory staged in a workspace on `commit`.
+fn staged_node_metadata(
+    repo: &LocalRepository,
+    staged_node: StagedMerkleTreeNode,
+    commit: &Commit,
+) -> Result<MetadataEntry, OxenError> {
+    match staged_node.node.node {
+        EMerkleTreeNode::File(file_node) => from_file_node(repo, &file_node, commit),
+        EMerkleTreeNode::Directory(dir_node) => from_dir_node(repo, &dir_node, commit),
+        _ => Err(OxenError::basic_str(
+            "Unexpected node type found in staged db",
+        )),
     }
 }
 
@@ -895,26 +886,6 @@ fn build_file_status_maps_for_directory(
         }
     }
 
-    (additions_map, other_changes_map)
-}
-
-// For files, we always use the full path as the key, as results are relative to the repository root
-fn build_file_status_maps_for_file(
-    workspace_changes: &StagedData,
-) -> (
-    HashMap<String, StagedEntryStatus>,
-    HashMap<String, StagedEntryStatus>,
-) {
-    let mut additions_map = HashMap::new();
-    let mut other_changes_map = HashMap::new();
-    for (file_path, entry) in workspace_changes.staged_files.iter() {
-        let status = entry.status.clone();
-        if status == StagedEntryStatus::Added {
-            additions_map.insert(file_path.to_str().unwrap().to_string(), status);
-        } else {
-            other_changes_map.insert(file_path.to_str().unwrap().to_string(), status);
-        }
-    }
     (additions_map, other_changes_map)
 }
 

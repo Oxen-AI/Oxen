@@ -38,7 +38,7 @@ pub async fn file(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpE
     let commit = if let Some(workspace) = workspace_ref {
         workspace.commit.clone()
     } else {
-        resource.clone().commit.unwrap()
+        resource.commit.clone().ok_or(OxenHttpError::NotFound)?
     };
 
     log::debug!(
@@ -60,9 +60,10 @@ pub async fn file(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpE
             Ok(entry) => {
                 let mut entry = repositories::workspaces::populate_entry_with_workspace_data(
                     resource.path.as_ref(),
-                    entry.clone(),
+                    entry,
                     workspace,
-                )?;
+                )
+                .await?;
                 entry.set_resource(Some(resource.clone().into()));
                 EMetadataEntryResponseView {
                     status: StatusMessage::resource_found(),
@@ -75,7 +76,8 @@ pub async fn file(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpE
                     &resource.path,
                     workspace,
                     &resource,
-                )?;
+                )
+                .await?;
                 EMetadataEntryResponseView {
                     status: StatusMessage::resource_found(),
                     entry: added_entry,

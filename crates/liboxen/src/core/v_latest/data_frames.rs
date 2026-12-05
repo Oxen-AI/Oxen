@@ -9,6 +9,7 @@ use crate::model::metadata::generic_metadata::GenericMetadata;
 use crate::model::{Commit, DataFrameSize, EntryDataType, LocalRepository, Schema};
 use crate::opts::DFOpts;
 use crate::repositories;
+use crate::repositories::tree::get_file_by_path;
 use crate::tasks;
 use polars::prelude::IntoLazy as _;
 
@@ -31,35 +32,24 @@ pub async fn get_slice(
             .ok_or_else(|| OxenError::basic_str("Commit not found"))?,
     };
 
-    let (staged_repo, base_repo) = match workspace {
-        Some(ws) => (&ws.workspace_repo, repo),
-        None => (repo, repo),
-    };
-
-    let file_node = match workspace {
-        Some(ws) => {
-            let staged_db_manager = get_staged_db_manager(staged_repo)?;
-            // Try staged DB first
-            if let Some(staged_node) = staged_db_manager.read_from_staged_db(path)? {
-                match staged_node.node.node {
+    let file_node = {
+        let workspace_repo = workspace.map(|ws| ws.workspace_repo.clone());
+        let (repo, commit, path) = (repo.clone(), commit.clone(), path.to_path_buf());
+        // A workspace's staged file takes the place of the one its commit has.
+        tasks::spawn_blocking(move || {
+            if let Some(workspace_repo) = &workspace_repo
+                && let Some(staged_node) =
+                    get_staged_db_manager(workspace_repo)?.read_from_staged_db(&path)?
+            {
+                return match staged_node.node.node {
                     EMerkleTreeNode::File(f) => Ok(f),
-                    _ => Err(OxenError::NotAFile(path.to_path_buf().into())),
-                }?
-            } else {
-                // Fall back to commit tree using workspace's commit
-                let commit = &ws.commit;
-                repositories::tree::get_file_by_path(base_repo, commit, path)?
-                    .ok_or_else(|| OxenError::path_does_not_exist(path))?
+                    _ => Err(OxenError::NotAFile(path.into())),
+                };
             }
-        }
-        None => {
-            let commit = resource
-                .commit
-                .as_ref()
-                .ok_or_else(|| OxenError::basic_str("Commit not found"))?;
-            repositories::tree::get_file_by_path(base_repo, commit, path)?
-                .ok_or_else(|| OxenError::path_does_not_exist(path))?
-        }
+            get_file_by_path(&repo, &commit, &path)?
+                .ok_or_else(|| OxenError::path_does_not_exist(path))
+        })
+        .await??
     };
 
     log::debug!("get_slice file_node {file_node:?}");
