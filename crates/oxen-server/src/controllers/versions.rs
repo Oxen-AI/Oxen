@@ -1,4 +1,5 @@
 pub mod chunks;
+pub mod lost;
 pub mod uploads;
 
 use crate::errors::OxenHttpError;
@@ -262,6 +263,23 @@ pub async fn batch_download(
         .collect();
 
     log::debug!("Got {} file hashes", file_hashes.len());
+
+    // A version file the repository has acknowledged as lost is left out of the archive, so the
+    // rest of the commit still reaches the client, which records the loss on its own side. A file
+    // that is simply missing still fails the body partway through.
+    let acknowledged = {
+        let repo = repo.clone();
+        tasks::spawn_blocking(move || repositories::lost_versions::split_lost(&repo, file_hashes))
+            .await
+            .map_err(OxenError::from)??
+    };
+    let (lost, file_hashes) = acknowledged;
+    if !lost.is_empty() {
+        tracing::warn!(
+            oxen.lost_version_count = lost.len(),
+            "Leaving version files acknowledged as lost out of a download"
+        );
+    }
 
     Ok(stream_archive::<TarGzArchive>(&repo, file_hashes))
 }
@@ -711,10 +729,105 @@ mod tests {
     use liboxen::repositories;
     use liboxen::util;
     use liboxen::util::fs::AtomicFile;
+    use liboxen::view::versions::LostVersionsResponse;
     use liboxen::view::{ErrorFilesResponse, FileWithHash, StatusMessageDescription};
     use mime;
     use std::io::{Read, Write};
     use std::path::PathBuf;
+
+    /// A batch download fails partway while a version file is simply gone, and leaves that file
+    /// out of an archive that ends cleanly once the repository has acknowledged the loss.
+    #[actix_web::test]
+    async fn test_controllers_versions_batch_download_leaves_out_an_acknowledged_loss()
+    -> Result<(), OxenError> {
+        liboxen::test::init_test_env();
+        let sync_dir = test::get_sync_dir()?;
+        let namespace = "Testing-Namespace";
+        let repo_name = "Testing-Name";
+        let repo = test::create_local_repo(&sync_dir, namespace, repo_name)?;
+
+        let file = std::path::Path::new("hello.txt");
+        let path = repo.path.join(file);
+        util::fs::write_to_path(&path, "Hello")?;
+        repositories::add(&repo, &path).await?;
+        let commit = repositories::commit(&repo, "Add hello.txt")?;
+        let node = repositories::entries::get_file(&repo, &commit, file)?
+            .ok_or_else(|| OxenError::basic_str("the commit has no hello.txt"))?;
+        let hash = node.hash().to_string();
+        repo.version_store().delete_version(&hash).await?;
+
+        // Through the routes the server registers, so the listing route is reached rather than
+        // the download route that follows it.
+        let app = actix_web::test::init_service(
+            App::new()
+                .app_data(OxenAppData::new(sync_dir.clone()))
+                .service(web::scope("/oxen/{namespace}/{repo_name}").service(services::versions())),
+        )
+        .await;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(format!("{hash}\n").as_bytes())?;
+        let body = encoder.finish()?;
+        let download = || {
+            actix_web::test::TestRequest::with_uri(&format!(
+                "/oxen/{namespace}/{repo_name}/versions"
+            ))
+            .method(actix_web::http::Method::from_bytes(b"QUERY").unwrap())
+            .app_data(OxenAppData::new(sync_dir.to_path_buf()))
+            .set_payload(Bytes::from(body.clone()))
+            .to_request()
+        };
+
+        let resp = actix_web::test::call_service(&app, download()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            body::to_bytes(resp.into_body()).await.is_err(),
+            "a version file that is simply gone fails the archive's body partway through"
+        );
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::post()
+                .uri(&format!(
+                    "/oxen/{namespace}/{repo_name}/versions/{hash}/lost"
+                ))
+                .app_data(OxenAppData::new(sync_dir.to_path_buf()))
+                .set_json(serde_json::json!({
+                    "acknowledged_by": "operator",
+                    "reason": "no clone can supply it",
+                }))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = actix_web::test::call_service(
+            &app,
+            actix_web::test::TestRequest::get()
+                .uri(&format!("/oxen/{namespace}/{repo_name}/versions/lost"))
+                .app_data(OxenAppData::new(sync_dir.to_path_buf()))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let listed: LostVersionsResponse =
+            serde_json::from_slice(&body::to_bytes(resp.into_body()).await.unwrap())?;
+        assert_eq!(listed.lost.len(), 1);
+        assert_eq!(listed.lost[0].hash, hash);
+        assert_eq!(listed.lost[0].acknowledged_by, "operator");
+
+        let resp = actix_web::test::call_service(&app, download()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            body::to_bytes(resp.into_body()).await.is_ok(),
+            "the acknowledged file is left out, and the archive ends cleanly without it"
+        );
+
+        drop(node);
+        drop(repo);
+        test::cleanup_sync_dir(&sync_dir)?;
+        Ok(())
+    }
 
     #[actix_web::test]
     async fn test_an_archive_body_ends_cleanly_only_when_its_writer_succeeds() {

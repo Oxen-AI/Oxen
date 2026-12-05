@@ -73,6 +73,28 @@ impl PyStagedData {
             .collect())
     }
 
+    /// Tracked paths whose working copy differs from HEAD and whose version file this clone does
+    /// not hold, so a fetch has to put it back before a restore can.
+    pub fn unrestorable_files(&self) -> PyResult<Vec<String>> {
+        Ok(self
+            .data
+            .unrestorable_files
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect())
+    }
+
+    /// The same, for a version file the repository has acknowledged as permanently lost, which no
+    /// fetch can put back.
+    pub fn lost_files(&self) -> PyResult<Vec<String>> {
+        Ok(self
+            .data
+            .lost_files
+            .iter()
+            .map(|path| path.to_string_lossy().to_string())
+            .collect())
+    }
+
     /// Tracked paths whose working copy differs from what is staged for them, or from HEAD.
     pub fn unstaged_modified_files(&self) -> PyResult<Vec<String>> {
         Ok(self

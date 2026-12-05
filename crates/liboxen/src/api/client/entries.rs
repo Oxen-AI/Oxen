@@ -21,6 +21,7 @@ use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures_util::{StreamExt, TryStreamExt};
 use http::Method;
+use std::collections::{HashMap, VecDeque};
 use std::io::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -862,25 +863,43 @@ pub async fn try_download_data_from_version_paths(
         let archive = Archive::new(decoder);
 
         let mut size: u64 = 0;
-        let mut idx = 0;
+        // Where each requested hash is unpacked to, in the order it was asked for, since two
+        // paths can share one version file and the server sends an entry for each. An entry's
+        // place in the archive says nothing about which file it holds, because the server leaves
+        // out a version file the repository has acknowledged as lost.
+        let mut destinations: HashMap<&str, VecDeque<&PathBuf>> = HashMap::new();
+        for (hash, path) in content_ids {
+            destinations
+                .entry(hash.as_str())
+                .or_default()
+                .push_back(path);
+        }
         // Iterate over archive entries and unpack them to their entry paths
         let mut entries = archive.entries()?;
         while let Some(file) = entries.next().await {
-            let entry_path = &content_ids[idx].1;
-            let full_path = dst.join(entry_path);
-
             let mut file = match file {
                 Ok(file) => file,
                 Err(err) => {
-                    let err = format!("Could not unwrap file {entry_path:?} -> {err:?}");
+                    let err = format!("Could not unwrap file -> {err:?}");
                     return Err(OxenError::basic_str(err));
                 }
             };
 
-            log::debug!(
-                "download_data_from_version_paths Unpacking {:?} -> {entry_path:?}",
-                content_ids[idx].0
-            );
+            let file_hash = file
+                .path()
+                .map_err(|e| OxenError::basic_str(format!("Failed to get entry path: {e}")))?
+                .to_string_lossy()
+                .to_string();
+            let Some(entry_path) = destinations
+                .get_mut(file_hash.as_str())
+                .and_then(VecDeque::pop_front)
+            else {
+                let err = format!("Downloaded a version file nothing asked for: {file_hash}");
+                return Err(OxenError::basic_str(err));
+            };
+            let full_path = dst.join(entry_path);
+
+            log::debug!("download_data_from_version_paths Unpacking {file_hash} -> {entry_path:?}");
 
             if let Some(parent) = full_path.parent() {
                 util::fs::create_dir_all(parent)?;
@@ -897,8 +916,19 @@ pub async fn try_download_data_from_version_paths(
 
             let metadata = util::fs::metadata(&full_path)?;
             size += metadata.len();
-            idx += 1;
             log::debug!("Unpacked {} bytes {:?}", metadata.len(), entry_path);
+        }
+
+        // Whatever the archive did not carry, which is a version file the remote has acknowledged
+        // as permanently lost. This download writes to a directory rather than a repository, so
+        // there is nowhere to record the loss and nothing to serve for those paths.
+        let absent: Vec<String> = destinations
+            .into_iter()
+            .filter(|(_, paths)| !paths.is_empty())
+            .map(|(hash, _)| hash.to_string())
+            .collect();
+        if !absent.is_empty() {
+            return Err(OxenError::VersionsAbsentFromDownload { hashes: absent });
         }
         Ok(size)
     } else {

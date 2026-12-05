@@ -125,6 +125,20 @@ curl -X PUT "http://localhost:3000/api/repos/<namespace>/<repo_name>/storage" \
 
 The server copies the repository's version files to the other backend while pushes continue, then holds writes to that repository only while it copies what arrived since and switches it. It then deletes the copies the backend it left held, with pushes continuing. A move that stops part-way is finished by running it again, since a file the other backend already holds is skipped, and a move to the backend a repository is already on does nothing. A move requested while another move of the same repository is still running is refused with HTTP 409. A move that finds the repository's storage changed by another operation while it copied stops with HTTP 409, and running it again finishes it. Moving to S3 needs the repository to record a `repo_uuid` (see [the `[identity]` section](#the-identity-section)). A move to local storage puts the version files under `<repo>/.oxen/versions/files`.
 
+### Acknowledging a version file as permanently lost
+
+When a version file's bytes are gone everywhere, or the bytes still at its path no longer hash to it and no good copy exists, an operator tells the repository so, and the rest of it stays usable:
+
+```bash
+curl -X POST "http://localhost:3000/api/repos/<namespace>/<repo_name>/versions/<hash>/lost" \
+  -H "Content-Type: application/json" \
+  -d '{"acknowledged_by": "<who>", "reason": "<what happened>"}'
+```
+
+`GET /api/repos/<namespace>/<repo_name>/versions/lost` reads back everything the repository has acknowledged, with who acknowledged each one and when. The record is kept in `<repo>/.oxen/lost_versions`.
+
+An acknowledgment writes no bytes. A download leaves the file out of the archive it streams and sends the rest, a checkout leaves it out of the working tree, and a move between storage backends leaves it on the backend it moved from rather than failing the whole move. The file still has no content to serve on its own, a verify still reports it, and a file whose bytes are present but wrong is still served until `DELETE /api/repos/<namespace>/<repo_name>/versions` removes it. Nothing withdraws an acknowledgment, so edit the file by hand to undo one.
+
 ### Per-repo `.oxen/config.toml`
 
 Every field the server keeps in `<repo>/.oxen/config.toml` is written by the server: `min_version`, `vnode_size`, `storage`, `merkle_node_backend`, and `identity`. Hand-editing them corrupts the repo. The exception is `vnode_size`, which no command exposes, so editing the file is the only way to change it. Moving a repository to another namespace goes through `PATCH /{namespace}/{repo_name}/transfer` rather than through this file.

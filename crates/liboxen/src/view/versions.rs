@@ -1,6 +1,7 @@
 use std::{collections::HashMap, path::PathBuf, time::Duration};
 
 use super::StatusMessage;
+use crate::repositories::lost_versions::LostVersion;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
@@ -113,4 +114,22 @@ pub struct CleanCorruptedVersionsResult {
     pub errors: u64,
     // Elapsed time in seconds
     pub elapsed: Duration,
+}
+
+/// Body of `POST /versions/{version_id}/lost`: who is acknowledging that the version file's bytes
+/// are gone for good, and what they recorded about the loss.
+#[derive(Serialize, Deserialize, Debug, Default, ToSchema)]
+#[serde(default)]
+pub struct AcknowledgeLostVersionRequest {
+    pub acknowledged_by: String,
+    pub reason: String,
+}
+
+/// The version files a repository has acknowledged as permanently lost.
+#[derive(Serialize, Deserialize, Debug, ToSchema)]
+pub struct LostVersionsResponse {
+    #[serde(flatten)]
+    pub status: StatusMessage,
+    #[schema(value_type = Vec<Object>)]
+    pub lost: Vec<LostVersion>,
 }

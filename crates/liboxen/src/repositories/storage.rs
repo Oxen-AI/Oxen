@@ -13,7 +13,9 @@ use crate::constants::MAX_CONCURRENT_VERSION_PROBES;
 use crate::core::repo_locks;
 use crate::error::OxenError;
 use crate::model::LocalRepository;
+use crate::repositories::lost_versions;
 use crate::storage::{StorageConfig, StorageKind, VersionStore, create_version_store};
+use crate::tasks;
 use crate::util;
 
 /// Move `repo`'s version files to the `kind` backend, switch the repository to it, and delete the
@@ -48,7 +50,8 @@ pub async fn move_to(repo: &LocalRepository, kind: StorageKind) -> Result<(), Ox
     let (source, target) = (source.as_ref(), target.as_ref());
 
     target.init().await?;
-    let moved = copy_missing(source, target, Vec::new()).await?;
+    let lost = read_acknowledged(repo).await?;
+    let moved = copy_missing(source, target, Vec::new(), &lost).await?;
     let moved =
         repo_locks::with_repo_exclusive(repo, catch_up_and_switch(repo, source, target, moved))
             .await?;
@@ -101,7 +104,8 @@ async fn catch_up_and_switch(
         ));
     }
 
-    let moved = copy_missing(source, target, moved).await?;
+    let lost = read_acknowledged(repo).await?;
+    let moved = copy_missing(source, target, moved, &lost).await?;
     let kind = target.storage_kind();
     config.storage = Some(StorageConfig {
         kind,
@@ -149,16 +153,25 @@ async fn delete_old_copies(repo: &LocalRepository, source: &dyn VersionStore, mo
     }
 }
 
+/// The version files `repo` has acknowledged as permanently lost, read off the runtime's threads.
+async fn read_acknowledged(repo: &LocalRepository) -> Result<HashSet<String>, OxenError> {
+    let repo = repo.clone();
+    tasks::spawn_blocking(move || lost_versions::hashes(&repo)).await?
+}
+
 /// Copy into `target` every version file `source` holds that `target` lacks, other than those in
 /// `moved`, and return `moved` together with the hashes of every other version file `source`
 /// holds, all of which `target` then holds too.
 ///
-/// A version whose data `source` lacks, such as one whose chunked upload has not completed, is
-/// left out.
+/// A version file whose data `source` lacks, such as one whose chunked upload has not completed,
+/// is left out. A version file in `lost`, which the repository has acknowledged as gone, is copied
+/// like any other, and left where it is when that copy fails, since bytes that no longer hash to
+/// their name would otherwise fail the whole move.
 async fn copy_missing(
     source: &dyn VersionStore,
     target: &dyn VersionStore,
     mut moved: Vec<String>,
+    lost: &HashSet<String>,
 ) -> Result<Vec<String>, OxenError> {
     let skip: HashSet<&str> = moved.iter().map(String::as_str).collect();
     let mut to_move: Vec<String> = source
@@ -182,20 +195,43 @@ async fn copy_missing(
         "Copying the version files the target storage lacks"
     );
     // Finish every copy before returning an error, so no upload is dropped part-way.
-    stream::iter(missing)
+    let copies: Vec<(String, Result<(), OxenError>)> = stream::iter(missing)
         .map(|hash| async move {
-            let stream = source.get_version_stream(&hash).await?;
-            let size = stream.size();
-            let reader = StreamReader::new(stream);
-            target
-                .store_version_from_reader(&hash, Box::new(reader), size)
-                .await
+            let copied = async {
+                let stream = source.get_version_stream(&hash).await?;
+                let size = stream.size();
+                let reader = StreamReader::new(stream);
+                target
+                    .store_version_from_reader(&hash, Box::new(reader), size)
+                    .await
+            }
+            .await;
+            (hash, copied)
         })
         .buffer_unordered(MAX_CONCURRENT_VERSION_PROBES)
-        .collect::<Vec<Result<(), OxenError>>>()
-        .await
-        .into_iter()
-        .collect::<Result<(), OxenError>>()?;
+        .collect()
+        .await;
+
+    let mut left_behind: HashSet<String> = HashSet::new();
+    let mut failure = None;
+    for (hash, copied) in copies {
+        let Err(err) = copied else { continue };
+        if lost.contains(&hash) {
+            tracing::warn!(
+                oxen.file_hash = %hash,
+                exception.message = %err,
+                "Left a version file acknowledged as lost on the storage moved from"
+            );
+            left_behind.insert(hash);
+        } else if failure.is_none() {
+            failure = Some(err);
+        }
+    }
+    if let Some(err) = failure {
+        return Err(err);
+    }
+
+    to_move.retain(|hash| !left_behind.contains(hash));
     moved.append(&mut to_move);
     Ok(moved)
 }
@@ -204,10 +240,86 @@ async fn copy_missing(
 mod tests {
     use bytes::Bytes;
 
+    use std::str::FromStr;
+
     use super::*;
+    use crate::model::MerkleHash;
+    use crate::storage::VersionLocation;
     use crate::storage::s3;
     use crate::test;
     use crate::util::hasher;
+
+    #[tokio::test]
+    async fn test_move_leaves_behind_a_corrupt_version_acknowledged_as_lost()
+    -> Result<(), OxenError> {
+        test::run_empty_local_repo_test_async(|repo| async move {
+            let (bucket, _tmp, _server) = s3::tests::setup().await;
+            let local = repo.version_store();
+            let kept = hasher::hash_buffer(b"kept");
+            local
+                .store_version(&kept, Bytes::from_static(b"kept"))
+                .await?;
+            let corrupt = hasher::hash_buffer(b"corrupt");
+            local
+                .store_version(&corrupt, Bytes::from_static(b"corrupt"))
+                .await?;
+            // Bytes an interrupted write left behind, which no longer hash to the name they are
+            // stored under, so the target refuses them and the whole move used to fail.
+            let VersionLocation::Local(path) = local.version_location(&corrupt).await? else {
+                panic!("the test repository is not on local storage");
+            };
+            std::fs::write(&path, b"interrupted")?;
+            lost_versions::acknowledge_lost(
+                &repo,
+                &[MerkleHash::from_str(&corrupt)?],
+                "operator",
+                "corrupted by an interrupted write",
+            )?;
+
+            let acknowledged = lost_versions::hashes(&repo)?;
+            let moved = copy_missing(local.as_ref(), &bucket, Vec::new(), &acknowledged).await?;
+
+            assert_eq!(moved, vec![kept.clone()], "only the readable file moves");
+            assert!(
+                bucket.version_exists(&kept).await?,
+                "the readable file reaches the target store"
+            );
+            assert!(
+                !bucket.version_exists(&corrupt).await?,
+                "the acknowledged file is left where it is"
+            );
+            Ok(())
+        })
+        .await
+    }
+
+    /// A version file acknowledged as lost whose bytes are still readable moves like any other,
+    /// so an acknowledgment made in error costs no data.
+    #[tokio::test]
+    async fn test_move_carries_a_readable_version_acknowledged_as_lost() -> Result<(), OxenError> {
+        test::run_empty_local_repo_test_async(|repo| async move {
+            let (bucket, _tmp, _server) = s3::tests::setup().await;
+            let local = repo.version_store();
+            let readable = hasher::hash_buffer(b"readable");
+            local
+                .store_version(&readable, Bytes::from_static(b"readable"))
+                .await?;
+            lost_versions::acknowledge_lost(
+                &repo,
+                &[MerkleHash::from_str(&readable)?],
+                "operator",
+                "acknowledged in error",
+            )?;
+
+            let acknowledged = lost_versions::hashes(&repo)?;
+            let moved = copy_missing(local.as_ref(), &bucket, Vec::new(), &acknowledged).await?;
+
+            assert_eq!(moved, vec![readable.clone()]);
+            assert!(bucket.version_exists(&readable).await?);
+            Ok(())
+        })
+        .await
+    }
 
     #[tokio::test]
     async fn test_move_versions_to_s3_and_back() -> Result<(), OxenError> {
@@ -247,7 +359,7 @@ mod tests {
                 .store_version_chunk(&unfinished, 0, Bytes::from("unfin"))
                 .await?;
 
-            let moved = copy_missing(local.as_ref(), &bucket, Vec::new()).await?;
+            let moved = copy_missing(local.as_ref(), &bucket, Vec::new(), &HashSet::new()).await?;
             let mut sorted = moved.clone();
             sorted.sort();
             let mut expected = hashes.clone();
@@ -287,7 +399,7 @@ mod tests {
             );
 
             let on_s3 = LocalRepository::from_dir(&repo.path)?;
-            let moved = copy_missing(&bucket, local.as_ref(), Vec::new()).await?;
+            let moved = copy_missing(&bucket, local.as_ref(), Vec::new(), &HashSet::new()).await?;
             let moved = catch_up_and_switch(&on_s3, &bucket, local.as_ref(), moved).await?;
             delete_old_copies(&on_s3, &bucket, &moved).await;
             let back = LocalRepository::from_dir(&repo.path)?;

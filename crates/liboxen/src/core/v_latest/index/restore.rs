@@ -10,7 +10,9 @@ use crate::model::merkle_tree::node::{EMerkleTreeNode, FileNode, MerkleTreeNode}
 use crate::model::{Commit, LocalRepository, MerkleHash, PartialNode};
 use crate::opts::RestoreOpts;
 use crate::repositories;
+use crate::repositories::lost_versions;
 use crate::storage::version_store::VersionStore;
+use crate::tasks;
 use crate::util;
 
 #[derive(Debug)]
@@ -434,9 +436,26 @@ pub async fn restore_file(
 
     // Use the version store to atomically copy the file to the working path with the correct mtime
     let hash_str = file_hash.to_string();
-    version_store
+    let copied = version_store
         .copy_version_to_path(&hash_str, &working_path, expected_mtime)
-        .await?;
+        .await;
+    if let Err(err) = copied {
+        if !matches!(
+            err,
+            OxenError::VersionStoreDataMissing { .. } | OxenError::VersionStoreBlobMissing { .. }
+        ) {
+            return Err(err);
+        }
+        let (checking, hash) = (repo.clone(), *file_hash);
+        if !tasks::spawn_blocking(move || lost_versions::is_lost(&checking, hash)).await?? {
+            return Err(err);
+        }
+        tracing::warn!(
+            oxen.file_hash = %hash_str,
+            oxen.file_path = %path.display(),
+            "Left out a file whose version file the repository acknowledged as lost"
+        );
+    }
 
     Ok(())
 }

@@ -73,4 +73,11 @@ oxen kvdb-inspect <PATH_TO_DB>
       COMMIT_ID_1 (dog_1.jpg)
     FILE_HASH_DIRS_2/
       COMMIT_ID_1 (dog_2.jpg)
+
+  lost_versions/ (lmdb of the version files an operator has acknowledged as permanently lost)
+    key: the version file's hash
+    value: when it was acknowledged, by whom, and why
+
+    A read that finds nothing at one of these hashes leaves that file out rather than failing,
+    and a move between storage backends leaves it on the backend it moved from.
 ```

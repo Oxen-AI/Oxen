@@ -19,6 +19,8 @@ pub const OXEN_IGNORE_FILE: &str = ".oxenignore";
 pub const ROOT_PATH: &str = "/";
 /// Config file for the repository
 pub const REPO_CONFIG_FILENAME: &str = "config.toml";
+/// Where a repository records the version files it has acknowledged as permanently lost
+pub const LOST_VERSIONS_DIR: &str = "lost_versions";
 /// HEAD file holds onto where the head commit is (commit_id or branch name)
 pub const HEAD_FILE: &str = "HEAD";
 /// refs/ is a key,val store of branch names to commit ids
