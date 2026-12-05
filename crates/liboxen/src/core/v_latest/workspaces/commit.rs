@@ -904,8 +904,8 @@ mod tests {
         .await
     }
 
-    /// Stages `name` as one file of a batch upload sharing `seen_dirs`, as the workspace upload
-    /// endpoint does.
+    /// Stages `name` with `seen_dirs`, which records the directory entries an earlier file of the
+    /// same batch staged, so a later file skips them.
     async fn stage_in_batch(
         workspace: &Workspace,
         seen_dirs: &Arc<Mutex<HashSet<PathBuf>>>,
@@ -919,7 +919,8 @@ mod tests {
             InspectedVersionFile::from_file(dst_path, hash, &path)
         })
         .await?;
-        stage_version_file(workspace, file, seen_dirs).await
+        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+        stage_version_file(workspace, &staged_db_manager, file, seen_dirs)
     }
 
     // Commits of different workspaces to the same branch take turns, so the later one checks for
