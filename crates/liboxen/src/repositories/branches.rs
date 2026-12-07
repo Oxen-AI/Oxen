@@ -206,15 +206,8 @@ pub async fn update_async(
     .await
 }
 
-/// Reject the ref advance unless the server can fully serve `head`: every merkle node and version
-/// blob it adds relative to `base` is present (else `ReachableObjectsMissing`), every path it adds
-/// is one a working tree can hold (else `InvalidTreePath`), and its directory-hash index — needed
-/// to resolve the tree by path — exists (else `DirHashIndexMissing`).
-///
-/// Server ref-advance paths that move onto a client-supplied commit call this first, so a ref can
-/// never point at a commit the server can't serve. Local/CLI branch ops skip it — a local clone is
-/// the source of truth.
-pub async fn verify_reachable_objects(
+/// [`verify_advance_to`]'s check of `head` against the objects it adds relative to `base`.
+async fn verify_reachable_objects(
     repo: &LocalRepository,
     base: Option<&Commit>,
     head: &Commit,
@@ -238,9 +231,16 @@ pub async fn verify_reachable_objects(
     Ok(())
 }
 
-/// Verify that advancing a ref to `commit_id` wouldn't point at a commit missing reachable
-/// objects, scoping the check to what it adds over `base_branch`'s head. A commit that doesn't
-/// exist yet is left for the ref-advance op to reject; a missing base branch checks the whole tree.
+/// Reject advancing a ref to `commit_id` unless the server can fully serve it: every merkle node
+/// and version blob it adds over `base_branch`'s head is present (else `ReachableObjectsMissing`),
+/// every path it adds is one a working tree can hold (else `InvalidTreePath`), and its
+/// directory-hash index, needed to resolve the tree by path, exists (else `DirHashIndexMissing`).
+/// A commit that doesn't exist yet is left for the ref-advance op to reject, and a missing base
+/// branch checks the whole tree.
+///
+/// Server ref-advance paths that move onto a client-supplied commit call this first, so a ref can
+/// never point at a commit the server can't serve. Local/CLI branch ops skip it, since a local
+/// clone is the source of truth.
 pub async fn verify_advance_to(
     repo: &LocalRepository,
     commit_id: &str,
@@ -770,8 +770,8 @@ mod tests {
         .ok_or_else(|| OxenError::basic_str(format!("server repo not found for {name}")))
     }
 
-    // Every server ref-advance path — branch update, new-branch create, and push-time merge —
-    // must refuse to point a ref at a commit whose newly-added blob is missing.
+    // Both server ref-advance paths, branch update and new-branch create, must refuse to point a ref
+    // at a commit whose newly-added blob is missing.
     #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
     #[tokio::test]
     async fn test_ref_advance_gates_reject_incomplete_commit() -> Result<(), OxenError> {
@@ -850,19 +850,6 @@ mod tests {
                 "a rejected create must not leave the branch behind"
             );
 
-            // merge gate: a push-time merge of commit2 into main (at commit1) must be rejected.
-            let merge_result = crate::api::client::branches::maybe_create_merge(
-                &remote_repo,
-                DEFAULT_BRANCH_NAME,
-                &commit2.id,
-                &commit1.id,
-            )
-            .await;
-            assert!(
-                merge_result.is_err(),
-                "merging in a commit with a missing added blob must be rejected"
-            );
-
             crate::api::client::repositories::delete(&remote_repo).await?;
             Ok(())
         })
@@ -871,7 +858,8 @@ mod tests {
 
     // The gate also refuses a commit whose objects are all present but whose dir-hashes index is
     // missing — the tree can't be served by path without it. The check lives in the shared
-    // `verify_reachable_objects`, so exercising the update gate covers all three ref-advance paths.
+    // `verify_advance_to`, so exercising the update gate covers both ref-advance paths. The test
+    // also moves a branch named `release/merge`, which a PUT reaches like any other branch.
     #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
     #[tokio::test]
     async fn test_ref_advance_gate_requires_dir_hashes() -> Result<(), OxenError> {
@@ -893,6 +881,25 @@ mod tests {
             repositories::add(&repo, &b_path).await?;
             let commit2 = repositories::commit(&repo, "add b.txt")?;
             repositories::push(&repo).await?;
+
+            // A PUT to a branch whose name ends in `/merge` moves that branch like any other.
+            let merge_named = "release/merge";
+            crate::api::client::branches::create_from_commit(&remote_repo, merge_named, &commit1)
+                .await?;
+            crate::api::client::branches::update(
+                &remote_repo,
+                merge_named,
+                &commit2,
+                Some(&commit1.id),
+            )
+            .await?;
+            let moved = crate::api::client::branches::get_by_name(&remote_repo, merge_named)
+                .await?
+                .expect("release/merge exists");
+            assert_eq!(
+                moved.commit_id, commit2.id,
+                "an update of release/merge moves that branch"
+            );
 
             // Reset main to commit1 from the head it is at, then remove commit2's dir-hashes index
             // on the server.

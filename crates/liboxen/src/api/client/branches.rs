@@ -4,9 +4,8 @@ use crate::error::OxenError;
 use crate::model::{Branch, Commit, LocalRepository, RemoteRepository};
 use crate::opts::PaginateOpts;
 use crate::view::{
-    BranchNewFromBranchName, BranchNewFromCommitId, BranchRemoteMerge, BranchResponse,
-    BranchUpdate, CommitResponse, ListBranchesResponse, PaginatedEntryVersions,
-    PaginatedEntryVersionsResponse, StatusMessage,
+    BranchNewFromBranchName, BranchNewFromCommitId, BranchResponse, BranchUpdate,
+    ListBranchesResponse, PaginatedEntryVersions, PaginatedEntryVersionsResponse, StatusMessage,
 };
 use std::path::Path;
 
@@ -136,30 +135,6 @@ pub async fn update(
     let body = client::parse_json_body(&url, res).await?;
     let response: BranchResponse = serde_json::from_str(&body)?;
     Ok(response.branch)
-}
-
-// Creates a merge commit between two commits on the server if possible, returning the commit
-pub async fn maybe_create_merge(
-    repository: &RemoteRepository,
-    branch_name: &str,
-    local_head_id: &str,
-    remote_head_id: &str, // Remote head pre-push - merge target
-) -> Result<Commit, OxenError> {
-    let uri = format!("/branches/{branch_name}/merge");
-    let url = api::endpoint::url_from_repo(repository, &uri)?;
-    log::debug!("api::client::branches::maybe_create_merge url: {url}");
-
-    let commits = BranchRemoteMerge {
-        client_commit_id: local_head_id.to_string(),
-        server_commit_id: remote_head_id.to_string(),
-    };
-    let params = serde_json::to_string(&commits)?;
-
-    let client = client::new_for_url(&url)?;
-    let res = client.put(&url).body(params).send().await?;
-    let body = client::parse_json_body(&url, res).await?;
-    let response: CommitResponse = serde_json::from_str(&body)?;
-    Ok(response.commit)
 }
 
 /// # Delete a remote branch

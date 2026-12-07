@@ -61,8 +61,8 @@ pub use crate::view::commit::{
 };
 
 pub use crate::view::branch::{
-    BranchNew, BranchNewFromBranchName, BranchNewFromCommitId, BranchRemoteMerge, BranchResponse,
-    BranchUpdate, ListBranchesResponse,
+    BranchNew, BranchNewFromBranchName, BranchNewFromCommitId, BranchResponse, BranchUpdate,
+    ListBranchesResponse,
 };
 
 pub use crate::view::revision::ParseResourceResponse;

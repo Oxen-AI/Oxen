@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::errors::{OxenHttpError, branch_head_mismatch_body};
-use crate::helpers::{get_repo, get_repo_async};
+use crate::helpers::get_repo_async;
 use crate::params::{PageNumQuery, app_data, path_param};
 
 use actix_web::{HttpRequest, HttpResponse, web};
@@ -11,9 +11,8 @@ use liboxen::error::OxenError;
 use liboxen::model::LocalRepository;
 use liboxen::view::http::MSG_CONFLICT;
 use liboxen::view::{
-    BranchNewFromBranchName, BranchNewFromCommitId, BranchRemoteMerge, BranchResponse,
-    BranchUpdate, CommitResponse, ListBranchesResponse, PaginatedEntryVersionsResponse,
-    StatusMessage,
+    BranchNewFromBranchName, BranchNewFromCommitId, BranchResponse, BranchUpdate,
+    ListBranchesResponse, PaginatedEntryVersionsResponse, StatusMessage,
 };
 use liboxen::{constants, repositories};
 
@@ -325,99 +324,6 @@ pub async fn update(
         }
         Err(err) => Err(err.into()),
     }
-}
-
-/// Merge a commit into a branch
-#[utoipa::path(
-    post,
-    path = "/api/repos/{namespace}/{repo_name}/branches/{branch_name}/merge",
-    tag = "Branches",
-    description = "Merge a client commit into a branch during push. Returns merge commit on success, or original server commit if conflicts occur.",
-    params(
-        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
-        ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
-        ("branch_name" = String, Path, description = "Name of the branch to merge into (the target branch)", example = "main"),
-    ),
-    request_body(
-        content = BranchRemoteMerge,
-        description = "Client and Server commit IDs for performing the merge.",
-        example = json!({
-            "client_commit_id": "abc1234567890def1234567890fedcba",
-            "server_commit_id": "84c76a5b2e9a2637f9091991475c404d"
-        })
-    ),
-    responses(
-        (status = 200, description = "Merge successful or merge conflicts encountered. Returns the new head commit.", body = CommitResponse),
-        (status = 400, description = "Bad Request (e.g., malformed body)"),
-        (status = 404, description = "Branch or Commit not found"),
-        (status = 409, description = "The branch is no longer at `server_commit_id`")
-    )
-)]
-pub async fn maybe_create_merge(
-    req: HttpRequest,
-    body: String,
-) -> actix_web::Result<HttpResponse, OxenHttpError> {
-    let app_data = app_data(&req)?;
-    let namespace = path_param(&req, "namespace")?.to_string();
-    let name = path_param(&req, "repo_name")?.to_string();
-    let repository = get_repo(app_data, namespace, name)?;
-    let _write = repo_locks::begin_write(&repository)?;
-    let branch_name = path_param(&req, "branch_name")?.to_string();
-    let branch = repositories::branches::get_by_name(&repository, &branch_name)?;
-
-    let data: Result<BranchRemoteMerge, serde_json::Error> = serde_json::from_str(&body);
-    let data = data.map_err(|err| OxenHttpError::BadRequest(format!("{err:?}").into()))?;
-    let incoming_commit_id = data.client_commit_id;
-    let incoming_commit = repositories::commits::get_by_id(&repository, &incoming_commit_id)?
-        .ok_or_else(|| OxenError::resource_not_found(&incoming_commit_id))?;
-
-    let current_commit_id = data.server_commit_id;
-    let current_commit = repositories::commits::get_by_id(&repository, &current_commit_id)?
-        .ok_or_else(|| OxenError::resource_not_found(&current_commit_id))?;
-
-    log::debug!("maybe_create_merge got client head commit {incoming_commit_id:?}");
-
-    // Validate the incoming commit's added objects before merging it in, so the merge can't build
-    // a head missing reachable objects. Scope the check to what the client added over the
-    // current server head.
-    repositories::branches::verify_reachable_objects(
-        &repository,
-        Some(&current_commit),
-        &incoming_commit,
-    )
-    .await?;
-
-    let merge_commit = match repositories::merge::merge_commit_into_base_on_branch(
-        &repository,
-        &incoming_commit,
-        &current_commit,
-        &branch,
-    )
-    .await
-    {
-        Ok(commit) => commit,
-        Err(OxenError::UpstreamMergeConflict(_)) => {
-            // If there are merge conflicts, we can't complete this merge and want to reset
-            // the branch to the previous remote head as if this push never happened
-            log::debug!("returning current commit {current_commit_id:?}.");
-            return Ok(HttpResponse::Ok().json(CommitResponse {
-                status: StatusMessage::resource_found(),
-                commit: current_commit,
-            }));
-        }
-        // The request carries the commit to merge onto, so sending it again can never succeed once
-        // the branch has moved off that commit.
-        Err(err @ OxenError::BranchHeadMismatch { .. }) => {
-            return Ok(HttpResponse::Conflict().json(branch_head_mismatch_body(&err, MSG_CONFLICT)));
-        }
-        Err(e) => return Err(e.into()),
-    };
-
-    log::debug!("returning merge commit {merge_commit:?}");
-    Ok(HttpResponse::Ok().json(CommitResponse {
-        status: StatusMessage::resource_created(),
-        commit: merge_commit,
-    }))
 }
 
 /// Get all versions of a file on a branch
