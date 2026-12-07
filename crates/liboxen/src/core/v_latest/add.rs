@@ -790,29 +790,10 @@ async fn add_file_inner(
     .await?
 }
 
-/// The status of the file at `data_path` against the file named `file_name` in
-/// `maybe_dir_node`, the head commit's directory holding it. Runs on the blocking pool.
-pub(crate) async fn determine_file_status(
-    repo: &LocalRepository,
-    maybe_dir_node: &Option<MerkleTreeNode>,
-    file_name: &str,  // Name of the file in the repository
-    data_path: &Path, // Path to the data file (maybe in the version store)
-) -> Result<FileStatus, OxenError> {
-    let file_node = get_file_node(maybe_dir_node, file_name)?;
-    let mtime_tolerance = match file_node {
-        Some(_) => repo.mtime_tolerance().await,
-        None => Duration::ZERO,
-    };
-    let data_path = data_path.to_path_buf();
-    tasks::spawn_blocking(move || status_against_node(file_node, &data_path, mtime_tolerance))
-        .await?
-}
-
-/// [`determine_file_status`] for a caller already off the async worker: the status of the file at
-/// `data_path` against `file_node`, the file the head commit has at its path, with
-/// `mtime_tolerance` from [`LocalRepository::mtime_tolerance`]. A file whose size and mtime match
-/// the node's is not read, and no file is hashed more than once.
-fn status_against_node(
+/// The status of the file at `data_path` against `file_node`, the file the head commit has at its
+/// path, with `mtime_tolerance` from [`LocalRepository::mtime_tolerance`]. A file whose size and
+/// mtime match the node's is not read, and no file is hashed more than once. Blocks.
+pub(super) fn status_against_node(
     file_node: Option<FileNode>,
     data_path: &Path,
     mtime_tolerance: Duration,
@@ -959,25 +940,35 @@ fn process_add_file(
     })))
 }
 
-/// Add this function in replace of process_add_file for workspaces staged db to handle concurrent add_file calls
+/// Stage the file at `path`, whose status against the workspace's commit is `file_status`, in
+/// `workspace`'s staged db, keeping metadata edits staged on it and marking a merge conflict at its
+/// path resolved. A file matching the commit is not staged, and drops a staged removal or a staged
+/// edit of that path. Blocks.
 /// TODO: Migrate all staged db actions to use the manager
-pub(crate) fn process_add_file_with_staged_db_manager(
+pub(super) fn process_add_file_with_staged_db_manager(
     workspace: &Workspace,
-    file_status: &FileStatus, // All the metadata including if the file is added, modified, or deleted
-    path: &Path,              // Path to the file in the repository, or path defined by the user
-    seen_dirs: &Arc<Mutex<HashSet<PathBuf>>>,
-    merge_conflicts: &HashSet<PathBuf>,
+    mut file_status: FileStatus, // All the metadata including if the file is added, modified, or deleted
+    path: &Path,                 // Path to the file in the repository, or path defined by the user
 ) -> Result<(), OxenError> {
     log::debug!("process_add_file {path:?}");
     let repo = &workspace.workspace_repo;
-    let relative_path = util::fs::path_relative_to_dir(path, &repo.path)?;
+    let relative_path = path_relative_to_dir(path, &repo.path)?;
     let full_path = repo.path.join(&relative_path);
-
     if !full_path.is_file() {
         // If it's not a file - no need to add it
         // We handle directories by traversing the parents of files below
         log::debug!("file is not a file - skipping add on {full_path:?}");
         return Ok(());
+    }
+
+    let merge_conflicts: HashSet<PathBuf> = repositories::merge::list_conflicts(repo)?
+        .into_iter()
+        .map(|conflict| conflict.merge_entry.path)
+        .collect();
+    let seen_dirs = &Arc::new(Mutex::new(HashSet::new()));
+    let staged_db_manager = &get_staged_db_manager(repo)?;
+    if let Some(metadata) = staged_file_metadata(staged_db_manager, &relative_path)? {
+        file_status.previous_metadata = Some(metadata);
     }
 
     let mut status = file_status.status.clone();
@@ -998,10 +989,9 @@ pub(crate) fn process_add_file_with_staged_db_manager(
 
     // A file that matches HEAD is not staged, and drops a staged removal or a staged edit of it
     if status == StagedEntryStatus::Unmodified {
-        let staged_db_manager = get_staged_db_manager(repo)?;
         return unstage_reverted(
             workspace,
-            &staged_db_manager,
+            staged_db_manager,
             &relative_path,
             hash,
             seen_dirs,
@@ -1042,77 +1032,85 @@ pub(crate) fn process_add_file_with_staged_db_manager(
 
     // The file replaces what a data frame's index holds, as in `stage_version_file`.
     unindex_if_staged_table(workspace, &relative_path)?;
-    add_file_node_to_staged_db(repo, relative_path_str, status, &file_node, seen_dirs)
-}
-
-/// Stage file node with staged db manager
-pub fn add_file_node_to_staged_db(
-    repo: &LocalRepository,
-    relative_path: impl AsRef<Path>,
-    status: StagedEntryStatus,
-    file_node: &FileNode,
-    seen_dirs: &Arc<Mutex<HashSet<PathBuf>>>,
-) -> Result<(), OxenError> {
-    let staged_db_manager = get_staged_db_manager(repo)?;
     add_file_node_and_parent_dir(
-        file_node,
+        &file_node,
         status,
-        relative_path,
-        &staged_db_manager,
+        relative_path_str,
+        staged_db_manager,
         seen_dirs,
-    )?;
-    Ok(())
+    )
 }
 
-/// Stage `file` in `workspace`. A file whose content the workspace's commit already has at its path
-/// is not staged, and drops a staged removal or a staged edit of that path.
-pub(crate) async fn stage_version_file(
+/// Stage each of `files` in `workspace`, returning each one's destination path, hash, and result.
+/// Fails as a whole when the workspace's staged db can't be opened or the staging panics, either of
+/// which may leave earlier files staged.
+pub(super) async fn stage_version_files(
     workspace: &Workspace,
+    files: Vec<VersionFileToStage>,
+) -> Result<Vec<(PathBuf, MerkleHash, Result<(), OxenError>)>, OxenError> {
+    if files.is_empty() {
+        return Ok(vec![]);
+    }
+    let workspace = workspace.clone();
+    tasks::spawn_blocking(move || {
+        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+        let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
+        Ok(files
+            .into_iter()
+            .map(|file| {
+                let (dst_path, hash) = (file.dst_path().to_path_buf(), file.hash());
+                let staged = stage_version_file(&workspace, &staged_db_manager, file, &seen_dirs);
+                (dst_path, hash, staged)
+            })
+            .collect())
+    })
+    .await?
+}
+
+/// Stage `file` in `staged_db_manager`, `workspace`'s staged db. A file whose content the
+/// workspace's commit already has at its path is not staged, and drops a staged removal or a
+/// staged edit of that path. Blocks.
+pub(super) fn stage_version_file(
+    workspace: &Workspace,
+    staged_db_manager: &StagedDBManager,
     file: VersionFileToStage,
     seen_dirs: &Arc<Mutex<HashSet<PathBuf>>>,
 ) -> Result<(), OxenError> {
     let relative_path = path_relative_to_dir(file.dst_path(), &workspace.base_repo.path)?;
-    let workspace = workspace.clone();
-    let seen_dirs = Arc::clone(seen_dirs);
-    tasks::spawn_blocking(move || {
-        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-        let (file, status, previous_metadata) = match file {
-            VersionFileToStage::AlreadyCommitted { hash, .. } => {
-                return unstage_reverted(
-                    &workspace,
-                    &staged_db_manager,
-                    &relative_path,
-                    hash,
-                    &seen_dirs,
-                );
-            }
-            VersionFileToStage::Changed {
-                file,
-                committed: Some(file_node),
-            } => (file, StagedEntryStatus::Modified, file_node.metadata()),
-            VersionFileToStage::Changed {
-                file,
-                committed: None,
-            } => (file, StagedEntryStatus::Added, None),
-        };
-        let previous_metadata =
-            staged_file_metadata(&staged_db_manager, &relative_path)?.or(previous_metadata);
-        let file_node =
-            version_file_node(&workspace.workspace_repo, file, previous_metadata.as_ref())?;
-        // The upload replaces what a data frame's index holds, even when it holds the bytes of a
-        // file the index matched before, such as the one before a commit (a revert), so the index
-        // goes and a client builds it again from the upload. It goes only once nothing but the
-        // staged write is left to fail, so a failed upload keeps the edits staged on the index.
-        unindex_if_staged_table(&workspace, &relative_path)?;
-        add_file_node_and_parent_dir(
-            &file_node,
-            status,
-            &relative_path,
-            &staged_db_manager,
-            &seen_dirs,
-        )
-    })
-    .await?
+    let (file, status, previous_metadata) = match file {
+        VersionFileToStage::AlreadyCommitted { hash, .. } => {
+            return unstage_reverted(
+                workspace,
+                staged_db_manager,
+                &relative_path,
+                hash,
+                seen_dirs,
+            );
+        }
+        VersionFileToStage::Changed {
+            file,
+            committed: Some(file_node),
+        } => (file, StagedEntryStatus::Modified, file_node.metadata()),
+        VersionFileToStage::Changed {
+            file,
+            committed: None,
+        } => (file, StagedEntryStatus::Added, None),
+    };
+    let previous_metadata =
+        staged_file_metadata(staged_db_manager, &relative_path)?.or(previous_metadata);
+    let file_node = version_file_node(&workspace.workspace_repo, file, previous_metadata.as_ref())?;
+    // The upload replaces what a data frame's index holds, even when it holds the bytes of a file
+    // the index matched before, such as the one before a commit (a revert), so the index goes and a
+    // client builds it again from the upload. It goes only once nothing but the staged write is
+    // left to fail, so a failed upload keeps the edits staged on the index.
+    unindex_if_staged_table(workspace, &relative_path)?;
+    add_file_node_and_parent_dir(
+        &file_node,
+        status,
+        &relative_path,
+        staged_db_manager,
+        seen_dirs,
+    )
 }
 
 /// Unstage the entry staged at `relative_path` in a workspace, along with a data frame's staged

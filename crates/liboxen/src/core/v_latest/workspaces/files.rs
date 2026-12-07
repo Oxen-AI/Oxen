@@ -27,7 +27,8 @@ use crate::core::staged::staged_db_manager::{
     staged_entries_under,
 };
 use crate::core::v_latest::add::{
-    get_file_node, process_add_file_with_staged_db_manager, stage_version_file, version_file_node,
+    get_file_node, process_add_file_with_staged_db_manager, stage_version_files,
+    status_against_node, version_file_node,
 };
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::core::v_latest::workspaces::data_frames::IndexReplacement;
@@ -42,10 +43,11 @@ use crate::model::{Branch, Commit, EntryDataType, MerkleHash, StagedEntryStatus}
 use crate::model::{LocalRepository, NewCommitBody};
 use crate::repositories;
 use crate::repositories::metadata::{StoredVersion, inspect_bytes, inspect_file, inspect_stored};
+use crate::repositories::tree::get_dir_with_children;
 use crate::storage::VersionLocation;
 use crate::tasks;
 use crate::util;
-use crate::util::fs::{LineCounts, metadata as fs_metadata};
+use crate::util::fs::{LineCounts, metadata as fs_metadata, path_relative_to_dir};
 use crate::view::ErrorFileInfo;
 
 const BUFFER_SIZE_THRESHOLD: usize = 262144; // 256kb
@@ -136,8 +138,9 @@ async fn add_stored_version_file_locked(
     let file =
         VersionFileToStage::prepare_stored(&committed, dst_path.to_path_buf(), file_hash, inspect)
             .await?;
-    stage_version_file(workspace, file, &Arc::new(Mutex::new(HashSet::new()))).await?;
-
+    for (_, _, staged) in stage_version_files(workspace, vec![file]).await? {
+        staged?;
+    }
     Ok(dst_path.to_path_buf())
 }
 
@@ -417,41 +420,51 @@ async fn add_version_files_locked(
     files: Vec<VersionFileToStage>,
     _guard: &WorkspaceGuard,
 ) -> Result<(Vec<PathBuf>, Vec<ErrorFileInfo>), OxenError> {
-    let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
     let moved_to = if workspace.commit.id == prepared_against {
         None
     } else {
         Some(CommittedFiles::load(workspace).await?)
     };
 
-    let mut staged_paths = Vec::with_capacity(files.len());
-    let mut err_files = vec![];
+    let mut prepared = Vec::with_capacity(files.len());
+    let mut failed = vec![];
     for file in files {
         let (dst_path, hash) = (file.dst_path().to_path_buf(), file.hash());
-        let staged = async {
-            let file = match &moved_to {
-                Some(committed) => file.prepare_again(workspace, committed).await?,
-                None => file,
-            };
-            stage_version_file(workspace, file, &seen_dirs).await
+        let file = match &moved_to {
+            Some(committed) => file.prepare_again(workspace, committed).await,
+            None => Ok(file),
         };
-        match staged.await {
-            Ok(_) => staged_paths.push(dst_path),
-            Err(e) => {
-                tracing::error!(
-                    oxen.file_path = %dst_path.display(),
-                    oxen.file_hash = %hash,
-                    exception.message = %e,
-                    "Failed to stage a version file"
-                );
-                err_files.push(ErrorFileInfo {
-                    hash: hash.to_string(),
-                    path: Some(dst_path),
-                    error: "Failed to stage the file".to_string(),
-                });
-            }
+        match file {
+            Ok(file) => prepared.push(file),
+            Err(e) => failed.push((dst_path, hash, e)),
         }
     }
+
+    let staged = stage_version_files(workspace, prepared).await?;
+    let mut staged_paths = Vec::with_capacity(staged.len());
+    for (dst_path, hash, staged) in staged {
+        match staged {
+            Ok(()) => staged_paths.push(dst_path),
+            Err(e) => failed.push((dst_path, hash, e)),
+        }
+    }
+
+    let err_files = failed
+        .into_iter()
+        .map(|(dst_path, hash, e)| {
+            tracing::error!(
+                oxen.file_path = %dst_path.display(),
+                oxen.file_hash = %hash,
+                exception.message = %e,
+                "Failed to stage a version file"
+            );
+            ErrorFileInfo {
+                hash: hash.to_string(),
+                path: Some(dst_path),
+                error: "Failed to stage the file".to_string(),
+            }
+        })
+        .collect();
     Ok((staged_paths, err_files))
 }
 
@@ -1223,67 +1236,48 @@ fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
 }
 
 async fn p_add_file(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
-    let (base_repo, workspace_repo) = (&workspace.base_repo, &workspace.workspace_repo);
-    let version_store = base_repo.version_store();
-    let relative_path = util::fs::path_relative_to_dir(path, &workspace_repo.path)?;
-    let parent_path = relative_path.parent().unwrap_or(Path::new(""));
-    let maybe_dir_node =
-        repositories::tree::get_dir_with_children(base_repo, &workspace.commit, parent_path, None)?;
-
-    // Skip if it's not a file
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let full_path = workspace_repo.path.join(&relative_path);
-    if !full_path.is_file() {
-        log::debug!("is not a file - skipping add on {full_path:?}");
+    let mtime_tolerance = workspace.base_repo.mtime_tolerance().await;
+    let (ws, file_path) = (workspace.clone(), path.to_path_buf());
+    // The file's status against the commit, or None when there is no file at `path`.
+    let file_status = tasks::spawn_blocking(move || {
+        let relative_path = path_relative_to_dir(&file_path, &ws.workspace_repo.path)?;
+        let full_path = ws.workspace_repo.path.join(&relative_path);
+        if !full_path.is_file() {
+            tracing::debug!(
+                oxen.file_path = %relative_path.display(),
+                "Skipping a workspace add of a path that is not a file"
+            );
+            return Ok(None);
+        }
+        let parent_path = relative_path.parent().unwrap_or(Path::new(""));
+        let maybe_dir_node = get_dir_with_children(&ws.base_repo, &ws.commit, parent_path, None)?;
+        let file_name = file_path.file_name().unwrap_or_default().to_string_lossy();
+        let file_node = get_file_node(&maybe_dir_node, &*file_name)?;
+        status_against_node(file_node, &full_path, mtime_tolerance).map(Some)
+    })
+    .await??;
+    let Some(file_status) = file_status else {
         return Ok(());
-    }
-
-    // See if this is a new file or a modified file
-    let mut file_status = core::v_latest::add::determine_file_status(
-        base_repo,
-        &maybe_dir_node,
-        &file_name,
-        &full_path,
-    )
-    .await?;
+    };
 
     // Store the file in the version store using the hash as the key. A file the commit has at this
     // path is stored only when the store has lost the commit's copy.
+    let version_store = workspace.base_repo.version_store();
     let hash_str = file_status.hash.to_string();
     if file_status.status != StagedEntryStatus::Unmodified
         || !version_store.version_exists(&hash_str).await?
     {
-        let file = tokio::fs::File::open(&full_path).await?;
+        let file = tokio::fs::File::open(&file_status.data_path).await?;
         let size = file.metadata().await?.len();
         let reader = tokio::io::BufReader::new(file);
         version_store
             .store_version_from_reader(&hash_str, Box::new(reader), size)
             .await?;
     }
-    let conflicts: HashSet<PathBuf> = repositories::merge::list_conflicts(workspace_repo)?
-        .into_iter()
-        .map(|conflict| conflict.merge_entry.path)
-        .collect();
-
-    let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
-
-    // One handle for the read and the write below, so the staged db isn't reopened per file.
-    let staged_db_manager = get_staged_db_manager(workspace_repo)?;
-    if let Some(metadata) =
-        core::v_latest::add::staged_file_metadata(&staged_db_manager, &relative_path)?
-    {
-        file_status.previous_metadata = Some(metadata);
-    }
 
     let (workspace, path) = (workspace.clone(), path.to_path_buf());
     tasks::spawn_blocking(move || {
-        process_add_file_with_staged_db_manager(
-            &workspace,
-            &file_status,
-            &path,
-            &seen_dirs,
-            &conflicts,
-        )
+        process_add_file_with_staged_db_manager(&workspace, file_status, &path)
     })
     .await?
 }
