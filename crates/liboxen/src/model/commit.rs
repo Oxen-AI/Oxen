@@ -86,17 +86,6 @@ impl Hash for Commit {
 impl std::error::Error for Commit {}
 
 impl Commit {
-    pub fn from_new_and_id(new_commit: &NewCommit, id: String) -> Commit {
-        Commit {
-            id,
-            parent_ids: new_commit.parent_ids.to_owned(),
-            message: new_commit.message.to_owned(),
-            author: new_commit.author.to_owned(),
-            email: new_commit.email.to_owned(),
-            timestamp: new_commit.timestamp.to_owned(),
-        }
-    }
-
     pub fn hash(&self) -> Result<MerkleHash, OxenError> {
         self.id.parse()
     }

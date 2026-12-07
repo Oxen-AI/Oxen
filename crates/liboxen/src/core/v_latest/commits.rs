@@ -21,7 +21,7 @@ use crate::error::OxenError;
 use crate::model::merkle_tree::node::commit_node::CommitNodeOpts;
 use crate::model::merkle_tree::node::dir_node::DirNodeOpts;
 use crate::model::merkle_tree::node::{CommitNode, DirNode, EMerkleTreeNode};
-use crate::model::{Commit, LocalRepository, MerkleHash, User};
+use crate::model::{Commit, LocalRepository, MerkleHash, NewCommit, NewCommitBody, User};
 use crate::opts::PaginateOpts;
 use crate::repositories::commits::commit_writer;
 use crate::tasks;
@@ -84,29 +84,10 @@ pub async fn commit_allow_empty(
         commit_writer::commit(repo, message)
     } else {
         // No changes, create an empty commit
-        let cfg = crate::config::UserConfig::get()?;
         let branch = repositories::branches::current_branch(repo)?
             .ok_or_else(|| OxenError::basic_str("No current branch found"))?;
-
-        let head_commit = head_commit(repo)?;
-
-        // Create a new commit with the same tree as parent
-        let timestamp = OffsetDateTime::now_utc();
-        let new_commit_data = crate::model::NewCommit {
-            parent_ids: vec![head_commit.id.clone()],
-            message: message.to_string(),
-            author: cfg.name.clone(),
-            email: cfg.email.clone(),
-            timestamp,
-        };
-
-        // Compute the commit hash
-        let commit_hash = commit_writer::compute_commit_id(&new_commit_data)?;
-
-        let new_commit = Commit::from_new_and_id(&new_commit_data, commit_hash.to_string());
-
-        // Use the existing create_empty_commit function
-        let result = create_empty_commit(repo, &branch.name, &new_commit)?;
+        let body = NewCommitBody::from_config(&UserConfig::get()?, message);
+        let result = create_empty_commit(repo, &branch.name, body)?;
 
         println!("🐂 commit {result} (empty)");
 
@@ -261,46 +242,59 @@ pub fn get_by_hash(repo: &LocalRepository, hash: &MerkleHash) -> Result<Option<C
     Ok(Some(commit.to_commit()))
 }
 
-pub fn create_empty_commit(
+/// [`repositories::commits::create_empty_commit`], without taking the branch's lock.
+pub(crate) fn create_empty_commit(
     repo: &LocalRepository,
-    branch_name: impl AsRef<str>,
-    new_commit: &Commit,
+    branch_name: &str,
+    body: NewCommitBody,
 ) -> Result<Commit, OxenError> {
-    let branch_name = branch_name.as_ref();
     let branch = repositories::branches::get_by_name(repo, branch_name)?;
     let Some(existing_commit) = repositories::commits::get_by_id(repo, &branch.commit_id)? else {
         return Err(OxenError::RevisionNotFound(branch.commit_id.into()));
     };
-    let existing_commit_id = existing_commit.id.parse()?;
-    let existing_node =
-        repositories::tree::get_node_by_id_with_children(repo, &existing_commit_id)?.ok_or_else(
-            || {
-                OxenError::basic_str(format!(
-                    "Merkle tree node not found for commit: '{}'",
-                    existing_commit.id
-                ))
-            },
-        )?;
-    let timestamp = OffsetDateTime::now_utc();
+    let parent: MerkleHash = existing_commit.id.parse()?;
+    let existing_node = repositories::tree::get_node_by_id_with_children(repo, &parent)?
+        .ok_or_else(|| {
+            OxenError::basic_str(format!(
+                "Merkle tree node not found for commit: '{}'",
+                existing_commit.id
+            ))
+        })?;
+    let NewCommitBody {
+        message,
+        author,
+        email,
+    } = body;
+    let new_commit = NewCommit {
+        parent_ids: vec![parent.to_string()],
+        message,
+        author,
+        email,
+        timestamp: OffsetDateTime::now_utc(),
+    };
     let commit_node = CommitNode::new(CommitNodeOpts {
-        hash: new_commit.id.parse()?,
-        parent_ids: vec![existing_commit_id],
-        email: new_commit.email.clone(),
-        author: new_commit.author.clone(),
-        message: new_commit.message.clone(),
-        timestamp,
+        hash: commit_writer::compute_commit_id(&new_commit)?,
+        parent_ids: vec![parent],
+        email: new_commit.email,
+        author: new_commit.author,
+        message: new_commit.message,
+        timestamp: new_commit.timestamp,
     })?;
 
-    let parent_id = Some(existing_node.hash);
     let mut commit_db =
-        MerkleNodeDB::open_read_write(repo.merkle_node_store(), &commit_node, parent_id)?;
-    // There should always be one child, the root directory
-    let dir_node = existing_node.children.first().unwrap().dir()?;
+        MerkleNodeDB::open_read_write(repo.merkle_node_store(), &commit_node, Some(parent))?;
+    let dir_node = existing_node
+        .children
+        .first()
+        .ok_or_else(|| {
+            OxenError::basic_str(format!("Commit '{parent}' has no root directory node"))
+        })?
+        .dir()?;
     commit_db.add_child(&dir_node)?;
     commit_db.close()?;
 
     // Copy the dir hashes db to the new commit
-    repositories::tree::cp_dir_hashes_to(repo, &existing_commit_id, commit_node.hash())?;
+    repositories::tree::cp_dir_hashes_to(repo, &parent, commit_node.hash())?;
 
     // Move the branch only from the head the commit was built on, so a write that moved it since
     // fails this commit rather than being discarded.
@@ -337,7 +331,7 @@ pub fn create_initial_commit(
     let timestamp = OffsetDateTime::now_utc();
 
     // Create commit data with no parents
-    let new_commit = crate::model::NewCommit {
+    let new_commit = NewCommit {
         parent_ids: vec![],
         message: message.to_string(),
         author: user.name.clone(),
@@ -1170,7 +1164,7 @@ mod tests {
         message: &str,
         timestamp: OffsetDateTime,
     ) -> Result<Commit, OxenError> {
-        let new_commit = crate::model::NewCommit {
+        let new_commit = NewCommit {
             parent_ids: vec![parent.id.clone()],
             message: message.to_string(),
             author: "Ox".to_string(),

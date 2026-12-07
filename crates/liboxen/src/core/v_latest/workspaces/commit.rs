@@ -701,9 +701,9 @@ mod tests {
     use crate::core::v_latest::workspaces::files::{
         CommittedFiles, InspectedVersionFile, VersionFileToStage,
     };
-    use crate::model::LocalRepository;
     use crate::model::metadata::generic_metadata::GenericMetadata;
     use crate::repositories;
+    use crate::repositories::verify::misaddressed_commit;
     use crate::test;
     use crate::util;
     use crate::util::hasher;
@@ -1046,17 +1046,6 @@ mod tests {
             // before it is refused rather than discarding it.
             let fourth = stage(head.clone(), "fourth.txt").await?;
             let fourth_body = body("fourth.txt");
-            let new_empty = crate::model::NewCommit {
-                parent_ids: vec![head.id.clone()],
-                message: "empty commit".to_string(),
-                author: "author".to_string(),
-                email: "email".to_string(),
-                timestamp: time::OffsetDateTime::now_utc(),
-            };
-            let empty = Commit::from_new_and_id(
-                &new_empty,
-                repositories::commits::commit_writer::compute_commit_id(&new_empty)?.to_string(),
-            );
             let (reached, resume) =
                 pause_commit_at(PausePoint::BeforeRefUpdate, &fourth.workspace_repo.path);
             let writes_once_paused = async {
@@ -1064,10 +1053,14 @@ mod tests {
                     return Ok(None);
                 }
                 let empty_commit = tasks::spawn({
-                    let (repo, empty) = (repo.clone(), empty.clone());
+                    let repo = repo.clone();
                     async move {
-                        repositories::commits::create_empty_commit(&repo, "main".to_string(), empty)
-                            .await
+                        repositories::commits::create_empty_commit(
+                            &repo,
+                            "main",
+                            body("empty commit"),
+                        )
+                        .await
                     }
                 });
                 let push = tasks::spawn({
@@ -1096,6 +1089,12 @@ mod tests {
                 empty_commit.parent_ids,
                 vec![fourth_commit.id.clone()],
                 "the empty commit should be built on the workspace commit it waited for"
+            );
+            let stored_empty = repositories::commits::get_by_id(&repo, &empty_commit.id)?
+                .expect("the empty commit should be stored under the id it returned");
+            assert!(
+                misaddressed_commit(&stored_empty)?.is_none(),
+                "the empty commit's id should be the hash of what it stores"
             );
             assert!(
                 matches!(push, Err(OxenError::BranchHeadMismatch { .. })),
