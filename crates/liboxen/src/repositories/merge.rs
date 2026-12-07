@@ -76,8 +76,6 @@ pub use crate::core::v_latest::merge::merge_commit_into_base;
 /// unstages everything.
 pub use crate::core::v_latest::merge::abort_merge;
 
-pub use crate::core::v_latest::merge::merge_commit_into_base_on_branch;
-
 pub use crate::core::v_latest::merge::has_file;
 
 pub use crate::core::v_latest::merge::remove_conflict_path;
@@ -1354,77 +1352,6 @@ mod tests {
         Ok(())
     }
 
-    async fn case_merge_commit_into_base_on_branch_ancestor_is_no_op(
-        repo: &LocalRepository,
-    ) -> Result<(), OxenError> {
-        // When the merge commit is an ancestor of the base commit (lca == merge), the merge is a
-        // no-op. The branch ref must NOT advance to a fabricated empty merge commit.
-        let base_branch = repositories::branches::current_branch(repo)?.unwrap();
-
-        // First commit on main becomes the "ancestor" we'll later try to merge into HEAD.
-        let f1 = repo.path.join("f1.txt");
-        util::fs::write_to_path(&f1, "one")?;
-        repositories::add(repo, &f1).await?;
-        let ancestor_commit = repositories::commit(repo, "Add f1")?;
-
-        // Advance main with a second commit so base != merge but lca == merge.
-        let f2 = repo.path.join("f2.txt");
-        util::fs::write_to_path(&f2, "two")?;
-        repositories::add(repo, &f2).await?;
-        let head_commit = repositories::commit(repo, "Add f2")?;
-
-        let base_branch = repositories::branches::get_by_name(repo, &base_branch.name)?;
-        let merge_commit_result = repositories::merge::merge_commit_into_base_on_branch(
-            repo,
-            &ancestor_commit,
-            &head_commit,
-            &base_branch,
-        )
-        .await?;
-
-        // Should return base unchanged, not a new (empty) merge commit.
-        assert_eq!(merge_commit_result.id, head_commit.id);
-        assert_eq!(merge_commit_result.parent_ids, head_commit.parent_ids);
-
-        // Branch ref must still point at the original head commit.
-        let branch_after = repositories::branches::get_by_name(repo, &base_branch.name)?;
-        assert_eq!(branch_after.commit_id, head_commit.id);
-
-        // A merge computed from a commit the branch has since moved off is refused, and leaves the
-        // branch where it is.
-        let stale = repositories::merge::merge_commit_into_base_on_branch(
-            repo,
-            &head_commit,
-            &ancestor_commit,
-            &base_branch,
-        )
-        .await;
-        assert!(
-            matches!(stale, Err(OxenError::BranchHeadMismatch { .. })),
-            "a merge onto a commit the branch moved off should be refused, got {stale:?}"
-        );
-        // So is one that adds nothing to that commit.
-        let stale_no_op = repositories::merge::merge_commit_into_base_on_branch(
-            repo,
-            &ancestor_commit,
-            &ancestor_commit,
-            &base_branch,
-        )
-        .await;
-        assert!(
-            matches!(stale_no_op, Err(OxenError::BranchHeadMismatch { .. })),
-            "a merge that adds nothing to a commit the branch moved off should be refused, got \
-             {stale_no_op:?}"
-        );
-        assert_eq!(
-            repositories::branches::get_by_name(repo, &base_branch.name)?.commit_id,
-            head_commit.id,
-            "the refused merges should leave the branch where it was"
-        );
-
-        Ok(())
-    }
-
     async fn case_merge_commit_into_base_server_safe_ff_does_not_touch_working_dir(
         repo: &LocalRepository,
     ) -> Result<(), OxenError> {
@@ -2163,14 +2090,6 @@ mod tests {
             )
             .await?;
             case_merge_into_base_three_way_delete_in_shared_dir(&repo).await?;
-
-            start_case(
-                &repo,
-                &fixture_entries,
-                "merge-commit-into-base-on-branch-ancestor-is-no-op",
-            )
-            .await?;
-            case_merge_commit_into_base_on_branch_ancestor_is_no_op(&repo).await?;
 
             start_case(
                 &repo,

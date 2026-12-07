@@ -429,58 +429,6 @@ pub async fn merge_commit_into_base(
     merge_commits(repo, &commits, LocalCheckout::Present { is_resume: false }).await
 }
 
-/// Server-side merge: merge a commit into a base commit on a specific branch.
-/// Updates the branch ref on success. Does not modify the working directory or HEAD.
-///
-/// # Errors
-/// - `OxenError::UpstreamMergeConflict` if the branches have conflicting changes.
-/// - `OxenError::BranchHeadMismatch` if `branch` is no longer at `base_commit`, which leaves it
-///   where it is.
-/// - `OxenError::BranchNotFound` if `branch` has been deleted.
-/// - Other `OxenError` variants for internal failures (missing commits, tree corruption, etc.).
-pub async fn merge_commit_into_base_on_branch(
-    repo: &LocalRepository,
-    merge_commit: &Commit,
-    base_commit: &Commit,
-    branch: &Branch,
-) -> Result<Commit, OxenError> {
-    let lca = lowest_common_ancestor_from_commits(repo, base_commit, merge_commit)?
-        .ok_or_else(|| OxenError::basic_str("Cannot merge commits with no common ancestor"))?;
-
-    log::debug!(
-        "merge_commit_into_branch has lca {lca:?} for merge commit {merge_commit:?} and base {base_commit:?}"
-    );
-
-    let merge_commits = MergeCommits {
-        lca: Some(lca),
-        base: base_commit.to_owned(),
-        merge: merge_commit.to_owned(),
-    };
-
-    let commit = if merge_commits.is_already_up_to_date() {
-        // Merge is an ancestor of base (or equal tips) — base already contains everything from
-        // merge. Return base unchanged rather than fabricating an empty merge commit via
-        // `server_three_way_merge`. Mirrors `git merge`'s "Already up to date" outcome.
-        merge_commits.base
-    } else if merge_commits.is_fast_forward_merge() {
-        merge_commits.merge
-    } else {
-        // Attribute the merge commit to the author of the incoming commit (the user who pushed).
-        let author = User {
-            name: merge_commit.author.clone(),
-            email: merge_commit.email.clone(),
-        };
-        server_three_way_merge(repo, &merge_commits, &author).await?
-    };
-
-    // Move the branch only from the commit the merge was computed from, so a write that moved it
-    // since fails this merge rather than being discarded. A merge that adds nothing goes through
-    // the same check, so it never reports success for a head the branch has left.
-    repositories::branches::update_async(repo, &branch.name, &commit.id, Some(&base_commit.id))
-        .await?;
-    Ok(commit)
-}
-
 pub fn has_file(repo: &LocalRepository, path: &Path) -> Result<bool, OxenError> {
     let db_path = db_path(repo);
     log::debug!("Merger::new() DB {db_path:?}");

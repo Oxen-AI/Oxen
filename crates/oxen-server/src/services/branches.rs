@@ -12,10 +12,6 @@ pub fn branches() -> Scope {
             web::get().to(controllers::branches::list_entry_versions),
         )
         .route(
-            "/{branch_name:.*}/merge",
-            web::put().to(controllers::branches::maybe_create_merge),
-        )
-        .route(
             "/{branch_name:.*}",
             web::get().to(controllers::branches::show),
         )

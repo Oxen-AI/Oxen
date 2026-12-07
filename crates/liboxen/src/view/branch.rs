@@ -41,12 +41,6 @@ pub struct BranchUpdate {
     pub expected_commit_id: Option<String>,
 }
 
-#[derive(Deserialize, Serialize, Debug, ToSchema)]
-pub struct BranchRemoteMerge {
-    pub client_commit_id: String,
-    pub server_commit_id: String,
-}
-
 #[derive(Serialize, Deserialize, Debug, ToSchema)]
 pub struct ListBranchesResponse {
     #[serde(flatten)]

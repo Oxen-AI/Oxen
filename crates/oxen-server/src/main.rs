@@ -165,7 +165,6 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::branches::create,
         crate::controllers::branches::delete,
         crate::controllers::branches::update,
-        crate::controllers::branches::maybe_create_merge,
         crate::controllers::branches::list_entry_versions,
         // Commits
         crate::controllers::commits::history,

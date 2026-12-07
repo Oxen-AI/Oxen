@@ -621,8 +621,7 @@ pub enum OxenError {
 
     /// A write that moves a branch only from an `expected` head found it at `actual`. A branch
     /// that no longer exists is `BranchNotFound` instead. oxen-server maps this to HTTP 429 with
-    /// `Retry-After`, except on `PUT branches/{name}` and `PUT branches/{name}/merge`, which
-    /// answer 409.
+    /// `Retry-After`, except on `PUT branches/{name}`, which answers 409.
     #[error("Branch '{branch}' head mismatch: expected {expected}, found {actual}")]
     BranchHeadMismatch {
         branch: String,
