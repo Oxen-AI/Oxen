@@ -7,7 +7,7 @@ pub use crate::core::merge::node_merge_conflict_db_reader::NodeMergeConflictDBRe
 use crate::core::merge::node_merge_conflict_reader::NodeMergeConflictReader;
 use crate::core::merge::{db_path, node_merge_conflict_writer, write_merge_heads};
 use crate::core::refs::with_ref_manager;
-use crate::core::staged::{close_staged_db, remove_from_cache_with_children};
+use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::add;
 use crate::core::v_latest::branches::OnConflict;
 use crate::core::v_latest::commits::{get_commit_or_head, list_between};
@@ -498,17 +498,13 @@ pub async fn abort_merge(repo: &LocalRepository) -> Result<(), OxenError> {
 
     // Unstage everything, as git's `merge --abort` resets its index. A merge whose add stopped
     // part way leaves the files it reached staged, and a later `oxen commit` would take them.
-    let repo_path = repo.path.clone();
+    let staged_repo = repo.clone();
     tasks::spawn_blocking(move || {
-        let staged_dir = util::fs::oxen_hidden_dir(&repo_path).join(constants::STAGED_DIR);
-        close_staged_db(&repo_path)?;
-        let removed = if staged_dir.exists() {
-            util::fs::remove_dir_all(&staged_dir)
-        } else {
-            Ok(())
-        };
-        remove_from_cache_with_children(&repo_path)?;
-        removed
+        let staged_dir = util::fs::oxen_hidden_dir(&staged_repo.path).join(constants::STAGED_DIR);
+        if staged_dir.join("CURRENT").exists() {
+            get_staged_db_manager(&staged_repo)?.clear()?;
+        }
+        Ok::<_, OxenError>(())
     })
     .await??;
 

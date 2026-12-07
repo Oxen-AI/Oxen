@@ -1,16 +1,17 @@
-use rocksdb::{DB, WriteBatch};
+use rocksdb::WriteBatch;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::constants::STAGED_DIR;
-use crate::core::db::{self};
+use crate::core::staged::get_staged_db_manager;
 use crate::error::{OxenError, PathBufError};
 use crate::model::merkle_tree::node::{EMerkleTreeNode, FileNode, MerkleTreeNode};
 use crate::model::{Commit, LocalRepository, MerkleHash, PartialNode};
 use crate::opts::RestoreOpts;
 use crate::repositories;
 use crate::storage::version_store::VersionStore;
+use crate::tasks;
 use crate::util;
 
 #[derive(Debug)]
@@ -22,7 +23,8 @@ pub struct FileToRestore {
 pub async fn restore(repo: &LocalRepository, opts: RestoreOpts) -> Result<(), OxenError> {
     log::debug!("restore::restore: start");
     if opts.staged {
-        return restore_staged(repo, opts);
+        let repo = repo.clone();
+        return tasks::spawn_blocking(move || restore_staged(&repo, opts)).await?;
     }
 
     // Get the version store from the repository
@@ -81,7 +83,9 @@ fn restore_staged(repo: &LocalRepository, opts: RestoreOpts) -> Result<(), OxenE
     log::debug!("restore::restore_staged: start");
     let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
     let repo_path = repo.path.clone();
-    if let Some(db) = open_staged_db(&db_path)? {
+    if db_path.join("CURRENT").exists() {
+        let staged_db_manager = get_staged_db_manager(repo)?;
+        let db = staged_db_manager.lock_for_write();
         for path in &opts.paths {
             let path = util::fs::path_relative_to_dir(path, &repo_path)?;
             let mut batch = WriteBatch::default();
@@ -153,16 +157,6 @@ fn restore_staged(repo: &LocalRepository, opts: RestoreOpts) -> Result<(), OxenE
 
     log::debug!("restore::restore_staged: end");
     Ok(())
-}
-
-fn open_staged_db(db_path: &Path) -> Result<Option<DB>, OxenError> {
-    if db_path.join("CURRENT").exists() {
-        let opts = db::key_val::opts::default();
-        let db = DB::open(&opts, dunce::simplified(db_path))?;
-        Ok(Some(db))
-    } else {
-        Ok(None)
-    }
 }
 
 /// Restore every file in `dir` (recursive). Returns the list of files that failed to

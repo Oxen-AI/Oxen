@@ -39,7 +39,8 @@ static STAGED_DBS: LazyLock<WeakDbCache<RwLock<DB>>> =
 
 /// Closes this repository's staged DB so its directory can be removed, blocking briefly while
 /// other callers drop their handles. Callers that only want the entries gone want
-/// [`StagedDBManager::remove_unchanged`], which keeps the shared handle open.
+/// [`StagedDBManager::clear`] or [`StagedDBManager::remove_unchanged`], which keep the shared
+/// handle open.
 ///
 /// Errors when a handle is still open once the wait runs out, keeping the registry entry so later
 /// callers go on sharing that handle. Leave the directory in place until a later close succeeds.
@@ -70,6 +71,9 @@ pub fn remove_from_cache_with_children(repository_path: impl AsRef<Path>) -> Res
 
 /// The staged entries one read saw, as each key and a hash of the value stored under it.
 pub(crate) struct StagedSnapshot(HashMap<String, u128>);
+
+/// Staged entries grouped under their parent directory.
+type StagedDirEntries = HashMap<PathBuf, Vec<StagedMerkleTreeNode>>;
 
 #[derive(Clone)]
 pub struct StagedDBManager {
@@ -174,6 +178,16 @@ pub(crate) fn existing_staged_db_manager(
         return Ok(None);
     }
     get_staged_db_manager(repository).map(Some)
+}
+
+/// Deletes every key from `first` through `last` in one range deletion, which writes one record
+/// where deleting each key would write one per entry.
+fn delete_keys_through(staged_db: &DB, first: &[u8], last: &[u8]) -> Result<(), OxenError> {
+    let mut batch = WriteBatch::default();
+    batch.delete_range(first, last);
+    batch.delete(last);
+    staged_db.write(batch)?;
+    Ok(())
 }
 
 fn staged_db_open_failed(source: rocksdb::Error) -> OxenError {
@@ -554,6 +568,7 @@ impl StagedDBManager {
     pub(crate) fn remove_unchanged(&self, snapshot: &StagedSnapshot) -> Result<(), OxenError> {
         let db = self.staged_db.write();
         let mut unchanged = Vec::new();
+        let mut all_unchanged = true;
         let mut kept_ancestors = HashSet::new();
         for item in db.iterator(IteratorMode::Start) {
             let (key, value) = item?;
@@ -561,8 +576,16 @@ impl StagedDBManager {
             if snapshot.0.get(key) == Some(&util::hasher::hash_buffer_128bit(&value)) {
                 unchanged.push(key.to_string());
             } else {
+                all_unchanged = false;
                 kept_ancestors.extend(Path::new(key).ancestors().skip(1).map(Path::to_path_buf));
             }
+        }
+        if all_unchanged {
+            // The iterator yields keys in order, so these are the smallest and largest
+            if let (Some(first), Some(last)) = (unchanged.first(), unchanged.last()) {
+                delete_keys_through(&db, first.as_bytes(), last.as_bytes())?;
+            }
+            return Ok(());
         }
         let mut batch = WriteBatch::default();
         for key in unchanged {
@@ -571,6 +594,17 @@ impl StagedDBManager {
             }
         }
         db.write(batch)?;
+        Ok(())
+    }
+
+    /// Delete every staged entry, keeping the db and the shared handle open.
+    pub(crate) fn clear(&self) -> Result<(), OxenError> {
+        let db = self.staged_db.write();
+        let first = db.iterator(IteratorMode::Start).next().transpose()?;
+        let last = db.iterator(IteratorMode::End).next().transpose()?;
+        if let (Some((first, _)), Some((last, _))) = (first, last) {
+            delete_keys_through(&db, &first, &last)?;
+        }
         Ok(())
     }
 
@@ -643,7 +677,6 @@ impl StagedDBManager {
     }
 
     /// Every staged entry at or below `path`, with its path.
-    #[cfg(test)]
     pub(crate) fn read_entries_under(
         &self,
         path: &Path,
@@ -673,19 +706,20 @@ impl StagedDBManager {
         self.read_entries_below_path(start_path.as_ref(), read_progress, |_, _| {})
     }
 
-    /// Read every staged entry, with a [`StagedSnapshot`] taken in the same read. Passing it to
-    /// [`Self::remove_unchanged`] once the entries are committed removes exactly what was read,
-    /// including undecodable entries that could never be committed.
+    /// Read every staged entry, with the number of entries read and a [`StagedSnapshot`] taken in
+    /// the same read. Passing the snapshot to [`Self::remove_unchanged`] once the entries are
+    /// committed removes exactly what was read, including undecodable entries that could never be
+    /// committed.
     pub(crate) fn read_staged_entries_for_commit(
         &self,
         read_progress: &ProgressBar,
-    ) -> Result<(HashMap<PathBuf, Vec<StagedMerkleTreeNode>>, StagedSnapshot), OxenError> {
+    ) -> Result<(StagedDirEntries, usize, StagedSnapshot), OxenError> {
         let mut snapshot = HashMap::new();
-        let (dir_entries, _) =
+        let (dir_entries, total_entries) =
             self.read_entries_below_path(Path::new(""), read_progress, |key, value| {
                 snapshot.insert(key.to_string(), util::hasher::hash_buffer_128bit(value));
             })?;
-        Ok((dir_entries, StagedSnapshot(snapshot)))
+        Ok((dir_entries, total_entries, StagedSnapshot(snapshot)))
     }
 
     /// Read all entries below a path, calling `on_read` with each one's key and stored value.

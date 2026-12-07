@@ -1130,7 +1130,7 @@ mod tests {
                 // A row added while a commit runs leaves the data frame staged once that commit
                 // removes the entries it read.
                 let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-                let (_, snapshot) =
+                let (_, _, snapshot) =
                     staged_db_manager.read_staged_entries_for_commit(&ProgressBar::hidden())?;
                 let second = rows::add(&workspace, &path, dog("dawg2.jpg")).await?;
                 staged_db_manager.remove_unchanged(&snapshot)?;
@@ -1326,7 +1326,7 @@ mod tests {
                     new_name: Some("my col 2".to_string()),
                     new_data_type: None,
                 };
-                let (_, snapshot) = get_staged_db_manager(&workspace.workspace_repo)?
+                let (_, _, snapshot) = get_staged_db_manager(&workspace.workspace_repo)?
                     .read_staged_entries_for_commit(&ProgressBar::hidden())?;
                 let df = columns::update(&workspace, &path, rename).await?;
                 assert!(df.column("my col 2").is_ok());

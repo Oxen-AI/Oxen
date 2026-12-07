@@ -117,8 +117,9 @@ async fn commit_inner(
             let commit_progress_bar = FinishOnDropProgressBar(ProgressBar::new_spinner());
 
             // Read all the staged entries
-            let (dir_entries, staged_snapshot) = get_staged_db_manager(&workspace.workspace_repo)?
-                .read_staged_entries_for_commit(&commit_progress_bar)?;
+            let (dir_entries, _, staged_snapshot) =
+                get_staged_db_manager(&workspace.workspace_repo)?
+                    .read_staged_entries_for_commit(&commit_progress_bar)?;
 
             let conflicts = list_conflicts(&workspace, &dir_entries, &parent)?;
             if !conflicts.is_empty() {
@@ -258,7 +259,7 @@ fn rebase_locked(
     if branch.commit_id == workspace.commit.id {
         return Ok(workspace.clone());
     }
-    let (dir_entries, _) = core::v_latest::status::read_staged_entries_with_staged_db_manager(
+    let (dir_entries, _) = core::v_latest::status::read_staged_entries(
         &workspace.workspace_repo,
         &ProgressBar::hidden(),
     )?;
@@ -297,7 +298,7 @@ pub fn mergeability(
 
     // Read all the staged entries
     let commit_progress_bar = ProgressBar::new_spinner();
-    let (dir_entries, _) = core::v_latest::status::read_staged_entries_with_staged_db_manager(
+    let (dir_entries, _) = core::v_latest::status::read_staged_entries(
         &workspace.workspace_repo,
         &commit_progress_bar,
     )?;

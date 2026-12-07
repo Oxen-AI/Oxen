@@ -1,4 +1,3 @@
-use crate::core::db;
 use crate::error::OxenError;
 use crate::model::LocalRepository;
 use crate::model::MerkleHash;
@@ -23,7 +22,6 @@ use crate::model::merkle_tree::node::EMerkleTreeNode;
 use crate::model::merkle_tree::node::MerkleTreeNode;
 use crate::model::merkle_tree::node::StagedMerkleTreeNode;
 
-use crate::constants::STAGED_DIR;
 use crate::model::Commit;
 use crate::model::StagedEntryStatus;
 
@@ -52,10 +50,6 @@ pub async fn rm(
     repo: &LocalRepository,
     opts: &RmOpts,
 ) -> Result<(), OxenError> {
-    let db_opts = db::key_val::opts::default();
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    let staged_db: DB = DB::open(&db_opts, dunce::simplified(&db_path))?;
-
     let mut targets = paths.clone();
     targets.extend(
         glob_matches
@@ -65,9 +59,21 @@ pub async fn rm(
     );
 
     let start = std::time::Instant::now();
-    let removals = look_up_removals(&targets, paths, glob_matches, repo, opts, &staged_db)?;
-    refuse_lost_changes(repo, &removals.paths(), opts, &staged_db).await?;
-    let total = apply_removals(repo, removals, opts, &staged_db)?;
+    let removals = look_up_removals(
+        &targets,
+        paths,
+        glob_matches,
+        repo,
+        opts,
+        &get_staged_db_manager(repo)?.lock_for_write(),
+    )?;
+    refuse_lost_changes(repo, &removals.paths(), opts).await?;
+    let total = apply_removals(
+        repo,
+        removals,
+        opts,
+        &get_staged_db_manager(repo)?.lock_for_write(),
+    )?;
 
     // Stop the timer, and round the duration to the nearest second
     let duration = Duration::from_millis(start.elapsed().as_millis() as u64);
@@ -122,7 +128,6 @@ pub(crate) fn stage_removal_of_deleted_paths(
     stage_committed_removals(repo, &head_commit, &dir_hashes, committed, true, staged_db)
 }
 
-// We have the inner function here so we can open the staged db once
 fn remove_staged_recursively_inner(
     repo: &LocalRepository,
     paths: &HashSet<PathBuf>,
@@ -242,17 +247,6 @@ fn remove_staged_inner(
     Ok(())
 }
 
-pub fn remove_staged(
-    repo: &LocalRepository,
-    paths: &HashSet<PathBuf>,
-    rm_opts: &RmOpts,
-) -> Result<(), OxenError> {
-    let opts = db::key_val::opts::default();
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    let staged_db: DB = DB::open(&opts, dunce::simplified(&db_path))?;
-    remove_staged_inner(repo, paths, rm_opts, &staged_db)
-}
-
 /// Whether the removal of the committed `node` at `path` is staged: for a directory, the removal of
 /// every file under it.
 fn is_removal_staged(
@@ -283,7 +277,6 @@ async fn refuse_lost_changes(
     repo: &LocalRepository,
     paths: &HashSet<PathBuf>,
     opts: &RmOpts,
-    staged_db: &DB,
 ) -> Result<(), OxenError> {
     if opts.force {
         return Ok(());
@@ -296,7 +289,8 @@ async fn refuse_lost_changes(
     }
     for path in paths {
         let relative_path = util::fs::path_relative_to_dir(path, &repo.path)?;
-        for (entry_path, entry) in staged_entries_under(&relative_path, staged_db)? {
+        let entries = get_staged_db_manager(repo)?.read_entries_under(&relative_path)?;
+        for (entry_path, entry) in entries {
             let added_or_edited = matches!(
                 entry.status,
                 StagedEntryStatus::Added | StagedEntryStatus::Modified
@@ -373,18 +367,6 @@ fn remove_file_inner(
             Err(OxenError::basic_str(error))
         }
     }
-}
-
-pub fn remove_file(
-    repo: &LocalRepository,
-    path: &Path,
-    file_node: &FileNode,
-) -> Result<CumulativeStats, OxenError> {
-    let opts = db::key_val::opts::default();
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    let staged_db: DB = DB::open(&opts, dunce::simplified(&db_path))?;
-
-    remove_file_inner(repo, path, file_node, &staged_db)
 }
 
 pub fn remove_file_with_db_manager(
@@ -706,8 +688,7 @@ fn stage_committed_removals(
     for (path, node) in committed {
         match &node.node {
             EMerkleTreeNode::Directory(_) => {
-                let removal =
-                    remove_dir_inner(repo, head_commit, &path, Some(dir_hashes), staged_db)?;
+                let removal = remove_dir_inner(repo, head_commit, &path, dir_hashes, staged_db)?;
                 if !keep_working_copy {
                     removal.delete_from_working_copy(repo)?;
                 }
@@ -838,17 +819,21 @@ fn remove_dir_inner(
     repo: &LocalRepository,
     commit: &Commit,
     path: &Path,
-    dir_hashes: Option<&HashMap<PathBuf, MerkleHash>>,
+    dir_hashes: &HashMap<PathBuf, MerkleHash>,
     staged_db: &DB,
 ) -> Result<DirRemoval, OxenError> {
-    let dir_node =
-        match CommitMerkleTree::dir_with_children_recursive(repo, commit, path, dir_hashes)? {
-            Some(node) => node,
-            None => {
-                let error = format!("Error: {path:?} must be committed in order to use `oxen rm`");
-                return Err(OxenError::basic_str(error));
-            }
-        };
+    let dir_node = match CommitMerkleTree::dir_with_children_recursive(
+        repo,
+        commit,
+        path,
+        Some(dir_hashes),
+    )? {
+        Some(node) => node,
+        None => {
+            let error = format!("Error: {path:?} must be committed in order to use `oxen rm`");
+            return Err(OxenError::basic_str(error));
+        }
+    };
 
     // Drop everything staged under the directory, so files added since HEAD unstage
     let unstaged = staged_entries_under(path, staged_db)?;
@@ -864,18 +849,6 @@ fn remove_dir_inner(
         head: dir_node,
         unstaged,
     })
-}
-
-pub fn remove_dir(
-    repo: &LocalRepository,
-    commit: &Commit,
-    path: &Path,
-) -> Result<CumulativeStats, OxenError> {
-    let opts = db::key_val::opts::default();
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    let staged_db: DB = DB::open(&opts, dunce::simplified(&db_path))?;
-
-    Ok(remove_dir_inner(repo, commit, path, None, &staged_db)?.stats)
 }
 
 // Stage dir and all its children for removal
