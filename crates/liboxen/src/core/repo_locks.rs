@@ -471,8 +471,8 @@ pub(crate) async fn with_branch_lock<T: Send + 'static>(
 }
 
 /// [`with_workspace_lock`] for an edit that blocks, which runs on a blocking thread once the lock
-/// is taken, with the workspace loaded on that thread. No thread is held while the edit waits for
-/// the lock.
+/// is taken, with the workspace loaded on that thread. No thread is tied up while the edit waits
+/// for the lock.
 pub(crate) async fn with_workspace_lock_blocking<T>(
     workspace: &Workspace,
     edit: impl FnOnce(&Workspace, &Arc<WorkspaceGuard>) -> Result<T, OxenError> + Send + 'static,
