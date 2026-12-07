@@ -490,8 +490,6 @@ pub async fn list_entry_versions_page_async(
     .await?
 }
 
-pub use crate::core::v_latest::branches::set_working_repo_to_commit;
-
 #[cfg(test)]
 mod tests {
     use reqwest::StatusCode;

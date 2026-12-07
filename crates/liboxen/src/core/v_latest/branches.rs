@@ -331,7 +331,7 @@ pub async fn checkout_commit(
 /// Bring the working tree into line with `to_commit`, optionally using `maybe_from_commit` as a
 /// hint about the current on-disk state to skip unchanged files. `on_conflict` decides whether to
 /// abort or overwrite when the working tree has diverged from both commits (see [`OnConflict`]).
-pub async fn set_working_repo_to_commit(
+async fn set_working_repo_to_commit(
     repo: &LocalRepository,
     to_commit: &Commit,
     maybe_from_commit: &Option<Commit>,

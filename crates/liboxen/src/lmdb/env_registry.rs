@@ -127,11 +127,10 @@ impl LmdbEnvRegistry {
     /// Whether an env for `path` is currently live (held by some external `Arc`). Non-blocking.
     ///
     /// This is the defense-in-depth precondition check for callers that are about to mutate an
-    /// env's directory on disk (delete/rename, or a fork's snapshot destination), where the
-    /// caller's contract is already "this repo is not in use." Under weak retention an idle env
-    /// is already closed, so a `false` here confirms no open mmap blocks the filesystem op; a
-    /// `true` means the precondition is violated and the caller should refuse rather than corrupt
-    /// or race.
+    /// env's directory on disk (delete or rename), where the caller's contract is already "this
+    /// repo is not in use." Under weak retention an idle env is already closed, so a `false` here
+    /// confirms no open mmap blocks the filesystem op; a `true` means the precondition is violated
+    /// and the caller should refuse rather than corrupt or race.
     pub(in crate::lmdb) fn is_live(&self, path: &Path) -> bool {
         self.lookup(path).is_some()
     }

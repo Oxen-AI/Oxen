@@ -56,9 +56,6 @@ pub use info::InfoCmd;
 pub mod init;
 pub use init::InitCmd;
 
-pub mod load;
-pub use load::LoadCmd;
-
 pub mod log;
 pub use log::LogCmd;
 
@@ -94,9 +91,6 @@ pub use remote_mode::RemoteModeCmd;
 
 pub mod rm;
 pub use rm::RmCmd;
-
-pub mod save;
-pub use save::SaveCmd;
 
 pub mod schemas;
 pub use schemas::SchemasCmd;

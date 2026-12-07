@@ -164,7 +164,7 @@ fn main_oxen_command() -> (Command, Runners) {
 }
 
 /// Every command that is used by the `oxen` CLI **MUST** be listed here!
-fn all_commands() -> [Box<dyn cmd::RunCmd>; 39] {
+fn all_commands() -> [Box<dyn cmd::RunCmd>; 37] {
     [
         Box::new(cmd::AddCmd),
         Box::new(cmd::BranchCmd),
@@ -184,7 +184,6 @@ fn all_commands() -> [Box<dyn cmd::RunCmd>; 39] {
         Box::new(cmd::EmbeddingsCmd),
         Box::new(cmd::InfoCmd),
         Box::new(cmd::InitCmd),
-        Box::new(cmd::LoadCmd),
         Box::new(cmd::LogCmd),
         Box::new(cmd::LsCmd),
         Box::new(cmd::MergeCmd),
@@ -199,7 +198,6 @@ fn all_commands() -> [Box<dyn cmd::RunCmd>; 39] {
         Box::new(cmd::RestoreCmd),
         Box::new(cmd::RemoteCmd),
         Box::new(cmd::RmCmd),
-        Box::new(cmd::SaveCmd),
         Box::new(cmd::SchemasCmd),
         Box::new(cmd::StatusCmd),
         Box::new(cmd::TreeCmd),
