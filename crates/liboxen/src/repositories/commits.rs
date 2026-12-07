@@ -8,7 +8,7 @@ use crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path_from_commit_id;
 use crate::core::repo_locks;
 use crate::error::OxenError;
 use crate::model::User;
-use crate::model::{Commit, LocalRepository, MerkleHash};
+use crate::model::{Commit, LocalRepository, MerkleHash, NewCommitBody};
 use crate::opts::PaginateOpts;
 use crate::tasks;
 use crate::view::{PaginatedCommits, PathHistoryPage, StatusMessage};
@@ -120,14 +120,15 @@ pub fn commit_id_exists(
     get_by_id(repo, commit_id.as_ref()).map(|commit| commit.is_some())
 }
 
-/// Create an empty commit off of the head commit of a branch, under the branch's lock
+/// Commit `body` on top of `branch_name`'s head with the head's tree, under the branch's lock. The
+/// commit is stamped now, and its id is the hash of its own parent, fields, and timestamp.
 pub async fn create_empty_commit(
     repo: &LocalRepository,
-    branch_name: String,
-    commit: Commit,
+    branch_name: &str,
+    body: NewCommitBody,
 ) -> Result<Commit, OxenError> {
-    repo_locks::with_branch_lock(repo, &branch_name, move |repo, branch| {
-        core::v_latest::commits::create_empty_commit(repo, branch, &commit)
+    repo_locks::with_branch_lock(repo, branch_name, move |repo, branch| {
+        core::v_latest::commits::create_empty_commit(repo, branch, body)
     })
     .await
 }

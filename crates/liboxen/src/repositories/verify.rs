@@ -364,7 +364,9 @@ async fn check_commits(
 /// A commit's own fields, re-hashed, against the id it is filed under.
 ///
 /// Calls the function the commit writer uses, so the check cannot drift from the rule it enforces.
-fn misaddressed_commit(commit: &Commit) -> Result<Option<MisaddressedCommit>, OxenError> {
+pub(crate) fn misaddressed_commit(
+    commit: &Commit,
+) -> Result<Option<MisaddressedCommit>, OxenError> {
     let computed = compute_commit_id(&NewCommit {
         parent_ids: commit.parent_ids.clone(),
         message: commit.message.clone(),

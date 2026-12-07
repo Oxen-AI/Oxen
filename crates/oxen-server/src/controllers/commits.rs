@@ -5,7 +5,7 @@ use liboxen::constants::HISTORY_DIR;
 
 use liboxen::core::repo_locks;
 use liboxen::error::OxenError;
-use liboxen::model::{Commit, LocalRepository, MerkleHash};
+use liboxen::model::{Commit, LocalRepository, MerkleHash, NewCommitBody};
 use liboxen::opts::PaginateOpts;
 use liboxen::perf_guard;
 use liboxen::repositories;
@@ -13,7 +13,6 @@ use liboxen::util;
 use liboxen::util::fs::AtomicFile;
 use liboxen::util::hasher;
 use liboxen::view::MerkleHashesResponse;
-use liboxen::view::branch::BranchName;
 use liboxen::view::entries::ListCommitEntryResponse;
 use liboxen::view::tree::merkle_hashes::MerkleHashes;
 use liboxen::view::{
@@ -499,30 +498,37 @@ fn compress_commit(repository: &LocalRepository, commit: &Commit) -> Result<Vec<
     Ok(buffer)
 }
 
-/// Upload commit
+/// An empty commit to make, and the branch to make it on.
+#[derive(Deserialize, Debug, ToSchema)]
+pub struct EmptyCommitRequest {
+    #[serde(flatten)]
+    commit: NewCommitBody,
+    branch_name: String,
+}
+
+/// Create an empty commit on a branch
 #[utoipa::path(
     post,
     path = "/api/repos/{namespace}/{repo_name}/commits",
-    description = "Upload a commit to a branch on the server. This creates an empty commit. Its merkle tree nodes are uploaded separately through the tree nodes endpoint.",
+    description = "Create an empty commit on a branch: a commit whose parent is the branch's head and whose tree is the head's. The server sets the commit's parent, timestamp, and id, and returns the commit.",
     tag = "Commits",
     params(
         ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
     ),
     request_body(
-        content = Commit,
-        description = "Commit object and target branch name.",
+        content = EmptyCommitRequest,
+        description = "The commit's message, author, and email, and the target branch name.",
         example = json!({
             "author": "Bessie Oxington",
             "email": "bessie@oxen.ai",
             "message": "Empty commit for testing",
-            "id": "abc1234567890def1234567890fedcba",
             "branch_name": "main"
         }),
     ),
     responses(
         (status = 200, description = "Commit created", body = CommitResponse),
-        (status = 400, description = "Invalid commit data or mismatched remote history"),
+        (status = 400, description = "The body is not JSON with `message`, `author`, `email`, and `branch_name`"),
         (status = 404, description = "Branch not found"),
         (status = 429, description = "Another write moved the branch while the commit was written. Retry after Retry-After"),
     )
@@ -539,26 +545,24 @@ pub async fn create(
     let repository = get_repo_async(app_data, &namespace, &repo_name).await?;
     let _write = repo_locks::begin_write(&repository)?;
 
-    let new_commit: Commit = match serde_json::from_str(&body) {
-        Ok(commit) => commit,
+    let request: EmptyCommitRequest = match serde_json::from_str(&body) {
+        Ok(request) => request,
         Err(_) => {
             log::warn!("commits create got invalid commit data {body}");
-            return Err(OxenHttpError::BadRequest("Invalid commit data".into()));
+            return Err(OxenHttpError::BadRequest(
+                "Invalid commit data: the body needs `message`, `author`, `email`, and \
+                 `branch_name`"
+                    .into(),
+            ));
         }
     };
-    log::debug!("commits create got new commit: {new_commit:?}");
 
-    let bn: BranchName =
-        match serde_json::from_str(&body) {
-            Ok(name) => name,
-            Err(_) => return Err(OxenHttpError::BadRequest(
-                "Must supply `branch_name` in body. Upgrade CLI to greater than v0.6.1 if failing."
-                    .into(),
-            )),
-        };
-
-    // Create Commit from uri params
-    match repositories::commits::create_empty_commit(&repository, bn.branch_name, new_commit).await
+    match repositories::commits::create_empty_commit(
+        &repository,
+        &request.branch_name,
+        request.commit,
+    )
+    .await
     {
         Ok(commit) => Ok(HttpResponse::Ok().json(CommitResponse {
             status: StatusMessage::resource_created(),

@@ -239,7 +239,8 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
             RenameRepoRequest, RepoNew, TransferNamespaceRequest, User,
             // Commit Schemas
             CommitResponse, ListCommitResponse, PaginatedCommits, PathHistoryPage,
-            crate::controllers::commits::CommitHistory, RootCommitResponse,
+            crate::controllers::commits::CommitHistory, crate::controllers::commits::EmptyCommitRequest,
+            RootCommitResponse,
             MerkleHashesResponse, MerkleHashes, ListCommitEntryResponse, Commit,
             CommitStatsResponse, CommitStats, CommitTreeValidationResponse,
             // Workspace Schemas
