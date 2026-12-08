@@ -2219,6 +2219,23 @@ mod tests {
                 rows::add(&staged, &path, row()).await?;
                 repoint_workspace(&staged, &commit.id)?;
                 assert!(!is_queryable_data_frame_indexed(&repo, &path, &commit)?);
+                branches::create(&repo, "frame-removed", &commit.id)?;
+                let remover = workspaces::create(&repo, &commit, "frame-remover", true)?;
+                files::rm(&remover, slice::from_ref(&path)).await?;
+                let removed =
+                    workspaces::commit(&remover, &body("Remove the frame a read-only index holds"), "frame-removed")
+                        .await?;
+                repoint_workspace(&staged, &removed.id)?;
+                assert!(matches!(
+                    index(&repo, &staged, &path).await,
+                    Err(OxenError::PathDoesNotExist(_))
+                ));
+                repoint_workspace(&staged, &commit.id)?;
+                assert!(
+                    workspaces::files::exists(&staged, &path)?,
+                    "a rebuild that fails before it replaces the table keeps the staged entry"
+                );
+                assert!(!is_queryable_data_frame_indexed(&repo, &path, &commit)?);
                 index(&repo, &staged, &path).await?;
                 assert!(is_queryable_data_frame_indexed(&repo, &path, &commit)?);
                 assert!(
