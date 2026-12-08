@@ -1,3 +1,4 @@
+use crate::constants::TABLE_NAME;
 use crate::core::db::data_frames::df_db::{self, with_hardened_query_conn};
 use crate::core::df::{sql, tabular};
 use crate::core::v_latest::workspaces::data_frames::get_queryable_data_frame_workspace_by_hash;
@@ -79,7 +80,7 @@ pub async fn get_slice(
         .await
         {
             Ok(slice) => return Ok(slice),
-            // A frame nobody has indexed yet has no table to query, so it is paged whole.
+            // A frame with no index of this file to query is paged whole.
             Err(OxenError::QueryableWorkspaceNotFound) => {}
             Err(err) => return Err(err),
         }
@@ -134,7 +135,8 @@ pub async fn get_slice(
 }
 
 /// Runs `sql` on a queryable index of the data frame at `path` built from the file whose hash is
-/// `file_hash`, failing with `QueryableWorkspaceNotFound` when no workspace holds one.
+/// `file_hash`, failing with `QueryableWorkspaceNotFound` when no workspace holds one, including
+/// when the index found is dropped or rebuilt before the query reads it.
 async fn handle_sql_querying(
     repo: &LocalRepository,
     file_hash: MerkleHash,
@@ -152,10 +154,20 @@ async fn handle_sql_querying(
         let workspace =
             get_queryable_data_frame_workspace_by_hash(&query_repo, file_hash, &query_path)?;
         let db_path = repositories::workspaces::data_frames::duckdb_path(&workspace, &query_path);
-        // No opts: `collect_with_opts` below paginates this path in polars. Passing
-        // them here would apply the page twice, in SQL and then again on the page.
-        let df = with_hardened_query_conn(&db_path, |conn| sql::query_df(conn, sql, None))?;
-        Ok(df)
+        with_hardened_query_conn(&db_path, |conn| {
+            // The index may have been dropped or rebuilt since the lookup read it, as a rebuild of
+            // a read-only workspace that an older release let stage another file does, so it is
+            // checked again under the lock the query holds.
+            if !df_db::table_is_fully_indexed(conn, TABLE_NAME)?
+                || df_db::index_sources(conn)?.is_some_and(|sources| !sources.contains(&file_hash))
+            {
+                return Ok(None);
+            }
+            // No opts: `collect_with_opts` below paginates this path in polars. Passing
+            // them here would apply the page twice, in SQL and then again on the page.
+            sql::query_df(conn, sql, None).map(Some)
+        })?
+        .ok_or(OxenError::QueryableWorkspaceNotFound)
     })
     .await??;
     log::debug!("handle_sql_querying got df {df:?}");

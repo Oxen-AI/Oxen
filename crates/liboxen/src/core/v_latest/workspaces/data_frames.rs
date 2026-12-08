@@ -279,8 +279,8 @@ pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), Oxen
         let path = path.to_path_buf();
         tasks::spawn_blocking(move || -> Result<_, OxenError> {
             let path = path.as_path();
-            // A read-only workspace's index is of its commit's file, whatever an older release let
-            // it stage at the path.
+            // A read-only workspace's index is of its commit's file. Whatever an older release let
+            // it stage at the path is deleted once the rebuilt table commits, below.
             let file_node = if workspace.is_editable {
                 files::get_file(&workspace, path)?
             } else {
@@ -328,12 +328,12 @@ pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), Oxen
         "core::v_latest::index::workspaces::data_frames::index({path:?}) got version path: {version_path:?}"
     );
 
+    let read_only_staged =
+        (!workspace.is_editable).then(|| (workspace.workspace_repo.clone(), path.to_path_buf()));
     // DuckDB indexing is blocking file IO plus a full parse, so run it off the async runtime per
     // the sync-core / async-edge policy. The DuckDB connection lives entirely inside the closure
     // (it never crosses an `.await`), and `version_file` is held on the async side until the
     // blocking work finishes, so a materialized S3 temp file outlives the read.
-    let read_only_repo = (!workspace.is_editable).then(|| workspace.workspace_repo.clone());
-    let staged_path = path.to_path_buf();
     tasks::spawn_blocking(move || -> Result<(), OxenError> {
         with_df_db_manager(&db_path, |manager| {
             manager.with_conn(|conn| {
@@ -380,10 +380,12 @@ pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), Oxen
                 }
             })
         })?;
-        // What a read-only workspace stages at the path keeps the queryable lookup off its index
-        // until the table rebuilt from the commit's file has replaced the one it staged rows in.
-        if let Some(read_only_repo) = read_only_repo
-            && let Some(staged_db) = existing_staged_db_manager(&read_only_repo)?
+        // Delete a read-only workspace's staged entry at the path (only an older release could
+        // have left one) only after the rebuilt table commits. While it exists,
+        // `find_queryable_workspace` passes over this workspace, so a table holding edited rows is
+        // never served as the commit's file, even when the rebuild fails before replacing it.
+        if let Some((workspace_repo, staged_path)) = read_only_staged
+            && let Some(staged_db) = existing_staged_db_manager(&workspace_repo)?
         {
             staged_db.delete_entry_and_empty_ancestors(&staged_path)?;
         }
