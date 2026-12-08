@@ -13,6 +13,7 @@ use crate::constants::{NODES_DIR, OXEN_HIDDEN_DIR, TREE_DIR};
 use crate::core::db::merkle_node::merkle_node_db::{CHILDREN_FILE, MerkleDbError, NODE_FILE};
 use crate::core::db::merkle_node::{MerkleNodeDB, MerkleNodeStore};
 use crate::core::node_sync_status;
+use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::index::CommitMerkleTree as CommitMerkleTreeLatest;
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::error::OxenError;
@@ -21,8 +22,8 @@ use crate::model::merkle_tree::node::{
     CommitNode, DirNodeWithPath, EMerkleTreeNode, FileNode, FileNodeWithDir, MerkleTreeNode,
 };
 use crate::model::{
-    Commit, EntryDataType, LocalRepository, MerkleHash, MerkleTreeNodeType, PartialNode,
-    TMerkleTreeNode,
+    Commit, EntryDataType, LocalRepository, MerkleHash, MerkleTreeNodeType, ParsedResource,
+    PartialNode, TMerkleTreeNode,
 };
 use crate::tasks;
 use crate::{repositories, util};
@@ -229,6 +230,41 @@ pub async fn get_file_by_path_async(
     let commit = commit.clone();
     let path = path.as_ref().to_path_buf();
     tasks::spawn_blocking(move || get_file_by_path(&repo, &commit, &path)).await?
+}
+
+/// The file at `resource`'s path: the one its workspace stages there, a staged removal included,
+/// else the one its commit has.
+pub async fn get_file_for_resource(
+    repo: &LocalRepository,
+    resource: &ParsedResource,
+) -> Result<FileNode, OxenError> {
+    let (commit, workspace_repo) = match &resource.workspace {
+        Some(workspace) => (
+            workspace.commit.clone(),
+            Some(workspace.workspace_repo.clone()),
+        ),
+        None => (
+            resource
+                .commit
+                .clone()
+                .ok_or_else(|| OxenError::parsed_resource_not_found(resource.clone()))?,
+            None,
+        ),
+    };
+    let (repo, path) = (repo.clone(), resource.path.clone());
+    tasks::spawn_blocking(move || {
+        if let Some(workspace_repo) = &workspace_repo
+            && let Some(staged_node) =
+                get_staged_db_manager(workspace_repo)?.read_from_staged_db(&path)?
+        {
+            return match staged_node.node.node {
+                EMerkleTreeNode::File(file_node) => Ok(file_node),
+                _ => Err(OxenError::NotAFile(path.into())),
+            };
+        }
+        get_file_by_path(&repo, &commit, &path)?.ok_or_else(|| OxenError::path_does_not_exist(path))
+    })
+    .await?
 }
 
 pub fn get_dir_with_children(
