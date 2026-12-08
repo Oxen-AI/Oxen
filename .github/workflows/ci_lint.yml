@@ -114,6 +114,10 @@ jobs:
             exit 1
           fi
 
+      - name: Check bin/test's totals parser
+        if: steps.changes.outputs.code == 'true'
+        run: bin/test-totals-test
+
       # A change to Markdown alone needs only the one hook that checks it.
       - name: Check trailing whitespace
         if: steps.changes.outputs.code != 'true' && github.event_name == 'pull_request'
