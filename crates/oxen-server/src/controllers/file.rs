@@ -16,12 +16,10 @@ use bytes::Bytes;
 use futures_util::TryStreamExt as _;
 use futures_util::future::LocalBoxFuture;
 use liboxen::core::repo_locks;
-use liboxen::core::staged::get_staged_db_manager;
 use liboxen::error::OxenError;
 use liboxen::model::Commit;
 use liboxen::model::commit::NewCommitBody;
 use liboxen::model::file::{FileContents, FileNew, TempFileNew};
-use liboxen::model::merkle_tree::node::EMerkleTreeNode;
 use liboxen::repositories::commits;
 use liboxen::repositories::{self, branches};
 use liboxen::util;
@@ -157,52 +155,24 @@ pub async fn get(
     let app_data = app_data(&req)?;
     let namespace = path_param(&req, "namespace")?.to_string();
     let repo_name = path_param(&req, "repo_name")?.to_string();
-    let repo = get_repo(app_data, &namespace, &repo_name)?;
+    let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
     // This GET writes a resized/thumbnail derived blob on a cache miss (tech-debt ENG-1373); guard
     // the whole handler so a stop-the-world op (migration/prune/fsck) blocks it.
     let _write = repo_locks::begin_write(&repo)?;
     let version_store = repo.version_store();
-    let resource = parse_resource(&req, &repo)?;
-    let workspace = resource.workspace.as_ref();
-    let path = resource.path.clone();
-
-    // Use workspace_repo for staged DB operations, base_repo for commit tree lookups
-    let (staged_repo, base_repo) = match workspace {
-        Some(ws) => (&ws.workspace_repo, &repo),
-        None => (&repo, &repo),
-    };
-
-    let entry = match workspace {
-        Some(ws) => {
-            // Scoped so the staged db handle is released before the awaits below, rather than
-            // held for the length of the response.
-            let staged_node = {
-                let staged_db_manager = get_staged_db_manager(staged_repo)?;
-                staged_db_manager.read_from_staged_db(&path)?
-            };
-            // Try staged DB first
-            if let Some(staged_node) = staged_node {
-                match staged_node.node.node {
-                    EMerkleTreeNode::File(f) => Ok(f),
-                    _ => Err(OxenError::NotAFile(path.clone().into())),
-                }?
-            } else {
-                // Fall back to commit tree using workspace's commit
-                let commit = &ws.commit;
-                repositories::tree::get_file_by_path(base_repo, commit, &path)?
-                    .ok_or_else(|| OxenError::path_does_not_exist(path.clone()))?
-            }
-        }
-        None => {
-            let commit = resource.clone().commit.ok_or(OxenHttpError::NotFound)?;
-            repositories::tree::get_file_by_path(base_repo, &commit, &path)?
-                .ok_or_else(|| OxenError::path_does_not_exist(path.clone()))?
-        }
-    };
+    let resource = parse_resource_async(&req, &repo).await?;
+    let entry = repositories::tree::get_file_for_resource(&repo, &resource).await?;
 
     let tmp_dir = util::fs::oxen_hidden_dir(&repo.path).join("tmp");
-    if let Some(response) =
-        derived_file_response(&req, &version_store, &entry, &path, &query, &tmp_dir).await?
+    if let Some(response) = derived_file_response(
+        &req,
+        &version_store,
+        &entry,
+        &resource.path,
+        &query,
+        &tmp_dir,
+    )
+    .await?
     {
         return Ok(response);
     }
@@ -1078,9 +1048,16 @@ mod tests {
         let edited_file = workspace.workspace_repo.path.join("data/hello.txt");
         util::fs::write_to_path(&edited_file, "Hello again")?;
         repositories::workspaces::files::add(&workspace, &edited_file).await?;
+        repositories::workspaces::files::rm(&workspace, &[PathBuf::from("data/existing.txt")])
+            .await?;
+        let added_file = workspace.workspace_repo.path.join("fresh/added.txt");
+        util::fs::write_to_path(&added_file, "Added")?;
+        repositories::workspaces::files::add(&workspace, &added_file).await?;
         // The workspace's repositories hold LMDB envs open, which the cleanup at the end refuses.
         drop(workspace);
-        let uri = format!("/oxen/{namespace}/{repo_name}/file/edit-hello/data/hello.txt");
+        let workspace_uri =
+            |path: &str| format!("/oxen/{namespace}/{repo_name}/file/edit-hello/{path}");
+        let uri = workspace_uri("data/hello.txt");
         let (get_status, _, get_body) = call_file_route(&sync_dir, Method::GET, &uri, &[]).await;
         let (head_status, head_headers, head_body) =
             call_file_route(&sync_dir, Method::HEAD, &uri, &[]).await;
@@ -1093,6 +1070,22 @@ mod tests {
             "11"
         );
         assert!(head_body.is_empty(), "HEAD streamed {head_body:?}");
+        // A file the workspace leaves alone comes from its commit, a directory it stages is not a
+        // file, and a path in neither is not found.
+        for (path, expected_status, expected_body) in [
+            ("README.md", StatusCode::OK, Some("Initial commit")),
+            // A staged removal is still served, from the node its removal entry holds.
+            ("data/existing.txt", StatusCode::OK, Some("existing")),
+            ("fresh", StatusCode::BAD_REQUEST, None),
+            ("data/missing.txt", StatusCode::NOT_FOUND, None),
+        ] {
+            let (status, _, body) =
+                call_file_route(&sync_dir, Method::GET, &workspace_uri(path), &[]).await;
+            assert_eq!(status, expected_status, "GET {path} through the workspace");
+            if let Some(expected_body) = expected_body {
+                assert_eq!(body, expected_body, "GET {path} through the workspace");
+            }
+        }
 
         // A width or height asks for the image resized, in the format its extension names. The
         // Content-Type describes the resized body, both when the resize is made and when it is

@@ -1,15 +1,12 @@
 use crate::core::db::data_frames::df_db::with_hardened_query_conn;
 use crate::core::df::{sql, tabular};
-use crate::core::staged::get_staged_db_manager;
 use crate::error::OxenError;
 use crate::model::ParsedResource;
 use crate::model::data_frame::{DataFrameSchemaSize, DataFrameSlice, DataFrameSliceSchemas};
-use crate::model::merkle_tree::node::EMerkleTreeNode;
 use crate::model::metadata::generic_metadata::GenericMetadata;
 use crate::model::{Commit, DataFrameSize, EntryDataType, LocalRepository, Schema};
 use crate::opts::DFOpts;
 use crate::repositories;
-use crate::repositories::tree::get_file_by_path;
 use crate::tasks;
 use polars::prelude::IntoLazy as _;
 
@@ -23,8 +20,7 @@ pub async fn get_slice(
     path: &Path,
     opts: &DFOpts,
 ) -> Result<DataFrameSlice, OxenError> {
-    let workspace = resource.workspace.as_ref();
-    let commit = match workspace {
+    let commit = match &resource.workspace {
         Some(ws) => ws.commit.clone(),
         None => resource
             .commit
@@ -32,25 +28,7 @@ pub async fn get_slice(
             .ok_or_else(|| OxenError::basic_str("Commit not found"))?,
     };
 
-    let file_node = {
-        let workspace_repo = workspace.map(|ws| ws.workspace_repo.clone());
-        let (repo, commit, path) = (repo.clone(), commit.clone(), path.to_path_buf());
-        // A workspace's staged file takes the place of the one its commit has.
-        tasks::spawn_blocking(move || {
-            if let Some(workspace_repo) = &workspace_repo
-                && let Some(staged_node) =
-                    get_staged_db_manager(workspace_repo)?.read_from_staged_db(&path)?
-            {
-                return match staged_node.node.node {
-                    EMerkleTreeNode::File(f) => Ok(f),
-                    _ => Err(OxenError::NotAFile(path.into())),
-                };
-            }
-            get_file_by_path(&repo, &commit, &path)?
-                .ok_or_else(|| OxenError::path_does_not_exist(path))
-        })
-        .await??
-    };
+    let file_node = repositories::tree::get_file_for_resource(repo, resource).await?;
 
     log::debug!("get_slice file_node {file_node:?}");
 
