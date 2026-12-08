@@ -30,9 +30,16 @@
 #   ./data/test/oxen-server.log     # oxen-server subprocess stdout+stderr
 #   ./data/test/cargo-test.log      # cargo test's stderr (indicatif progress bars, any
 #                                     tracing that leaks around libtest's per-thread capture)
+#   ./data/test/cargo-test-stdout.log  # cargo test's stdout, also shown on the terminal: libtest's
+#                                     per-test results and `test result:` lines (with color codes
+#                                     when the run was on a terminal)
+#
+# A Rust run whose test binaries report results but in which no test ran (a filter that matches
+# nothing, say) fails, naming the arguments forwarded to libtest.
 #
 # On exit, prints the oxen-server binary the tests ran against and its version (with the commit it
-# was built from, unless that is a clean release tag), then how long each section (setup, build,
+# was built from, unless that is a clean release tag), the passed, failed, and ignored counts summed
+# over every test binary and doctest run (Rust runs only), then how long each section (setup, build,
 # server start, tests, teardown) took.
 
 # Wall-clock time in microseconds. EPOCHREALTIME needs bash 5, and macOS ships bash 3.2.
@@ -73,12 +80,37 @@ format_usec() {
     fi
 }
 
+# Prints "passed failed ignored started reported" for the libtest output in the file named: the
+# counts summed over its `test result:` lines, then how many test binaries and doctest runs started
+# (`running N tests`) and how many reported a `test result:` line. A binary that crashes starts
+# without reporting. Output modes such as --list and --format json print neither line.
+test_totals() {
+    awk '/^running [0-9]+ tests?$/ { r++ }
+    /^test result:/ {
+        n++
+        for (i = 2; i <= NF; i++) {
+            if ($i == "passed;") p += $(i-1)
+            if ($i == "failed;") f += $(i-1)
+            if ($i == "ignored;") g += $(i-1)
+        }
+    } END { print p+0, f+0, g+0, r+0, n+0 }' "$1"
+}
+
 print_summary() {
-    local i
+    local i passed failed ignored started reported
     echo "==> Summary:"
     if [ -n "$SERVER_PID" ]; then
         printf '    %-14s %s\n' "Server binary" "$SERVER_BIN"
         printf '    %-14s %s\n' "Server version" "$SERVER_VERSION"
+    fi
+    if [ -n "$CARGO_TEST_OUT" ] && [ -f "$CARGO_TEST_OUT" ]; then
+        read -r passed failed ignored started reported < <(test_totals "$CARGO_TEST_OUT")
+        if [ "$started" -gt 0 ] || [ "$reported" -gt 0 ]; then
+            printf '    %-14s %s passed, %s failed, %s ignored\n' "Test results" "$passed" "$failed" "$ignored"
+        fi
+        if [ "$started" -gt "$reported" ]; then
+            printf '    %-14s %s\n' "" "$(( started - reported )) of $started test runs ended without a result; see $CARGO_TEST_LOG"
+        fi
     fi
     for i in "${!PHASE_NAMES[@]}"; do
         printf '    %-14s %10s\n' "${PHASE_NAMES[$i]}" "$(format_usec "${PHASE_USECS[$i]}")"
@@ -143,6 +175,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR/.."
 
 SERVER_PID=""
+CARGO_TEST_OUT=""
 RAMDISK_DEV=""
 PYTHON_CONFIG_DIR=""
 CLEANED_UP=false
@@ -374,6 +407,7 @@ else
     # written to the log at all. Tail the log to debug what would have shown on stderr.
     CARGO_TEST_LOG="./data/test/cargo-test.log"
     mkdir -p "$(dirname "$CARGO_TEST_LOG")"
+    FORWARDED_ARGS="$*"
     TARGET_ARGS=""
     if [ "$TIMINGS" = true ]; then
         # --report-time needs RUSTC_BOOTSTRAP; the runner sets it for the test binaries only,
@@ -383,10 +417,27 @@ else
         TARGET_ARGS="--lib --bins --tests"
         set -- "$@" -Z unstable-options --report-time
     fi
+    # stdout also goes through tee to a log the summary sums. libtest colors its results only on a
+    # terminal, so keep the colors when stdout is one, unless the caller chose --color.
+    if [ -t 1 ] && [[ " $* " != *" --color"* ]]; then
+        set -- --color always "$@"
+    fi
+    CARGO_TEST_OUT="./data/test/cargo-test-stdout.log"
     echo "==> Running tests with 'cargo test --workspace --exclude oxen-py --no-fail-fast $FEATURE_ARGS $TARGET_ARGS -- $*' (stderr at ${CARGO_TEST_LOG}) ..."
+    # pipefail (set above) gives the pipeline cargo's exit status rather than tee's.
     # shellcheck disable=SC2086
     cargo test --workspace --exclude oxen-py --no-fail-fast $FEATURE_ARGS $TARGET_ARGS -- "$@" \
-        2>"$CARGO_TEST_LOG"
+        2>"$CARGO_TEST_LOG" | tee "$CARGO_TEST_OUT"
+
+    read -r PASSED FAILED IGNORED _ REPORTED < <(test_totals "$CARGO_TEST_OUT")
+    if [ "$REPORTED" -gt 0 ] && [ $(( PASSED + FAILED )) -eq 0 ]; then
+        if [ "$IGNORED" -gt 0 ]; then
+            echo "ERROR: No tests ran for the arguments forwarded to libtest: '$FORWARDED_ARGS'. Every test they matched is ignored; add --ignored to run those."
+        else
+            echo "ERROR: No tests ran for the arguments forwarded to libtest: '$FORWARDED_ARGS'. Check the test name filter."
+        fi
+        exit 1
+    fi
 fi
 
 # cleanup handled via the trapped cleanup function
