@@ -94,7 +94,7 @@ impl PyRemoteRepo {
                 .await
                 {
                     Ok(remote_repo) => Some(remote_repo),
-                    Err(OxenError::RemoteRepoNotFound(_)) => None,
+                    Err(OxenError::RemoteRepoNotFound { .. }) => None,
                     Err(err) => return Err(err),
                 };
                 let commit_id = match &remote_repo {
@@ -261,7 +261,7 @@ impl PyRemoteRepo {
             .await
             {
                 Ok(_) => Ok(true),
-                Err(OxenError::RemoteRepoNotFound(_)) => Ok(false),
+                Err(OxenError::RemoteRepoNotFound { .. }) => Ok(false),
                 Err(err) => Err(err),
             }
         })?;

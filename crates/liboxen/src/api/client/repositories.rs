@@ -1,11 +1,12 @@
 use crate::api::client;
 use crate::api::requests::{RepoNew, TransferNamespaceRequest};
+use crate::config::AuthConfig;
 use crate::constants::DEFAULT_REMOTE_NAME;
 use crate::error::OxenError;
 use crate::model::{Branch, LocalRepository, Remote, RemoteRepository};
 use crate::view::repository::RepositoryCreationResponse;
 use crate::view::{RepositoryResponse, StatusMessage};
-use crate::{api, repositories};
+use crate::{api, repositories, tasks};
 use serde_json::json;
 use serde_json::value;
 use std::fmt;
@@ -72,7 +73,7 @@ pub async fn get_by_name_host_and_remote(
 pub async fn exists(repo: &RemoteRepository) -> Result<bool, OxenError> {
     match get_by_remote_repo(repo).await {
         Ok(_) => Ok(true),
-        Err(OxenError::RemoteRepoNotFound(_)) => Ok(false),
+        Err(OxenError::RemoteRepoNotFound { .. }) => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -93,7 +94,22 @@ pub async fn get_by_remote(remote: &Remote) -> Result<RemoteRepository, OxenErro
     let res = client.get(&url).send().await?;
     log::debug!("get_by_remote status: {}", res.status());
     if 404 == res.status() {
-        return Err(OxenError::RemoteRepoNotFound(remote.url.as_str().into()));
+        let (_scheme, host) = client::get_scheme_and_host_from_url(&url)?;
+        let lookup_host = host.clone();
+        // A failed lookup (`AuthConfig::new` panics on a malformed file) leaves token presence
+        // unknown: the 404 still stands, without the sign-in hint.
+        let has_token = tasks::spawn_blocking(move || {
+            AuthConfig::get().is_ok_and(|config| config.auth_token_for_host(&lookup_host).is_some())
+        })
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(exception.message = %err, "Could not read the auth config after a 404");
+            true
+        });
+        return Err(OxenError::RemoteRepoNotFound {
+            url: remote.url.as_str().into(),
+            unauthenticated_host: (!has_token).then_some(host),
+        });
     }
 
     let body = client::parse_json_body(&url, res).await?;
@@ -477,8 +493,8 @@ mod tests {
     use std::path::PathBuf;
 
     use super::{
-        create, create_from_local, delete, get_by_remote_repo, get_default_remote, post_clone,
-        post_push, pre_clone, pre_push, transfer_namespace,
+        create, create_from_local, delete, get_by_remote_repo, get_by_url, get_default_remote,
+        post_clone, post_push, pre_clone, pre_push, transfer_namespace,
     };
     use crate::api::client::dir;
     use crate::api::requests::RepoNew;
@@ -594,5 +610,30 @@ mod tests {
             Ok(())
         })
         .await
+    }
+
+    #[tokio::test]
+    async fn test_get_by_url_not_found_names_host_without_auth_token() -> Result<(), OxenError> {
+        // Reads auth tokens from the test fixtures, which configure none for the mock server.
+        test::init_test_env();
+        let mut server = mockito::Server::new_async().await;
+        let lookup = server
+            .mock("GET", mockito::Matcher::Any)
+            .with_status(404)
+            .create_async()
+            .await;
+
+        let result = get_by_url(&format!("{}/ox/private", server.url())).await;
+
+        lookup.assert_async().await;
+        let host = server.host_with_port();
+        assert!(
+            matches!(
+                &result,
+                Err(OxenError::RemoteRepoNotFound { unauthenticated_host: Some(h), .. }) if *h == host
+            ),
+            "expected RemoteRepoNotFound naming {host}, got {result:?}"
+        );
+        Ok(())
     }
 }

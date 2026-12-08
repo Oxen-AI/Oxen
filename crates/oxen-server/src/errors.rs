@@ -793,7 +793,7 @@ impl error::ResponseError for OxenHttpError {
                         });
                         HttpResponse::InternalServerError().json(error_json)
                     }
-                    OxenError::RemoteRepoNotFound(remote) => {
+                    OxenError::RemoteRepoNotFound { url: remote, .. } => {
                         log::debug!("Remote repo not found: {remote}");
                         HttpResponse::NotFound().json(StatusMessageDescription::not_found(format!(
                             "Remote repository not found: {remote}"
