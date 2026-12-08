@@ -1,8 +1,7 @@
 use crate::core;
-use crate::core::staged::get_staged_db_manager;
 use crate::error::OxenError;
 use crate::model::Workspace;
-use crate::model::merkle_tree::node::StagedMerkleTreeNode;
+use crate::model::merkle_tree::node::FileNode;
 use crate::tasks;
 
 use std::path::{Path, PathBuf};
@@ -15,14 +14,11 @@ pub use crate::core::v_latest::workspaces::files::rm;
 
 pub use crate::core::v_latest::workspaces::files::{unstage, unstage_many};
 
-/// What `workspace` stages at `path`, or `None` when it stages nothing there. A path staged for
-/// removal returns its entry, with the node it removes.
-pub async fn get_staged(
-    workspace: &Workspace,
-    path: &Path,
-) -> Result<Option<StagedMerkleTreeNode>, OxenError> {
-    let (repo, path) = (workspace.workspace_repo.clone(), path.to_path_buf());
-    tasks::spawn_blocking(move || get_staged_db_manager(&repo)?.read_from_staged_db(&path)).await?
+/// [`core::v_latest::workspaces::files::get_file`], off the async worker.
+pub async fn get_file(workspace: &Workspace, path: &Path) -> Result<Option<FileNode>, OxenError> {
+    let (workspace, path) = (workspace.clone(), path.to_path_buf());
+    tasks::spawn_blocking(move || core::v_latest::workspaces::files::get_file(&workspace, &path))
+        .await?
 }
 
 pub async fn import(

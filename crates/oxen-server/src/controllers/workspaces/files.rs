@@ -11,7 +11,6 @@ use liboxen::core::v_latest::workspaces::files::{
     CommittedFiles, InspectedVersionFile, VersionFileToStage, add_version_files,
 };
 use liboxen::error::OxenError;
-use liboxen::model::merkle_tree::node::EMerkleTreeNode;
 use liboxen::model::{MerkleHash, Workspace};
 use liboxen::repositories;
 use liboxen::repositories::workspaces::files::{Copied, IfExists};
@@ -81,7 +80,7 @@ pub struct FileUpload {
                 ("Content-Range" = String, description = "The file's size, as in `bytes */4096`")
             )
         ),
-        (status = 404, description = "Workspace or File not found"),
+        (status = 404, description = "Workspace or file not found, or the file is staged for removal"),
         (status = 400, description = "Invalid parameters"),
         (status = 415, description = "The file's image format is not supported for resizing")
     )
@@ -107,23 +106,9 @@ pub async fn get(
     log::debug!("got workspace file path {:?}", path_str);
     let path = Path::new(path_str);
 
-    // First, look for the file in the workspace staged_db.
-    let file_node = match repositories::workspaces::files::get_staged(&workspace, path).await? {
-        Some(staged_node) => {
-            let EMerkleTreeNode::File(file_node) = staged_node.node.node else {
-                return Err(OxenError::NotAFile(path.into()).into());
-            };
-            file_node
-        }
-        // If the file isn't in the workspace staged_db, look for it in the base repo
-        None => repositories::tree::get_file_by_path_async(
-            &workspace.base_repo,
-            &workspace.commit,
-            path,
-        )
+    let file_node = repositories::workspaces::files::get_file(&workspace, path)
         .await?
-        .ok_or_else(|| OxenError::resource_not_found(path_str))?,
-    };
+        .ok_or_else(|| OxenError::resource_not_found(path_str))?;
 
     let tmp_dir = workspace.dir();
     if let Some(response) =

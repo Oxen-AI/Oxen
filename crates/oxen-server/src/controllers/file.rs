@@ -144,7 +144,7 @@ impl<'t> FieldReader<'t> for MultipartTempFileNew {
             )
         ),
         (status = 400, description = "Width or height out of range"),
-        (status = 404, description = "File not found"),
+        (status = 404, description = "File not found, or staged for removal in the workspace"),
         (status = 415, description = "The file's image format is not supported for resizing")
     )
 )]
@@ -161,7 +161,19 @@ pub async fn get(
     let _write = repo_locks::begin_write(&repo)?;
     let version_store = repo.version_store();
     let resource = parse_resource_async(&req, &repo).await?;
-    let entry = repositories::tree::get_file_for_resource(&repo, &resource).await?;
+    let entry = match &resource.workspace {
+        Some(workspace) => {
+            repositories::workspaces::files::get_file(workspace, &resource.path).await?
+        }
+        None => {
+            let commit = resource
+                .commit
+                .as_ref()
+                .ok_or_else(|| OxenError::parsed_resource_not_found(resource.clone()))?;
+            repositories::tree::get_file_by_path_async(&repo, commit, &resource.path).await?
+        }
+    }
+    .ok_or_else(|| OxenError::path_does_not_exist(&resource.path))?;
 
     let tmp_dir = util::fs::oxen_hidden_dir(&repo.path).join("tmp");
     if let Some(response) = derived_file_response(
@@ -688,6 +700,7 @@ mod tests {
     use actix_web::{App, body, web};
     use liboxen::view::{CommitResponse, StatusMessageDescription};
 
+    use liboxen::constants::STAGED_DIR;
     use liboxen::error::OxenError;
     use liboxen::repositories;
     use liboxen::util;
@@ -1071,11 +1084,10 @@ mod tests {
         );
         assert!(head_body.is_empty(), "HEAD streamed {head_body:?}");
         // A file the workspace leaves alone comes from its commit, a directory it stages is not a
-        // file, and a path in neither is not found.
+        // file, and a path it stages for removal, or that neither has, is not found.
         for (path, expected_status, expected_body) in [
             ("README.md", StatusCode::OK, Some("Initial commit")),
-            // A staged removal is still served, from the node its removal entry holds.
-            ("data/existing.txt", StatusCode::OK, Some("existing")),
+            ("data/existing.txt", StatusCode::NOT_FOUND, None),
             ("fresh", StatusCode::BAD_REQUEST, None),
             ("data/missing.txt", StatusCode::NOT_FOUND, None),
         ] {
@@ -1086,6 +1098,58 @@ mod tests {
                 assert_eq!(body, expected_body, "GET {path} through the workspace");
             }
         }
+        // After an edit and then a move, the old path is gone and the new one serves the edit.
+        let workspace = repositories::workspaces::get(&repo, "edit-hello")?
+            .expect("the workspace made above should still exist");
+        repositories::workspaces::files::mv(
+            &workspace,
+            Path::new("data/hello.txt"),
+            Path::new("data/moved.txt"),
+        )
+        .await?;
+        // As above, the workspace's LMDB envs would block the cleanup.
+        drop(workspace);
+        let (status, _, _) = call_file_route(
+            &sync_dir,
+            Method::GET,
+            &workspace_uri("data/hello.txt"),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "the edited file moved away");
+        let (status, _, body) = call_file_route(
+            &sync_dir,
+            Method::GET,
+            &workspace_uri("data/moved.txt"),
+            &[],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "the edited file at its new path");
+        assert_eq!(body, "Hello again", "the edited file at its new path");
+
+        // A workspace that has staged nothing serves its commit's files without creating a staged
+        // db to read.
+        let untouched = repositories::workspaces::create(&repo, &commit, "untouched", true)?;
+        let staged_db_dir =
+            util::fs::oxen_hidden_dir(&untouched.workspace_repo.path).join(STAGED_DIR);
+        // As above, the workspace's LMDB envs would block the cleanup.
+        drop(untouched);
+        assert!(
+            !staged_db_dir.exists(),
+            "creating a workspace made {staged_db_dir:?}"
+        );
+        let uri = format!("/oxen/{namespace}/{repo_name}/file/untouched/README.md");
+        let (status, _, body) = call_file_route(&sync_dir, Method::GET, &uri, &[]).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "GET through a workspace that staged nothing"
+        );
+        assert_eq!(
+            body, "Initial commit",
+            "GET through a workspace that staged nothing"
+        );
+        assert!(!staged_db_dir.exists(), "the GET created {staged_db_dir:?}");
 
         // A width or height asks for the image resized, in the format its extension names. The
         // Content-Type describes the resized body, both when the resize is made and when it is

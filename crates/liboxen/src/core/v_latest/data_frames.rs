@@ -28,7 +28,11 @@ pub async fn get_slice(
             .ok_or_else(|| OxenError::basic_str("Commit not found"))?,
     };
 
-    let file_node = repositories::tree::get_file_for_resource(repo, resource).await?;
+    let file_node = match &resource.workspace {
+        Some(workspace) => repositories::workspaces::files::get_file(workspace, path).await?,
+        None => repositories::tree::get_file_by_path_async(repo, &commit, path).await?,
+    }
+    .ok_or_else(|| OxenError::path_does_not_exist(path))?;
 
     log::debug!("get_slice file_node {file_node:?}");
 
