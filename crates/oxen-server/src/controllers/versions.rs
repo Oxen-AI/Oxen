@@ -420,7 +420,8 @@ const ZIP_DEFLATE_STEP: usize = 64 * 1024;
 /// bytes arrive.
 struct ZipArchive {
     zip: ZipWriter<StreamWriter<ZipOutput>>,
-    /// Bytes `zip` has written that have not yet been sent to `out`.
+    /// Bytes `zip` has written that have not yet been sent to `out`, empty whenever `append`
+    /// succeeds.
     output: ZipOutput,
     out: DuplexStream,
 }
@@ -461,16 +462,17 @@ impl ArchiveWriter for ZipArchive {
             .map_err(io::Error::from)?;
         let mut reader = fetched.into_reader();
         loop {
+            // Send what `zip` has written, the entry's header on the first pass, so an empty
+            // file's header goes out too, and then deflate at most a step and yield, so neither
+            // `output` nor one stretch of deflating on this worker grows with the file.
+            self.out.write_all(&self.output.take()).await?;
             let bytes = reader.fill_buf().await?;
             if bytes.is_empty() {
                 break;
             }
-            // Deflate at most a step before sending what it produced and yielding, so neither
-            // `output` nor one stretch of deflating on this worker grows with the file.
             let step = bytes.len().min(ZIP_DEFLATE_STEP);
             self.zip.write_all(&bytes[..step])?;
             reader.consume(step);
-            self.out.write_all(&self.output.take()).await?;
             yield_now().await;
         }
         Ok(())
@@ -810,6 +812,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[actix_web::test]
+    async fn test_an_empty_files_zip_header_reaches_the_response_without_waiting() {
+        use super::{ArchiveWriter, FetchedVersion, ZipArchive};
+        use futures_util::FutureExt;
+        use tokio::io::{AsyncReadExt, duplex};
+
+        let (writer, mut reader) = duplex(64 * 1024);
+        let mut zip = ZipArchive::new(writer);
+        let empty = FileWithHash {
+            path: PathBuf::from("empty.txt"),
+            hash: String::new(),
+        };
+        zip.append(&empty, FetchedVersion::Read(Bytes::new()))
+            .await
+            .expect("append the empty file");
+
+        // Nothing follows the empty file, so all the response can read is that file's header.
+        let mut sent = vec![0; 1024];
+        let read = reader
+            .read(&mut sent)
+            .now_or_never()
+            .expect("the empty file's header is sent before another file or the archive's end")
+            .expect("read the header");
+        assert!(
+            sent[..read].starts_with(b"PK\x03\x04"),
+            "what is sent starts with a local file header"
+        );
+        assert!(
+            zip.output.take().is_empty(),
+            "append leaves nothing of the zip unsent"
+        );
     }
 
     #[actix_web::test]
