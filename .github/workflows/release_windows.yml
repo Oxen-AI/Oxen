@@ -87,7 +87,7 @@ jobs:
       DEPTREE_BUCKET: oxen-release-build-cache
       # Generation prefix. Bump it when the archive's layout or the prune's rules change: the
       # fallback restore only ever lists trees under the current prefix, so a bump starts clean.
-      DEPTREE_PREFIX: deptree/v5
+      DEPTREE_PREFIX: deptree/v6
 
     steps:
       - name: Checkout
@@ -193,11 +193,11 @@ jobs:
       - name: Build oxen binaries
         run: |
           refreshenv
-          # Stamps the start of this run's compilation; the save step keeps every artifact newer
-          # than it, including whatever the wheel build compiles.
+          # Stamps the start of this run's compilation. The wheel step keeps only the PyO3 config
+          # files written after it, and the prune step every unit cargo compiles after it.
           New-Item C:\deptree-build-start -ItemType File -Force | Out-Null
           # oxen-server is not supported on Windows; build the CLI only. The JSON stream names every
-          # live unit's artifacts, fresh ones included, for the save step's prune.
+          # live unit's artifacts, fresh ones included, for the prune step.
           # Windows sporadically denies a write to a freshly created build artifact.
           $attempts = 3
           for ($attempt = 1; $attempt -le $attempts; $attempt++) {
@@ -266,7 +266,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Host "::warning::DEPTREE could not enumerate the wheel graph" }
           exit 0
 
-      - name: Prune dead build artifacts
+      - name: Prune dead compiled units
         # Runs before the artifacts are zipped, so the freed space is available to them, and
         # separately from the save so that one failing cannot take the other down with it.
         if: success()
@@ -274,44 +274,65 @@ jobs:
         run: |
           # Only a fallback restore re-archives the tree, so only it needs pruning.
           if ($env:DEPTREE_EXACT_HIT -eq "1") { Write-Host "DEPTREE exact hit, cache is current"; exit 0 }
-          refreshenv
-          # An artifact is live if this build still references it or this run compiled it; the rest
-          # are orphans earlier releases left behind. Over-pruning only costs a recompile.
-          $target = "${{ github.workspace }}\target\release"
-          $unitHash = [regex]::new('-([0-9a-f]{16})(?![0-9a-f])', 'Compiled')
+          # Cargo keeps each compiled unit, with its fingerprint and outputs, in a directory of its
+          # own, target\release\build\<crate>\<hash>. A unit is live if this build's cargo
+          # messages name a path inside it, or cargo compiled it during this run (a workspace binary
+          # or cdylib is reported only under its final, unhashed output). The rest are units earlier
+          # releases left behind. Over-pruning only costs a recompile.
+          $unitDir = [regex]::new(
+            '[\\/]build[\\/][^\\/]+[\\/]([0-9a-f]{16})(?=[\\/]|$)', 'Compiled')
           $live = [System.Collections.Generic.HashSet[string]]::new()
           foreach ($line in Get-Content C:\deptree-live.json -ErrorAction SilentlyContinue) {
             try { $msg = ConvertFrom-Json $line } catch { continue }
-            # filenames covers compiled units and build-script executables; out_dir covers each
-            # build script's output directory, which is named by a hash of its own and reported
-            # even when fresh.
+            # filenames covers compiled units and build-script executables, and out_dir each build
+            # script run, which is a unit of its own and reported even when fresh.
             foreach ($p in @($msg.filenames) + @($msg.out_dir)) {
               if (-not $p) { continue }
-              foreach ($m in $unitHash.Matches($p)) { $live.Add($m.Groups[1].Value) | Out-Null }
+              $m = $unitDir.Match($p)
+              if ($m.Success) { $live.Add($m.Groups[1].Value) | Out-Null }
             }
           }
-          # Only deps is pruned; .fingerprint and build/ entries stay.
-          $deps = @(Get-ChildItem "$target\deps" -File -ErrorAction SilentlyContinue)
-          $before = [math]::Round(($deps | Measure-Object -Sum Length).Sum / 1GB, 2)
           if ($live.Count -eq 0) {
-            Write-Host "::warning::DEPTREE has no live artifact list, archiving $before GiB unpruned"
-          } else {
-            $stamp = (Get-Item C:\deptree-build-start).LastWriteTime
-            $dead = foreach ($f in $deps) {
-              if ($f.LastWriteTime -ge $stamp) { continue }
-              # Names carrying no unit hash are not generational. The workspace's own bin and cdylib
-              # intermediates are reported under their unhashed final output, so they read as dead
-              # and get dropped; a version bump recompiles those crates every release anyway.
-              $hashes = $unitHash.Matches($f.Name)
-              if ($hashes.Count -eq 0) { continue }
-              $isLive = $false
-              foreach ($m in $hashes) { if ($live.Contains($m.Groups[1].Value)) { $isLive = $true; break } }
-              if (-not $isLive) { $f }
+            Write-Host "::warning::DEPTREE has no live unit list, archiving the tree unpruned"
+            exit 0
+          }
+          $stamp = (Get-Item C:\deptree-build-start).LastWriteTime
+          $units = @(Get-ChildItem "${{ github.workspace }}\target\release\build\*\*" -Directory `
+            -ErrorAction SilentlyContinue)
+          # A unit cargo reported with no directory here means cargo's layout has moved again, and
+          # this prune would delete live units.
+          $onDisk = [System.Collections.Generic.HashSet[string]]::new([string[]]@($units.Name))
+          $missing = @($live | Where-Object { -not $onDisk.Contains($_) })
+          if ($missing.Count -gt 0) {
+            Write-Host ("::warning::DEPTREE found no directory for $($missing.Count) of the " +
+              "$($live.Count) units cargo reported, archiving the tree unpruned")
+            exit 0
+          }
+          # Cargo rewrites a unit's invoked.timestamp (in fingerprint, or in run for a build script
+          # run) each time it compiles the unit, while the unit's directory keeps the time it was
+          # created, so a restored unit that cargo recompiled here still counts as compiled.
+          $restored = @($units.Where({ $_.CreationTime -lt $stamp }))
+          $dead = @($restored | Where-Object {
+            if ($live.Contains($_.Name)) { return $false }
+            $compiled = foreach ($f in 'fingerprint', 'run') {
+              [System.IO.File]::GetLastWriteTime(
+                [System.IO.Path]::Combine($_.FullName, $f, 'invoked.timestamp'))
             }
-            $dead | Remove-Item -Force -ErrorAction SilentlyContinue
-            # Measured after the fact, since a locked file fails to delete silently.
-            $after = [math]::Round((Get-ChildItem "$target\deps" -File -ErrorAction SilentlyContinue | Measure-Object -Sum Length).Sum / 1GB, 2)
-            Write-Host "DEPTREE pruned $($dead.Count) dead artifacts; deps $before -> $after GiB"
+            -not ($compiled | Where-Object { $_ -ge $stamp })
+          })
+          $dead | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          # Checked after the fact, since a locked file fails to delete silently.
+          $failed = @($dead | Where-Object { Test-Path -LiteralPath $_.FullName })
+          Write-Host "DEPTREE pruned $($dead.Count - $failed.Count) of $($units.Count) units"
+          if ($failed.Count -gt 0) {
+            Write-Host "::warning::DEPTREE could not delete $($failed.Count) dead units"
+          }
+          # Every release bumps the workspace's version, which leaves the previous release's
+          # workspace units in a restored tree dead, so a restored tree with nothing to prune means
+          # the liveness test has stopped working.
+          if ($restored.Count -gt 0 -and $dead.Count -eq 0) {
+            Write-Host ("::warning::DEPTREE pruned none of $($restored.Count) restored units, so " +
+              "the prune may no longer match cargo's output")
           }
 
       - name: Create zip with oxen binary
@@ -358,7 +379,8 @@ jobs:
             exit 0
           }
           $rel = "${{ github.workspace }}\target".Substring(3) -replace '\\','/'
-          $list = @("$rel/release/.fingerprint", "$rel/release/deps", "$rel/release/build")
+          # Cargo keeps every compiled unit, fingerprint included, under release/build.
+          $list = @("$rel/release/build")
           # target/maturin holds the PyO3 config file maturin writes for the wheel build. Restored
           # with its mtime, maturin finds the content unchanged and leaves it alone, while a fresh
           # copy is newer than pyo3-ffi's last build script run and recompiles the wheel graph. The
