@@ -455,8 +455,10 @@ fn file_node_to_metadata_entry(
     let _perf_indexed = crate::perf_guard!("core::entries::check_if_indexed");
     let is_indexed = if *data_type == EntryDataType::Tabular {
         Some(
-            core::v_latest::workspaces::data_frames::is_queryable_data_frame_indexed_from_file_node(
-                repo, file_node, &file_path,
+            core::v_latest::workspaces::data_frames::is_queryable_data_frame_indexed_by_hash(
+                repo,
+                *file_node.hash(),
+                &file_path,
             )?,
         )
     } else {

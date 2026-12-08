@@ -255,7 +255,7 @@ mod tests {
             let other = Path::new("other.txt");
 
             // exists() is false for a path the workspace has not staged, and true once it has.
-            let workspace = repositories::workspaces::create(&repo, &commit, "exists", false)?;
+            let workspace = repositories::workspaces::create(&repo, &commit, "exists", true)?;
             let nonexistent = Path::new("does_not_exist.txt");
             assert!(
                 !workspaces::files::exists(&workspace, other)?,

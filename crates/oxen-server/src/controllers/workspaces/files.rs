@@ -618,7 +618,7 @@ mod tests {
         let commit = repositories::commit(&repo, "First commit")?;
 
         let workspace_id = uuid::Uuid::new_v4().to_string();
-        repositories::workspaces::create(&repo, &commit, &workspace_id, false)?;
+        repositories::workspaces::create(&repo, &commit, &workspace_id, true)?;
 
         let files_route = "/oxen/{namespace}/{repo_name}/workspaces/{workspace_id}/files/{path:.*}";
         let app = actix_web::test::init_service(
