@@ -8,7 +8,7 @@ use crate::constants::STAGED_DIR;
 use crate::core;
 use crate::core::db::data_frames::df_db::{self, with_df_db_manager};
 use crate::core::refs::with_ref_manager;
-use crate::core::repo_locks::{self, BranchGuard, WorkspaceGuard};
+use crate::core::repo_locks::{self, KeyedLockGuard, WorkspaceGuard};
 use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::core::v_latest::workspaces;
@@ -36,7 +36,7 @@ use indicatif::ProgressBar;
 /// The workspace and branch locks one commit holds until it has landed or failed.
 struct CommitGuard {
     workspace: WorkspaceGuard,
-    _branch: BranchGuard,
+    _branch: KeyedLockGuard,
 }
 
 /// Commit what `workspace` stages onto `branch_name`, refusing with `BranchNotFound` when no such

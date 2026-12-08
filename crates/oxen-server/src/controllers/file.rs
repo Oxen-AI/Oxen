@@ -224,13 +224,10 @@ pub async fn put(
     let repo = get_repo(app_data, &namespace, &repo_name)?;
     let _write = repo_locks::begin_write(&repo)?;
 
-    // If there's no head commit, handle initial upload. Uploads that find the repository empty
-    // take turns, so the ones after the first find its commit and take the path below.
-    if repositories::commits::head_commit_maybe(&repo)?.is_none() {
-        let _first_commit = repo_locks::lock_first_commit(&repo).await;
-        if repositories::commits::head_commit_maybe(&repo)?.is_none() {
-            return handle_initial_put_empty_repo(&req, form, &repo).await;
-        }
+    // Uploads that find the repository with no commit take turns making its first commit, and
+    // each after the first finds that commit and takes the path below.
+    if let Some(_first_commit) = repo_locks::lock_if_no_commit(&repo).await? {
+        return handle_initial_put_empty_repo(&req, form, &repo).await;
     }
 
     let user = create_user_from_options(form.name(), form.email())?;
@@ -1549,7 +1546,7 @@ mod tests {
 
         // Two first uploads to an empty repo at once both land on the branch, each with the commit
         // message it was sent with.
-        let branch = "first-upload-branch";
+        let branch_name = "first-upload-branch";
         let uploads = [
             ("hero.md", "# Hero Content", "first upload message"),
             ("notes.md", "# Notes", "second upload message"),
@@ -1559,7 +1556,7 @@ mod tests {
             util::fs::write_to_path(&upload_file, contents)?;
             Ok::<_, OxenError>(put_request(
                 &sync_dir,
-                &format!("/oxen/{namespace}/{repo_name}/file/{branch}/{name}"),
+                &format!("/oxen/{namespace}/{repo_name}/file/{branch_name}/{name}"),
                 &upload_file,
                 &["file"],
                 "text/markdown",
@@ -1582,7 +1579,7 @@ mod tests {
             let put_resp: CommitResponse = serde_json::from_slice(&put_body)?;
             assert_eq!(put_resp.commit.message, *message);
         }
-        let branch = repositories::branches::get_by_name(&repo, branch)?;
+        let branch = repositories::branches::get_by_name(&repo, branch_name)?;
         let commit = repositories::commits::get_by_id(&repo, &branch.commit_id)?
             .expect("the branch points at a commit");
         for (name, _, _) in uploads {

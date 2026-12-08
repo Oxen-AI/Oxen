@@ -93,6 +93,13 @@
 //! the branch under it, and fails if the branch is no longer where it was built. Writes to different
 //! branches never wait on each other. A workspace commit takes its workspace's lock before the
 //! branch lock, and nothing takes a workspace lock while it holds a branch lock.
+//!
+//! # First-commit lock
+//!
+//! Every server write that makes a repository's first commit holds that repository's first-commit
+//! lock, from [`lock_if_no_commit`], from its check that the repository has no commit through the
+//! commit, so two such writes take turns and the later one finds the commit. It is taken while a
+//! [`WriteInFlight`] is held, and never together with a branch or workspace lock.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -437,18 +444,20 @@ impl Drop for RemoveIfUnused {
     }
 }
 
-/// Wait for `key`'s lock and take it, without holding a thread while it waits. Dropping the
-/// future before it resolves leaves the lock to the next waiter.
-async fn lock_key(key: LockKey) -> (OwnedMutexGuard<()>, RemoveIfUnused) {
+/// Wait for `key`'s lock and take it.
+async fn lock_key(key: LockKey) -> KeyedLockGuard {
     // Declared before the wait, so a canceled wait releases the mutex before the entry is checked.
     let entry = RemoveIfUnused(key.clone());
     let lock = Arc::clone(KEYED_LOCKS.lock().entry(key).or_default());
-    (lock.lock_owned().await, entry)
+    KeyedLockGuard {
+        _lock: lock.lock_owned().await,
+        _entry: entry,
+    }
 }
 
-/// One branch's lock, which this keeps until it drops.
-#[must_use = "the branch lock is released the moment this drops"]
-pub(crate) struct BranchGuard {
+/// One of the keyed locks, which this keeps until it drops.
+#[must_use = "the lock is released the moment this drops"]
+pub struct KeyedLockGuard {
     // Dropped first, so the entry is checked once the lock is released.
     _lock: OwnedMutexGuard<()>,
     _entry: RemoveIfUnused,
@@ -456,32 +465,32 @@ pub(crate) struct BranchGuard {
 
 /// Wait for `branch`'s lock in `repo` and take it, without holding a thread while it waits.
 /// Dropping the future before it resolves leaves the lock to the next waiter.
-pub(crate) async fn lock_branch(repo: &LocalRepository, branch: &str) -> BranchGuard {
-    let (lock, entry) = lock_key(LockKey::Branch(repo.path.clone(), branch.to_string())).await;
-    BranchGuard {
-        _lock: lock,
-        _entry: entry,
-    }
-}
-
-/// A repository's first-commit lock, which this keeps until it drops.
-#[must_use = "the first-commit lock is released the moment this drops"]
-pub struct FirstCommitGuard {
-    // Dropped first, so the entry is checked once the lock is released.
-    _lock: OwnedMutexGuard<()>,
-    _entry: RemoveIfUnused,
+pub(crate) async fn lock_branch(repo: &LocalRepository, branch: &str) -> KeyedLockGuard {
+    lock_key(LockKey::Branch(repo.path.clone(), branch.to_string())).await
 }
 
 /// Wait for `repo`'s first-commit lock and take it, without holding a thread while it waits.
-/// Code that stages and commits in a repository that has no commit yet holds it from its check
-/// that no commit exists through the commit, so two of them never both commit what they staged as
-/// the first commit. Dropping the future before it resolves leaves the lock to the next waiter.
-pub async fn lock_first_commit(repo: &LocalRepository) -> FirstCommitGuard {
-    let (lock, entry) = lock_key(LockKey::FirstCommit(repo.path.clone())).await;
-    FirstCommitGuard {
-        _lock: lock,
-        _entry: entry,
+/// Dropping the future before it resolves leaves the lock to the next waiter.
+pub(crate) async fn lock_first_commit(repo: &LocalRepository) -> KeyedLockGuard {
+    lock_key(LockKey::FirstCommit(repo.path.clone())).await
+}
+
+/// `repo`'s first-commit lock while `repo` has no commit, checked again once the lock is held, or
+/// `None` once it has one. The caller makes the first commit while it holds the guard.
+pub async fn lock_if_no_commit(
+    repo: &LocalRepository,
+) -> Result<Option<KeyedLockGuard>, OxenError> {
+    if repositories::commits::head_commit_maybe_async(repo)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
     }
+    let guard = lock_first_commit(repo).await;
+    Ok(repositories::commits::head_commit_maybe_async(repo)
+        .await?
+        .is_none()
+        .then_some(guard))
 }
 
 /// Run `write` on a blocking thread, with `repo` and `branch`, while it has `branch`'s lock in

@@ -19,7 +19,7 @@ use liboxen::model::file::TempFilePathNew;
 use liboxen::repositories;
 use liboxen::repositories::add::add_all;
 use liboxen::repositories::branches;
-use liboxen::repositories::commits::{commit_with_user, head_commit_maybe_async};
+use liboxen::repositories::commits::commit_with_user;
 use liboxen::repositories::tree::get_node_by_path_async;
 use liboxen::util;
 use liboxen::view::{CommitResponse, StatusMessage};
@@ -249,13 +249,10 @@ pub async fn upload_zip(
     let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
     let _write = repo_locks::begin_write(&repo)?;
 
-    // If there's no head commit, handle initial upload. Uploads that find the repository empty
-    // take turns, so the ones after the first find its commit and take the path below.
-    if head_commit_maybe_async(&repo).await?.is_none() {
-        let _first_commit = repo_locks::lock_first_commit(&repo).await;
-        if head_commit_maybe_async(&repo).await?.is_none() {
-            return handle_initial_upload_zip_empty_repo(req, payload, &repo).await;
-        }
+    // Uploads that find the repository with no commit take turns making its first commit, and
+    // each after the first finds that commit and takes the path below.
+    if let Some(_first_commit) = repo_locks::lock_if_no_commit(&repo).await? {
+        return handle_initial_upload_zip_empty_repo(req, payload, &repo).await;
     }
 
     let resource = parse_resource_async(&req, &repo).await?;
