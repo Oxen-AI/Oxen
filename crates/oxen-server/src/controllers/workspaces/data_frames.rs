@@ -13,7 +13,7 @@ use liboxen::core::db::data_frames::df_db::with_df_db_manager;
 use liboxen::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
 use liboxen::core::repo_locks;
 use liboxen::error::OxenError;
-use liboxen::model::{ParsedResource, Schema};
+use liboxen::model::ParsedResource;
 use liboxen::opts::{DFOpts, SliceRange};
 use liboxen::repositories;
 use liboxen::repositories::data_frames::schemas::{
@@ -71,13 +71,14 @@ pub async fn get(
     let is_indexed = is_indexed_async(&workspace, &file_path).await?;
 
     if !is_indexed {
-        let commit = workspace.commit.clone();
-        let resource: ParsedResource = ParsedResource {
+        // The workspace's own file, so a file it replaced shows its new rows and one it removed is
+        // not found.
+        let resource = ParsedResource {
             path: file_path.clone(),
-            version: PathBuf::from(commit.id.to_string()),
+            version: PathBuf::from(&workspace.id),
             resource: file_path.clone(),
-            workspace: None,
-            commit: Some(commit.clone()),
+            workspace: Some(workspace.clone()),
+            commit: None,
             branch: None,
         };
 
@@ -90,8 +91,7 @@ pub async fn get(
         }
 
         let data_frame_slice =
-            repositories::data_frames::get_slice(&repo, &resource.clone(), &resource.path, &opts)
-                .await?;
+            repositories::data_frames::get_slice(&repo, &resource, &resource.path, &opts).await?;
 
         let df = data_frame_slice.slice;
         let count = if opts.has_filter_transform() {
@@ -100,23 +100,13 @@ pub async fn get(
             data_frame_slice.schemas.slice.size.height
         };
 
-        let df_schema = if let Some(schema) = get_by_path_async(&repo, &commit, &file_path).await? {
-            schema
-        } else {
-            Schema::from_polars(df.schema())
-        };
-
-        let mut df_views =
-            JsonDataFrameViews::from_df_and_opts_unpaginated(df, df_schema, count, &opts).await?;
-
-        // Metadata can be staged before the frame is ever indexed; surface it.
-        let staged_schema =
-            get_staged_schema_with_staged_db_manager_async(&workspace.workspace_repo, &file_path)
-                .await?;
-        repositories::workspaces::data_frames::columns::update_column_schemas(
-            staged_schema,
-            &mut df_views,
-        );
+        let df_views = JsonDataFrameViews::from_df_and_opts_unpaginated(
+            df,
+            data_frame_slice.schemas.source.schema,
+            count,
+            &opts,
+        )
+        .await?;
 
         let response = WorkspaceJsonDataFrameViewResponse {
             status: StatusMessage::resource_found(),
@@ -563,6 +553,7 @@ mod tests {
     use liboxen::util;
     use liboxen::view::json_data_frame_view::WorkspaceJsonDataFrameViewResponse;
     use serde_json::json;
+    use std::path::PathBuf;
 
     #[actix_web::test]
     async fn test_workspace_data_frames() -> Result<(), OxenError> {
@@ -610,6 +601,10 @@ mod tests {
                 .route(
                     "/oxen/{namespace}/{repo_name}/workspaces/{workspace_id}/data_frames/download/{path:.*}",
                     web::get().to(controllers::workspaces::data_frames::download),
+                )
+                .route(
+                    "/oxen/{namespace}/{repo_name}/workspaces/{workspace_id}/data_frames/resource/{path:.*}",
+                    web::get().to(controllers::workspaces::data_frames::get),
                 ),
         )
         .await;
@@ -944,7 +939,95 @@ mod tests {
         assert!(copy_page.is_indexed);
         assert_eq!(page_ids(&copy_page), (20..25).collect::<Vec<i64>>());
 
-        drop((app, workspace));
+        // A data frame the workspace replaced, and has not indexed since, shows the new file's
+        // rows, and a query leaves the index of the committed file it replaced alone. The query
+        // goes unrun there, so a page smaller than the frame still reports every row.
+        let replaced = workspace.workspace_repo.path.join("data/test.csv");
+        util::fs::write_to_path(&replaced, "col_a,col_b\n5,6\n7,8\n9,10\n")?;
+        repositories::workspaces::files::add(&workspace, &replaced).await?;
+        for sql in [None, Some("SELECT * FROM df")] {
+            let response = get_data_frame_page(
+                &sync_dir,
+                namespace,
+                repo_name,
+                &workspace_id,
+                "data/test.csv",
+                page_query(1, 2, sql),
+            )
+            .await;
+            assert!(!response.is_indexed, "the index is of the replaced file");
+            assert_eq!(
+                page_row_count(&response),
+                2,
+                "a page of the new file, sql {sql:?}"
+            );
+            let pagination = &response.data_frame.as_ref().unwrap().view.pagination;
+            assert_eq!(
+                pagination.total_entries, 3,
+                "the new file's rows, sql {sql:?}"
+            );
+        }
+
+        // A data frame only the workspace has, never indexed, shows its rows and the metadata
+        // the workspace staged on it.
+        let response = get_data_frame_page(
+            &sync_dir,
+            namespace,
+            repo_name,
+            &workspace_id,
+            "data/uncommitted.csv",
+            page_query(1, 10, None),
+        )
+        .await;
+        assert_eq!(page_row_count(&response), 1);
+        assert_eq!(
+            response.data_frame.as_ref().unwrap().source.schema.metadata,
+            Some(json!({"task": "classification"}))
+        );
+
+        // Metadata a workspace stages on a committed data frame it has not indexed survives a
+        // query answered from the commit's index.
+        let editable_id = uuid::Uuid::new_v4().to_string();
+        let editable = repositories::workspaces::create(&repo, &commit, &editable_id, true)?;
+        let metadata = json!({"task": "regression"});
+        let req = actix_web::test::TestRequest::put()
+            .uri(&format!(
+                "/oxen/{namespace}/{repo_name}/workspaces/{editable_id}/data_frames/schema/data/history.csv"
+            ))
+            .set_json(json!({"metadata": metadata}))
+            .to_request();
+        let resp = actix_web::test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let response = get_data_frame_page(
+            &sync_dir,
+            namespace,
+            repo_name,
+            &editable_id,
+            "data/history.csv",
+            page_query(1, 10, Some("SELECT * FROM df WHERE id < 3")),
+        )
+        .await;
+        assert_eq!(
+            page_ids(&response),
+            vec![0, 1, 2],
+            "the query ran on the commit's index"
+        );
+        assert_eq!(
+            response.data_frame.as_ref().unwrap().source.schema.metadata,
+            Some(metadata)
+        );
+
+        // A data frame the workspace removed is not found.
+        repositories::workspaces::files::rm(&workspace, &[PathBuf::from("data/stale.csv")]).await?;
+        let req = actix_web::test::TestRequest::get()
+            .uri(&format!(
+                "{workspace_uri}/data_frames/resource/data/stale.csv"
+            ))
+            .to_request();
+        let resp = actix_web::test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::NOT_FOUND);
+
+        drop((app, workspace, editable));
         test::cleanup_repo_and_sync_dir(repo, &sync_dir)?;
         Ok(())
     }

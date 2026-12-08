@@ -65,14 +65,37 @@ pub async fn get_slice(
         height: metadata.height,
     };
 
-    if let Some(sql) = &opts.sql {
-        match handle_sql_querying(repo, &commit, path, sql.clone(), opts, &data_frame_size).await {
+    // A query runs on the queryable index of `commit`, which is built from the commit's file, so it
+    // runs only when the file read is the commit's, not one a workspace replaced it with.
+    if let Some(sql) = &opts.sql
+        && (resource.workspace.is_none()
+            || repositories::tree::get_file_by_path_async(repo, &commit, path)
+                .await?
+                .is_some_and(|committed| committed.hash() == file_node.hash()))
+    {
+        match handle_sql_querying(
+            repo,
+            &commit,
+            path,
+            sql.clone(),
+            opts,
+            &data_frame_size,
+            &source_schema,
+        )
+        .await
+        {
             Ok(slice) => return Ok(slice),
             // A frame nobody has indexed yet has no table to query, so it is paged whole.
             Err(OxenError::QueryableWorkspaceNotFound) => {}
             Err(err) => return Err(err),
         }
     }
+    // A query not run above has no table to run on, so it is left out here rather than counted as a
+    // filter that sized the view.
+    let opts = &DFOpts {
+        sql: None,
+        ..opts.clone()
+    };
     // Read the data frame from the version path
     let version_store = repo.version_store();
     let df = tabular::read_version_df(
@@ -125,13 +148,14 @@ async fn handle_sql_querying(
     sql: String,
     opts: &DFOpts,
     data_frame_size: &DataFrameSize,
+    source_schema: &Schema,
 ) -> Result<DataFrameSlice, OxenError> {
     // Finding the queryable workspace opens DuckDB to check the index, and the query reads it.
     // Both are sync DB/filesystem work, so run them as one blocking unit off the worker.
     let query_repo = repo.clone();
     let query_commit = commit.clone();
     let query_path = path.to_path_buf();
-    let (workspace, df) = tasks::spawn_blocking(move || -> Result<_, OxenError> {
+    let df = tasks::spawn_blocking(move || -> Result<_, OxenError> {
         let workspace =
             crate::core::v_latest::workspaces::data_frames::get_queryable_data_frame_workspace(
                 &query_repo,
@@ -142,30 +166,20 @@ async fn handle_sql_querying(
         // No opts: `collect_with_opts` below paginates this path in polars. Passing
         // them here would apply the page twice, in SQL and then again on the page.
         let df = with_hardened_query_conn(&db_path, |conn| sql::query_df(conn, sql, None))?;
-        Ok((workspace, df))
+        Ok(df)
     })
     .await??;
     log::debug!("handle_sql_querying got df {df:?}");
     let paginated_df = tabular::collect_with_opts(df.clone().lazy(), opts.clone()).await?;
 
-    // Reading the stored schema is a sync repo/tree read; keep it off the worker too.
-    let schema_repo = repo.clone();
-    let schema_commit = workspace.commit.clone();
-    let schema_path = path.to_path_buf();
-    let stored_schema = tasks::spawn_blocking(move || {
-        repositories::data_frames::schemas::get_by_path(&schema_repo, &schema_commit, &schema_path)
-    })
-    .await??;
-    let source_schema = stored_schema.unwrap_or_else(|| Schema::from_polars(paginated_df.schema()));
-
     let mut slice_schema = Schema::from_polars(df.schema());
-    slice_schema.update_metadata_from_schema(&source_schema);
+    slice_schema.update_metadata_from_schema(source_schema);
 
     Ok(DataFrameSlice {
         schemas: DataFrameSliceSchemas {
             source: DataFrameSchemaSize {
                 size: data_frame_size.clone(),
-                schema: source_schema,
+                schema: source_schema.clone(),
             },
             slice: DataFrameSchemaSize {
                 size: DataFrameSize {
