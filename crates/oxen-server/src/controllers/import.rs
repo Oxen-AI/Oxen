@@ -249,9 +249,13 @@ pub async fn upload_zip(
     let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
     let _write = repo_locks::begin_write(&repo)?;
 
-    // If there's no head commit, handle initial upload
+    // If there's no head commit, handle initial upload. Uploads that find the repository empty
+    // take turns, so the ones after the first find its commit and take the path below.
     if head_commit_maybe_async(&repo).await?.is_none() {
-        return handle_initial_upload_zip_empty_repo(req, payload, &repo).await;
+        let _first_commit = repo_locks::lock_first_commit(&repo).await;
+        if head_commit_maybe_async(&repo).await?.is_none() {
+            return handle_initial_upload_zip_empty_repo(req, payload, &repo).await;
+        }
     }
 
     let resource = parse_resource_async(&req, &repo).await?;

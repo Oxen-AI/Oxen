@@ -224,9 +224,13 @@ pub async fn put(
     let repo = get_repo(app_data, &namespace, &repo_name)?;
     let _write = repo_locks::begin_write(&repo)?;
 
-    // If there's no head commit, handle initial upload
+    // If there's no head commit, handle initial upload. Uploads that find the repository empty
+    // take turns, so the ones after the first find its commit and take the path below.
     if repositories::commits::head_commit_maybe(&repo)?.is_none() {
-        return handle_initial_put_empty_repo(&req, form, &repo).await;
+        let _first_commit = repo_locks::lock_first_commit(&repo).await;
+        if repositories::commits::head_commit_maybe(&repo)?.is_none() {
+            return handle_initial_put_empty_repo(&req, form, &repo).await;
+        }
     }
 
     let user = create_user_from_options(form.name(), form.email())?;
@@ -1543,24 +1547,54 @@ mod tests {
             "a target inside .oxen leaves the repository's metadata alone"
         );
 
-        // The first upload to an empty repo records the commit message it was sent with.
-        let hero_file = repo.path.join("hero.md");
-        util::fs::write_to_path(&hero_file, "# Hero Content")?;
-        let uri = format!("/oxen/{namespace}/{repo_name}/file/first-upload-branch/hero.md");
-        let req = put_request(
-            &sync_dir,
-            &uri,
-            &hero_file,
-            &["file"],
-            "text/markdown",
-            "hero.md",
-            Some("first upload message"),
+        // Two first uploads to an empty repo at once both land on the branch, each with the commit
+        // message it was sent with.
+        let branch = "first-upload-branch";
+        let uploads = [
+            ("hero.md", "# Hero Content", "first upload message"),
+            ("notes.md", "# Notes", "second upload message"),
+        ];
+        let requests = uploads.map(|(name, contents, message)| {
+            let upload_file = repo.path.join(name);
+            util::fs::write_to_path(&upload_file, contents)?;
+            Ok::<_, OxenError>(put_request(
+                &sync_dir,
+                &format!("/oxen/{namespace}/{repo_name}/file/{branch}/{name}"),
+                &upload_file,
+                &["file"],
+                "text/markdown",
+                name,
+                Some(message),
+            ))
+        });
+        let [hero_req, notes_req] = requests;
+        let responses = tokio::join!(
+            actix_web::test::call_service(&app, hero_req?),
+            actix_web::test::call_service(&app, notes_req?),
         );
-        let put_resp = actix_web::test::call_service(&app, req).await;
-        assert_eq!(put_resp.status(), actix_web::http::StatusCode::OK);
-        let put_body = body::to_bytes(put_resp.into_body()).await.unwrap();
-        let put_resp: CommitResponse = serde_json::from_slice(&put_body)?;
-        assert_eq!(put_resp.commit.message, "first upload message");
+        for ((name, _, message), put_resp) in uploads.iter().zip([responses.0, responses.1]) {
+            assert_eq!(
+                put_resp.status(),
+                actix_web::http::StatusCode::OK,
+                "the upload of {name} succeeds"
+            );
+            let put_body = body::to_bytes(put_resp.into_body()).await.unwrap();
+            let put_resp: CommitResponse = serde_json::from_slice(&put_body)?;
+            assert_eq!(put_resp.commit.message, *message);
+        }
+        let branch = repositories::branches::get_by_name(&repo, branch)?;
+        let commit = repositories::commits::get_by_id(&repo, &branch.commit_id)?
+            .expect("the branch points at a commit");
+        for (name, _, _) in uploads {
+            assert!(
+                repositories::entries::get_file(&repo, &commit, name)?.is_some(),
+                "the branch has {name}"
+            );
+        }
+        assert!(
+            repositories::status(&repo).await?.staged_files.is_empty(),
+            "nothing either upload staged is left staged"
+        );
 
         test::cleanup_repo_and_sync_dir(repo, &sync_dir)?;
         Ok(())
