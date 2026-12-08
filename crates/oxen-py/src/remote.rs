@@ -23,7 +23,7 @@ pub fn get_repo(
         liboxen::api::client::repositories::get_by_name_host_and_scheme(name, &host, &scheme).await
     }) {
         Ok(repo) => repo,
-        Err(liboxen::error::OxenError::RemoteRepoNotFound(_)) => return Ok(None),
+        Err(liboxen::error::OxenError::RemoteRepoNotFound { .. }) => return Ok(None),
         Err(e) => return Err(e.into()),
     };
 

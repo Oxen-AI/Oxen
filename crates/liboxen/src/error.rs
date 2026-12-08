@@ -105,9 +105,14 @@ pub enum OxenError {
     //
     // Remotes
     //
-    /// A remote repository with a given name was not located on the server.
-    #[error("Remote repository not found: {0}")]
-    RemoteRepoNotFound(StringError),
+    /// A remote repository with a given name was not located on the server. `unauthenticated_host`
+    /// names the remote's host when no auth token is configured for it: a server may answer 404
+    /// rather than 403 for a private repository the caller cannot read.
+    #[error("Remote repository not found: {url}")]
+    RemoteRepoNotFound {
+        url: StringError,
+        unauthenticated_host: Option<String>,
+    },
 
     /// A merge cannot occur because there's a conflict with its upstream tracking branch.
     #[error("{0}")]
@@ -938,8 +943,18 @@ impl OxenError {
             Authentication(_) => {
                 "Check your token with `oxen config --auth <HOST> <TOKEN>` and try again."
             }
-            RemoteRepoNotFound(_) => {
-                "Verify the remote URL is correct. Check your remotes with `oxen remote -v`."
+            RemoteRepoNotFound {
+                unauthenticated_host,
+                ..
+            } => {
+                let check_url =
+                    "Verify the remote URL is correct. Check your remotes with `oxen remote -v`.";
+                return Some(match unauthenticated_host {
+                    Some(host) => format!(
+                        "{check_url} If the repository is private, set your auth token with `oxen config --auth {host} <TOKEN>` and try again."
+                    ),
+                    None => check_url.to_string(),
+                });
             }
             RemotePointsAtDifferentRepo { name, .. } => {
                 return Some(format!(
@@ -1125,7 +1140,7 @@ impl OxenError {
             self,
             OxenError::PathDoesNotExist(_)
                 | OxenError::ResourceNotFound(_)
-                | OxenError::RemoteRepoNotFound(_)
+                | OxenError::RemoteRepoNotFound { .. }
                 | OxenError::LocalRepoNotFound(_)
                 | OxenError::ParsedResourceNotFound(_)
                 | OxenError::WorkspaceNotFound(_)

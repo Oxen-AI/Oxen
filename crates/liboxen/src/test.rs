@@ -265,7 +265,7 @@ pub(crate) async fn wait_until_remote_repo_deleted(url: &str) -> Result<(), Oxen
     let poll = async {
         loop {
             match api::client::repositories::get_by_url(url).await {
-                Err(OxenError::RemoteRepoNotFound(_)) => return Ok(()),
+                Err(OxenError::RemoteRepoNotFound { .. }) => return Ok(()),
                 Err(err) => return Err(err),
                 Ok(_) => sleep(POLL_INTERVAL).await,
             }
