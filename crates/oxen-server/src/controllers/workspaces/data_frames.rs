@@ -581,10 +581,9 @@ mod tests {
         repositories::add(&repo, &repo.path).await?;
         let commit = repositories::commit(&repo, "Add data frames")?;
 
-        // A commit can only have one non-editable workspace, so every case below works on its own
-        // file in this one.
+        // Every case below works on its own file in this one workspace.
         let workspace_id = uuid::Uuid::new_v4().to_string();
-        let workspace = repositories::workspaces::create(&repo, &commit, &workspace_id, false)?;
+        let workspace = repositories::workspaces::create(&repo, &commit, &workspace_id, true)?;
 
         let workspace_uri = format!("/oxen/{namespace}/{repo_name}/workspaces/{workspace_id}");
         let schema_route =
@@ -989,6 +988,13 @@ mod tests {
 
         // Metadata a workspace stages on a committed data frame it has not indexed survives a
         // query answered from the commit's index.
+        let read_only = repositories::workspaces::create(&repo, &commit, "read-only", false)?;
+        repositories::workspaces::data_frames::index(
+            &repo,
+            &read_only,
+            std::path::Path::new("data/history.csv"),
+        )
+        .await?;
         let editable_id = uuid::Uuid::new_v4().to_string();
         let editable = repositories::workspaces::create(&repo, &commit, &editable_id, true)?;
         let metadata = json!({"task": "regression"});
@@ -1074,7 +1080,7 @@ mod tests {
             "`resource` renamed and `col_b` deleted: {names:?}"
         );
 
-        drop((app, routed, workspace, editable));
+        drop((app, routed, workspace, editable, read_only));
         test::cleanup_repo_and_sync_dir(repo, &sync_dir)?;
         Ok(())
     }
