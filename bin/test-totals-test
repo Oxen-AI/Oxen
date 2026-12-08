@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+#
+# Checks test_totals, the function bin/test sums libtest's output with, against sample output.
+# Needs no build: run it as bin/test-totals-test.
+
+set -euo pipefail
+
+# shellcheck source=bin/test
+source "$(dirname "$0")/test"
+
+FAILED=0
+
+# Fails the check unless test_totals prints the expected "passed failed ignored started reported"
+# for the libtest output given.
+expect() {
+    local name=$1 expected=$2 output=$3 actual
+    actual=$(test_totals <(printf '%s\n' "$output"))
+    if [ "$actual" = "$expected" ]; then
+        echo "ok    $name"
+    else
+        echo "FAIL  $name: expected '$expected', got '$actual'"
+        FAILED=1
+    fi
+}
+
+ESC=$'\e'
+
+expect "several binaries and a doctest run, summed" "4 2 1 3 3" "\
+running 2 tests
+test a ... ok
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 5 filtered out; finished in 0.01s
+
+running 3 tests
+test result: FAILED. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+   Doc-tests liboxen
+
+running 1 test
+test result: ${ESC}[32mok${ESC}(B${ESC}[m. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.30s"
+
+expect "a binary that crashes before its result" "2 0 0 2 1" "\
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+running 4 tests
+test a ... ok"
+
+expect "a filter that matches only ignored tests" "0 0 1 2 2" "\
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+running 1 test
+test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured; 3 filtered out; finished in 0.00s"
+
+expect "a filter that matches nothing" "0 0 0 2 2" "\
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 0.00s
+
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.00s"
+
+expect "no result lines (--list)" "0 0 0 0 0" "\
+util::hasher::tests::test_a: test
+1 test, 0 benchmarks
+0 tests, 0 benchmarks"
+
+exit "$FAILED"

@@ -41,6 +41,9 @@
 # was built from, unless that is a clean release tag), the passed, failed, and ignored counts summed
 # over every test binary and doctest run (Rust runs only), then how long each section (setup, build,
 # server start, tests, teardown) took.
+#
+# bin/test-totals-test checks test_totals, the parser behind both the no-tests-ran failure and the
+# summary's counts.
 
 # Wall-clock time in microseconds. EPOCHREALTIME needs bash 5, and macOS ships bash 3.2.
 now_usec() {
@@ -117,6 +120,11 @@ print_summary() {
     done
     printf '    %-14s %10s\n' "Total" "$(format_usec $(( $(now_usec) - SCRIPT_START )))"
 }
+
+# Sourced by bin/test-totals-test, which checks test_totals: stop after the definitions.
+if [ "${BASH_SOURCE[0]}" != "$0" ]; then
+    return 0
+fi
 
 phase "Setup"
 
