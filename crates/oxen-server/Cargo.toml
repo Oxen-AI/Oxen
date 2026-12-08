@@ -43,7 +43,6 @@ actix-multipart = { workspace = true }
 actix-web = { workspace = true }
 astral-tokio-tar = { workspace = true }
 async-compression = { workspace = true }
-async_zip = { workspace = true }
 bytes = { workspace = true }
 bytesize = { workspace = true }
 clap = { workspace = true }
@@ -79,6 +78,7 @@ url = { workspace = true }
 utoipa = { workspace = true }
 utoipa-swagger-ui = { workspace = true }
 uuid = { workspace = true }
+zip = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }

@@ -1157,8 +1157,11 @@ fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
             OxenError::basic_str(format!("Failed to access zip file at index {i}: {e}"))
         })?;
 
+        let name = zip_file.mangled_name().map_err(|e| {
+            OxenError::basic_str(format!("Failed to read the name of zip entry {i}: {e}"))
+        })?;
         // Refuse the whole archive before anything is written if any entry would be refused.
-        util::fs::normalize_relative_path(&zip_file.mangled_name())?;
+        util::fs::normalize_relative_path(&name)?;
 
         let uncompressed_size = zip_file.size();
         let compressed_size = zip_file.compressed_size();
@@ -1202,7 +1205,9 @@ fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
             OxenError::basic_str(format!("Failed to access zip file at index {i}: {e}"))
         })?;
 
-        let mut zipfile_name = zip_file.mangled_name();
+        let mut zipfile_name = zip_file.mangled_name().map_err(|e| {
+            OxenError::basic_str(format!("Failed to read the name of zip entry {i}: {e}"))
+        })?;
 
         // Sanitize filename
         if let Some(zipfile_name_str) = zipfile_name.to_str()
