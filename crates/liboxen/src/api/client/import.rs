@@ -156,49 +156,61 @@ mod tests {
             let err = refused.expect_err("an archive with an entry inside .oxen is refused");
             assert!(err.to_string().contains(".oxen directory"), "{err}");
 
-            // Upload the ZIP
-            let result = api::client::import::upload_zip(
-                &remote_repo,
-                branch_name,
-                "images",
-                &zip_path,
-                "Test User",
-                "test@oxen.ai",
-                Some("Upload test ZIP in empty repo"),
-            )
-            .await;
+            // Two first uploads to the empty repository at once both land on the branch
+            let more_zip_path = temp_dir.path().join("more.zip");
+            {
+                let zip_file = std::fs::File::create(&more_zip_path)?;
+                let mut zip = zip::ZipWriter::new(&zip_file);
+
+                let options: zip::write::FileOptions<()> = zip::write::FileOptions::default();
+                zip.start_file("image3.png", options).unwrap();
+                zip.write_all(b"fake png data 3")?;
+                zip.finish().unwrap();
+            }
+            let (result, more) = tokio::join!(
+                api::client::import::upload_zip(
+                    &remote_repo,
+                    branch_name,
+                    "images",
+                    &zip_path,
+                    "Test User",
+                    "test@oxen.ai",
+                    Some("Upload test ZIP in empty repo"),
+                ),
+                api::client::import::upload_zip(
+                    &remote_repo,
+                    branch_name,
+                    "images",
+                    &more_zip_path,
+                    "Test User",
+                    "test@oxen.ai",
+                    Some("Upload a second ZIP at once"),
+                ),
+            );
 
             assert!(result.is_ok(), "{result:?}");
             let commit = result.unwrap();
             assert!(commit.message.contains("Upload test ZIP in empty repo"));
+            assert!(more?.message.contains("Upload a second ZIP at once"));
 
-            let mut stream = api::client::file::get_file(
-                &remote_repo,
-                branch_name,
-                Path::new("images/image1.png"),
-                api::client::file::GetFileOpts::default(),
-            )
-            .await?;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                bytes.extend_from_slice(&chunk?);
+            for (path, contents) in [
+                ("images/image1.png", b"fake png data 1"),
+                ("images/image2.png", b"fake png data 2"),
+                ("images/image3.png", b"fake png data 3"),
+            ] {
+                let mut stream = api::client::file::get_file(
+                    &remote_repo,
+                    branch_name,
+                    Path::new(path),
+                    api::client::file::GetFileOpts::default(),
+                )
+                .await?;
+                let mut bytes = Vec::new();
+                while let Some(chunk) = stream.next().await {
+                    bytes.extend_from_slice(&chunk?);
+                }
+                assert_eq!(bytes, Bytes::from_static(contents), "{path}");
             }
-
-            assert_eq!(bytes, Bytes::from_static(b"fake png data 1"));
-
-            let mut stream_2 = api::client::file::get_file(
-                &remote_repo,
-                branch_name,
-                Path::new("images/image2.png"),
-                api::client::file::GetFileOpts::default(),
-            )
-            .await?;
-            let mut bytes_2 = Vec::new();
-            while let Some(chunk) = stream_2.next().await {
-                bytes_2.extend_from_slice(&chunk?);
-            }
-
-            assert_eq!(bytes_2, Bytes::from_static(b"fake png data 2"));
 
             Ok(remote_repo)
         })
