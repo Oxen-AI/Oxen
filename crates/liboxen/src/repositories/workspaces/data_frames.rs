@@ -33,7 +33,8 @@ pub mod schemas;
 
 /// Whether the data frame at `path` has a staged table that can be queried and edited, built from
 /// the file the workspace has at the path. An index of a file the workspace has replaced there
-/// since does not count, so a caller re-indexes rather than showing or editing the old rows.
+/// since does not count, so a caller re-indexes rather than showing or editing the old rows, and a
+/// path the workspace stages for removal never counts.
 pub fn is_indexed(workspace: &Workspace, path: &Path) -> Result<bool, OxenError> {
     Ok(index_status(workspace, path)? == IndexStatus::Current)
 }
@@ -62,7 +63,7 @@ pub(crate) fn index_status(workspace: &Workspace, path: &Path) -> Result<IndexSt
         ControlFlow::Continue(None) => return Ok(IndexStatus::Current),
         ControlFlow::Continue(Some(sources)) => sources,
     };
-    let file = core::v_latest::workspaces::data_frames::workspace_file(workspace, path)?;
+    let file = core::v_latest::workspaces::files::get_file(workspace, path)?;
     Ok(source_status(&sources, file.map(|file| *file.hash())))
 }
 
@@ -1954,6 +1955,13 @@ mod tests {
                 assert!(
                     !is_indexed(&workspace, &path)?,
                     "a data frame staged for removal must not keep an editable index"
+                );
+                assert!(
+                    matches!(
+                        index(&repo, &workspace, &path).await,
+                        Err(OxenError::PathDoesNotExist(_))
+                    ),
+                    "a data frame staged for removal must not be indexed again from its commit"
                 );
 
                 // The edit that used to resurrect the file now has no index to edit.

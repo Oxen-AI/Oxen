@@ -23,8 +23,8 @@ use crate::constants::STAGED_DIR;
 use crate::core;
 use crate::core::repo_locks::{self, WorkspaceGuard};
 use crate::core::staged::staged_db_manager::{
-    StagedDBManager, StagedWriteBatch, get_staged_db_manager, live_staged_db_manager, read_from_db,
-    staged_entries_under,
+    StagedDBManager, StagedWriteBatch, existing_staged_db_manager, get_staged_db_manager,
+    live_staged_db_manager, read_from_db, staged_entries_under,
 };
 use crate::core::v_latest::add::{
     get_file_node, process_add_file_with_staged_db_manager, stage_version_files,
@@ -574,6 +574,24 @@ pub fn exists(workspace: &Workspace, path: impl AsRef<Path>) -> Result<bool, Oxe
     let workspace_repo = &workspace.workspace_repo;
     let path = util::fs::path_relative_to_dir(path.as_ref(), &workspace_repo.path)?;
     get_staged_db_manager(workspace_repo)?.exists(&path)
+}
+
+/// The file the workspace has at `path`, a path relative to the repository: the one it stages
+/// there, else its base commit's. `None` when it stages the path for removal, or neither has a file
+/// there, and `NotAFile` when it stages a directory there. Creates nothing on disk.
+pub(crate) fn get_file(workspace: &Workspace, path: &Path) -> Result<Option<FileNode>, OxenError> {
+    let staged = match existing_staged_db_manager(&workspace.workspace_repo)? {
+        Some(staged_db_manager) => staged_db_manager.read_from_staged_db(path)?,
+        None => None,
+    };
+    match staged {
+        Some(staged) if staged.status == StagedEntryStatus::Removed => Ok(None),
+        Some(staged) => match staged.node.node {
+            EMerkleTreeNode::File(file_node) => Ok(Some(file_node)),
+            _ => Err(OxenError::NotAFile(path.to_path_buf().into())),
+        },
+        None => repositories::tree::get_file_by_path(&workspace.base_repo, &workspace.commit, path),
+    }
 }
 
 /// SSRF protection: checks whether an IP is non-globally-routable. Covers private,

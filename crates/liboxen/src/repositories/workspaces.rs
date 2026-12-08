@@ -1088,7 +1088,7 @@ mod tests {
             reloaded.commit.id, branch_edit.id,
             "the rebase should persist the new base commit"
         );
-        let file = core::v_latest::workspaces::data_frames::workspace_file(&reloaded, &edited)?
+        let file = core::v_latest::workspaces::files::get_file(&reloaded, &edited)?
             .expect("the workspace should have the file the branch edited");
         let content = repo
             .version_store()

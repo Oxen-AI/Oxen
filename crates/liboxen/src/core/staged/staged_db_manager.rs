@@ -160,6 +160,22 @@ pub(crate) fn live_staged_db_manager(repository: &LocalRepository) -> Option<Sta
         })
 }
 
+/// The repository's staged db, or `None` when it has none. Unlike [`get_staged_db_manager`], it
+/// never creates the db, so a read of a repository that has staged nothing leaves no db behind.
+pub(crate) fn existing_staged_db_manager(
+    repository: &LocalRepository,
+) -> Result<Option<StagedDBManager>, OxenError> {
+    if let Some(manager) = live_staged_db_manager(repository) {
+        return Ok(Some(manager));
+    }
+    // RocksDB writes `CURRENT` once the db is created, so without it there is nothing to read.
+    let staged_db_dir = util::fs::oxen_hidden_dir(&repository.path).join(STAGED_DIR);
+    if !staged_db_dir.join("CURRENT").try_exists()? {
+        return Ok(None);
+    }
+    get_staged_db_manager(repository).map(Some)
+}
+
 fn staged_db_open_failed(source: rocksdb::Error) -> OxenError {
     log::error!("Failed to open staged db: {source}");
     OxenError::basic_str(format!("Failed to open staged db: {source}"))

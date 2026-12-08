@@ -9,7 +9,7 @@ use crate::core::db::data_frames::df_db;
 use crate::core::db::data_frames::df_db::{with_db_closed, with_df_db_manager};
 use crate::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
 use crate::core::staged::get_staged_db_manager;
-use crate::core::v_latest::workspaces::files::current_committed_file;
+use crate::core::v_latest::workspaces::files::{self, current_committed_file};
 use crate::repositories::workspaces::data_frames::{IndexStatus, duckdb_path_in_dir, index_status};
 use crate::repositories::workspaces::{
     list_dirs as list_workspace_dirs, read_config as read_workspace_config,
@@ -18,9 +18,7 @@ use crate::tasks;
 use std::fs::{File, OpenOptions};
 use tempfile::{NamedTempFile, TempPath};
 
-use crate::model::merkle_tree::node::{
-    EMerkleTreeNode, FileNode, MerkleTreeNode, StagedMerkleTreeNode,
-};
+use crate::model::merkle_tree::node::{FileNode, MerkleTreeNode, StagedMerkleTreeNode};
 use crate::model::metadata::generic_metadata::GenericMetadata;
 use crate::model::{
     Commit, EntryDataType, LocalRepository, MerkleHash, Schema, StagedEntryStatus, Workspace,
@@ -239,32 +237,13 @@ pub fn get_queryable_data_frame_workspace(
     get_queryable_data_frame_workspace_from_file_node(repo, &commit.id.parse()?, path)
 }
 
-/// The file the workspace has at `path`: what it stages there, which may have replaced the
-/// committed file, or the base commit's file when it stages nothing there or stages the path for
-/// removal. `None` when neither has a file there.
-pub(crate) fn workspace_file(
-    workspace: &Workspace,
-    path: &Path,
-) -> Result<Option<FileNode>, OxenError> {
-    let staged = get_staged_db_manager(&workspace.workspace_repo)?.read_from_staged_db(path)?;
-    match staged {
-        Some(staged) if staged.status != StagedEntryStatus::Removed => {
-            let EMerkleTreeNode::File(file_node) = staged.node.node else {
-                return Err(OxenError::NotAFile(path.to_path_buf().into()));
-            };
-            Ok(Some(file_node))
-        }
-        _ => repositories::tree::get_file_by_path(&workspace.base_repo, &workspace.commit, path),
-    }
-}
-
 pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
     let (file_hash, extension, db_path, parent) = {
         let workspace = workspace.clone();
         let path = path.to_path_buf();
         tasks::spawn_blocking(move || -> Result<_, OxenError> {
             let path = path.as_path();
-            let file_node = workspace_file(&workspace, path)?
+            let file_node = files::get_file(&workspace, path)?
                 .ok_or_else(|| OxenError::path_does_not_exist(path))?;
             if *file_node.data_type() != EntryDataType::Tabular {
                 return Err(OxenError::basic_str(

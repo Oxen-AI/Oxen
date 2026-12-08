@@ -13,7 +13,7 @@ use liboxen::core::db::data_frames::df_db::with_df_db_manager;
 use liboxen::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
 use liboxen::core::repo_locks;
 use liboxen::error::OxenError;
-use liboxen::model::{ParsedResource, Schema, Workspace};
+use liboxen::model::{ParsedResource, Schema};
 use liboxen::opts::{DFOpts, SliceRange};
 use liboxen::repositories;
 use liboxen::repositories::data_frames::schemas::{
@@ -358,12 +358,10 @@ pub async fn download(
     let opts = df_opts_from_query(&query, file_path.clone())?;
 
     if !is_indexed_async(&workspace, &file_path).await? {
-        let file_exists = tasks::spawn_blocking(move || {
-            file_exists_in_workspace_or_commit(&workspace, &file_path)
-        })
-        .await
-        .map_err(OxenError::from)??;
-        if !file_exists {
+        if repositories::workspaces::files::get_file(&workspace, &file_path)
+            .await?
+            .is_none()
+        {
             return Err(OxenHttpError::NotFound);
         }
 
@@ -432,29 +430,6 @@ fn df_opts_from_query(
     opts.page = Some(query.page.unwrap_or(constants::DEFAULT_PAGE_NUM));
     opts.page_size = Some(query.page_size.unwrap_or(constants::DEFAULT_PAGE_SIZE));
     Ok(opts)
-}
-
-/// Check if the file exists in the repository or the workspace.
-/// If not, then it should be a genuine 404.
-fn file_exists_in_workspace_or_commit(
-    workspace: &Workspace,
-    file_path: &Path,
-) -> Result<bool, OxenError> {
-    let file_exists = {
-        (
-            // does the file exist in the base repository?
-            repositories::tree::get_file_by_path(
-                &workspace.base_repo,
-                &workspace.commit,
-                file_path,
-            )?
-            .is_some()
-        ) || (
-            // if not, does it exist in the workspace
-            repositories::workspaces::files::exists(workspace, file_path)?
-        )
-    };
-    Ok(file_exists)
 }
 
 fn df_not_indexed_response() -> WorkspaceJsonDataFrameViewResponse {
