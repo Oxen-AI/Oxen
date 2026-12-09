@@ -297,6 +297,7 @@ fn scan_df_parquet(source: &ByteSource, n_rows: Option<usize>) -> Result<LazyFra
         n_rows,
         hive_options: source.hive_options(),
         cloud_options: source.cloud_options(),
+        glob: false,
         ..Default::default()
     };
     LazyFrame::scan_parquet_sources(source.scan_sources()?, args).map_err(|_| {
@@ -1300,6 +1301,7 @@ fn ipc_scan_args(n_rows: Option<usize>, cloud_options: Option<CloudOptions>) -> 
         cloud_options,
         cache: true,
         pre_slice: n_rows.map(|len| Slice::Positive { offset: 0, len }),
+        glob: false,
         ..Default::default()
     }
 }
@@ -2431,6 +2433,28 @@ mod tests {
             "staging's metadata read refuses it too, got {:?}",
             size.map(|_| ())
         );
+    }
+
+    #[tokio::test]
+    async fn test_reads_a_path_as_the_file_it_names() -> Result<(), OxenError> {
+        test::run_empty_dir_test_async(|dir| async move {
+            for extension in ["parquet", "arrow"] {
+                let named = dir.join(format!("cache[1].{extension}"));
+                tabular::write_df(&mut df!("a" => [1i64])?, &named)?;
+                tabular::write_df(
+                    &mut df!("a" => [1i64, 2])?,
+                    dir.join(format!("cache1.{extension}")),
+                )?;
+                let df = tabular::read_df(&named, DFOpts::empty()).await?;
+                assert_eq!(
+                    df.height(),
+                    1,
+                    "{named:?} reads as itself, not as a glob pattern"
+                );
+            }
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]
