@@ -97,13 +97,6 @@ impl EMetadataEntry {
         }
     }
 
-    pub fn set_resource(&mut self, resource: Option<ParsedResourceView>) {
-        match self {
-            EMetadataEntry::MetadataEntry(entry) => entry.resource = resource,
-            EMetadataEntry::WorkspaceMetadataEntry(entry) => entry.resource = resource,
-        }
-    }
-
     pub fn size(&self) -> u64 {
         match self {
             EMetadataEntry::MetadataEntry(entry) => entry.size,

@@ -3,12 +3,15 @@ use crate::constants::OXEN_HIDDEN_DIR;
 use crate::core;
 use crate::core::db::data_frames::df_db;
 use crate::core::repo_locks::{self, WorkspaceGuard};
-use crate::core::staged::staged_db_manager::{close_staged_db, get_staged_db_manager};
+use crate::core::staged::staged_db_manager::{
+    close_staged_db, existing_staged_db_manager, get_staged_db_manager,
+};
 use crate::core::workspaces::workspace_name_index;
 use crate::error::OxenError;
 use crate::model::entry::metadata_entry::{WorkspaceChanges, WorkspaceMetadataEntry};
-use crate::model::{MetadataEntry, ParsedResource, StagedData, StagedEntryStatus};
+use crate::model::{MetadataEntry, StagedData, StagedEntryStatus};
 use crate::repositories;
+use crate::repositories::entries;
 use crate::repositories::merkle_tree::node::{EMerkleTreeNode, StagedMerkleTreeNode};
 use crate::repositories::metadata::{from_dir_node, from_file_node};
 use crate::tasks;
@@ -789,56 +792,41 @@ pub fn populate_entries_with_workspace_data(
     Ok(dir_entries)
 }
 
-/// `entry`, the commit's entry at `file_path`, with what `workspace` stages there.
-pub async fn populate_entry_with_workspace_data(
-    file_path: &Path,
-    entry: MetadataEntry,
-    workspace: &Workspace,
-) -> Result<EMetadataEntry, OxenError> {
-    let workspace_changes = status::status_from_dir_async(workspace, file_path).await?;
-    let mut entry = WorkspaceMetadataEntry::from_metadata_entry(entry);
-    if let Some(staged) = workspace_changes.staged_files.get(file_path)
-        && staged.status != StagedEntryStatus::Added
-    {
-        entry.changes = Some(WorkspaceChanges {
-            status: staged.status.clone(),
-        });
-    }
-    Ok(EMetadataEntry::WorkspaceMetadataEntry(entry))
-}
-
-/// The entry for `file_path`, a path `workspace` stages as added.
-pub async fn get_added_entry(
+/// The entry `workspace` has at `file_path`: the file it adds there, and otherwise its commit's
+/// entry, with the status it stages for the path. `ResourceNotFound` when neither has the path.
+pub async fn get_meta_entry_async(
     repo: &LocalRepository,
-    file_path: &Path,
     workspace: &Workspace,
-    resource: &ParsedResource,
-) -> Result<EMetadataEntry, OxenError> {
-    let (repo, file_path, workspace) = (repo.clone(), file_path.to_path_buf(), workspace.clone());
-    let mut ws_entry = tasks::spawn_blocking(move || {
-        let not_added = || OxenError::basic_str("Entry is not in the workspace's staged database");
-        // Workspace status reads nothing when the workspace has no staged db, which opening it
-        // here would create.
-        let workspace_changes = status::status_from_dir(&workspace, &file_path)?;
-        if !workspace_changes
-            .staged_files
-            .get(&file_path)
-            .is_some_and(|staged| staged.status == StagedEntryStatus::Added)
-        {
-            return Err(not_added());
+    file_path: &Path,
+) -> Result<WorkspaceMetadataEntry, OxenError> {
+    let (repo, workspace, file_path) = (repo.clone(), workspace.clone(), file_path.to_path_buf());
+    tasks::spawn_blocking(move || {
+        let staged = match existing_staged_db_manager(&workspace.workspace_repo) {
+            Ok(Some(staged_db_manager)) => staged_db_manager.read_from_staged_db(&file_path),
+            Ok(None) => Ok(None),
+            Err(err) => Err(err),
         }
-        let staged_node = get_staged_db_manager(&workspace.workspace_repo)?
-            .read_from_staged_db(&file_path)?
-            .ok_or_else(not_added)?;
-        let metadata = staged_node_metadata(&repo, staged_node, &workspace.commit)?;
-        Ok(WorkspaceMetadataEntry::from_metadata_entry(metadata))
+        .map_err(|source| OxenError::WorkspaceStagedDbCorrupted {
+            workspace_id: workspace.id.clone(),
+            source: Box::new(source),
+        })?;
+        let staged_file = staged.and_then(|staged| match staged.node.node {
+            EMerkleTreeNode::File(file_node) => Some((staged.status, file_node)),
+            // Staging a file also stages each of its directories as added.
+            _ => None,
+        });
+        let status = staged_file.as_ref().map(|(status, _)| status.clone());
+        let metadata = match staged_file {
+            Some((StagedEntryStatus::Added, file_node)) => {
+                from_file_node(&repo, &file_node, &workspace.commit)?
+            }
+            _ => entries::get_meta_entry(&repo, &workspace.commit, &file_path)?,
+        };
+        let mut entry = WorkspaceMetadataEntry::from_metadata_entry(metadata);
+        entry.changes = status.map(|status| WorkspaceChanges { status });
+        Ok(entry)
     })
-    .await??;
-    ws_entry.changes = Some(WorkspaceChanges {
-        status: StagedEntryStatus::Added,
-    });
-    ws_entry.resource = Some(resource.clone().into());
-    Ok(EMetadataEntry::WorkspaceMetadataEntry(ws_entry))
+    .await?
 }
 
 /// The metadata entry for `staged_node`, a file or directory staged in a workspace on `commit`.
