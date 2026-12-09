@@ -20,7 +20,7 @@
 //!     opens every env through.
 //!   * [`store`] — the `LmdbStore` default-method lifecycle trait: an implementor supplies its
 //!     env's location and map size, its database's name, and a handles slot, and inherits an env
-//!     opened on first use plus `read`/`write`/`snapshot_to`. Its domain ops stay inherent.
+//!     opened on first use plus `read`/`write`. Its domain ops stay inherent.
 
 pub mod env_registry;
 pub mod lmdb_db;

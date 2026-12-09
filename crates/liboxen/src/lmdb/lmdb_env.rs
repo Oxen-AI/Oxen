@@ -18,10 +18,10 @@
 //! unambiguous.
 
 use std::fs::create_dir_all;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bytesize::ByteSize;
-use heed::{CompactionOption, Env, EnvOpenOptions, WithoutTls};
+use heed::{Env, EnvOpenOptions, WithoutTls};
 
 use super::lmdb_error::LmdbLayerError;
 
@@ -38,13 +38,10 @@ const MAX_READERS: u32 = 1024;
 /// Every env holds exactly one named database.
 const MAX_DBS: u32 = 1;
 
-/// The name LMDB gives the data file inside an env directory.
-const LMDB_DATA_FILE: &str = "data.mdb";
-
 /// Build page-aligned `EnvOpenOptions<WithoutTls>` (rounds `map_size` up to runtime page size, sets
 /// max_dbs + max_readers, selects `WithoutTls`). Opens WITHOUT `MDB_NOSYNC`/`MDB_NOMETASYNC`, so
 /// each `RwTxn::commit` fsyncs — commit is the durability boundary; no drop-time `force_sync` is
-/// needed (see `copy_lmdb_env_to_dir`). Errors only if the size doesn't fit in `usize`.
+/// needed. Errors only if the size doesn't fit in `usize`.
 fn build_options(map_size: ByteSize) -> Result<EnvOpenOptions<WithoutTls>, LmdbLayerError> {
     // LMDB requires `map_size` to be a multiple of the OS page size; round up rather than
     // surface a confusing `EINVAL` from `mdb_env_set_mapsize`.
@@ -97,31 +94,7 @@ pub(in crate::lmdb) fn open_lmdb_env(
 /// Whether an env has been created at `dir`, checked without opening (and so creating) one.
 #[cfg(test)]
 pub(crate) fn lmdb_env_exists(dir: &Path) -> bool {
-    dir.join(LMDB_DATA_FILE).exists()
-}
-
-/// Copy the env's data file to `dst_dir` (fork snapshots), returning the path of the copied data
-/// file. The copy runs under its own read txn, so a live env is copied point-in-time
-/// consistently; LMDB durability is per-`commit`, so a snapshot taken after a committed write
-/// needs no `force_sync`. Compaction is hard-wired off (`CompactionOption::Disabled`) rather than
-/// exposed as a parameter: the compacting path runs a page-size-dependent free-page check that
-/// fails `MDB_INCOMPATIBLE` on multi-sub-DB envs, and no store wants it.
-pub(in crate::lmdb) fn copy_lmdb_env_to_dir(
-    lmdb_env: &LmdbEnv,
-    dst_dir: &Path,
-) -> Result<PathBuf, LmdbLayerError> {
-    create_dir_all(dst_dir).map_err(|source| LmdbLayerError::CreateDir {
-        path: dst_dir.to_path_buf(),
-        source,
-    })?;
-    let dst = dst_dir.join(LMDB_DATA_FILE);
-    lmdb_env
-        .copy_to_path(&dst, CompactionOption::Disabled)
-        .map_err(|source| LmdbLayerError::Copy {
-            dst: dst.clone(),
-            source,
-        })?;
-    Ok(dst)
+    dir.join("data.mdb").exists()
 }
 
 #[cfg(test)]

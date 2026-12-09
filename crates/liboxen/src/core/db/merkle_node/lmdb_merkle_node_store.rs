@@ -166,12 +166,6 @@ impl MerkleNodeStore for LmdbMerkleNodeStore {
             Ok(())
         })
     }
-
-    fn snapshot_for_archive(&self, dst_dir: &Path) -> Result<PathBuf, MerkleDbError> {
-        // `mdb_env_copy` writes a single, point-in-time-consistent `data.mdb` and no `lock.mdb`,
-        // so the archive captures durable state without the live env's runtime lock file.
-        Ok(self.snapshot_to(dst_dir)?)
-    }
 }
 
 #[cfg(test)]

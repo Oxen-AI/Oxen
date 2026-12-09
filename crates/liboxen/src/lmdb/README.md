@@ -4,7 +4,7 @@ This directory is the reusable, **low-level LMDB layer**. Application code shoul
 
 ## The shape, in one breath
 
-A store is **one LMDB env** (one logical store per env) holding **one named database**, implementing the **`LmdbStore`** trait, which opens the env on first use through **`open_shared_env`** (the layer's process-global registry, so a path is opened at most once) and gives the store its lifecycle (`read` / `write` / `snapshot_to`) for free, exposing **inherent domain methods** written over `self.read` / `self.write`, and wrapped in **`spawn_blocking`** at the async edge (the layer is synchronous).
+A store is **one LMDB env** (one logical store per env) holding **one named database**, implementing the **`LmdbStore`** trait, which opens the env on first use through **`open_shared_env`** (the layer's process-global registry, so a path is opened at most once) and gives the store its lifecycle (`read` / `write`) for free, exposing **inherent domain methods** written over `self.read` / `self.write`, and wrapped in **`spawn_blocking`** at the async edge (the layer is synchronous).
 
 ## Worked example
 
@@ -63,7 +63,7 @@ Keep one logical store per env. Do **not** lump several unrelated stores into a 
 
 ## Step 3 — let the trait open the env
 
-`LmdbStore` opens the env at the directory your `LmdbSlot` was built with, reserving `LMDB_MAP_SIZE`, on the store's first `read`, `write`, or `snapshot_to`, and caches the opened handles in that slot. Until then nothing is opened and nothing is created on disk, so a store that is constructed and never used costs nothing, and its constructor is infallible.
+`LmdbStore` opens the env at the directory your `LmdbSlot` was built with, reserving `LMDB_MAP_SIZE`, on the store's first `read` or `write`, and caches the opened handles in that slot. Until then nothing is opened and nothing is created on disk, so a store that is constructed and never used costs nothing, and its constructor is infallible.
 
 The trait opens through `open_shared_env(dir, map_size)` (the raw open primitive is module-private precisely so this can't be bypassed). It returns a shared `Arc<LmdbEnv>` from the layer's **process-global** registry, enforcing **at most one live env per canonical path** and deduping overlapping opens — so a store does **not** stand up its own registry; it just names its map size. The registry is **weak-retention**: it does not keep the env alive — *your store does*, by holding the handles in its slot. When the last `Arc` drops, the env closes; a later `open_shared_env` reopens it cheaply (an idle env's hot pages stay warm in the OS page cache). The map size is consulted only on an actual open; on a shared hit it is ignored. (A higher layer — a per-repo cache — may eventually own env handles instead.)
 
@@ -76,7 +76,6 @@ The trait opens the database named by `LMDB_DB_NAME` alongside the env, through 
 Name your `LMDB_MAP_SIZE` and `LMDB_DB_NAME`, hand over your slot through `lmdb_slot`, and you inherit:
 
 - `read(|db, txn| …)` / `write(|db, txn| …)` — the transaction brackets with your primary database pre-bound. `read` opens a read snapshot; `write` commits iff your closure returns `Ok` and rolls back on `Err` (or panic). Both are generic over the closure's error type, so you can return `OxenError` directly (the `LmdbLayerError → OxenError` bridge is `#[from]`, so `?` just works, as in the example).
-- `snapshot_to(dst_dir)` — a point-in-time env copy (for forks), which always uses `CompactionOption::Disabled` so you can't accidentally trip `MDB_INCOMPATIBLE` on a multi-database env.
 
 ## Step 6 — write domain methods
 
@@ -106,11 +105,11 @@ The store (its `LmdbSlot`) is `Send + Sync`, so wrap it in `Arc` and clone it in
 - **Always open through `LmdbStore`.** The open primitives are private to the layer, so a store cannot construct a second env for the same path, which would break the one-live-env-per-path invariant the shared registry exists to hold.
 - **The map size is fixed.** Plan step 1; treat `MapFull` as "raise the constant and rebuild," not a runtime condition to recover from.
 - **Errors stay in `OxenError`.** Domain methods return `Result<_, OxenError>`; `LmdbLayerError` bridges in via `#[from]`. Don't surface `LmdbLayerError` to callers of the store.
-- **Before deleting / renaming an env directory** (or choosing a fork snapshot destination), check `lmdb::shared_env_is_live(path)` — under weak retention a `false` confirms no open mmap is blocking the filesystem operation; a `true` means the precondition ("this repo is not in use") is violated and you should refuse.
+- **Before deleting / renaming an env directory**, check `lmdb::shared_env_is_live(path)` — under weak retention a `false` confirms no open mmap is blocking the filesystem operation; a `true` means the precondition ("this repo is not in use") is violated and you should refuse.
 
 ## Module map
 
-- `lmdb_env.rs` — `LmdbEnv` (heed `Env<WithoutTls>`), the open primitive, and `copy_lmdb_env_to_dir` (backing `snapshot_to`).
+- `lmdb_env.rs` — `LmdbEnv` (heed `Env<WithoutTls>`) and the open primitive.
 - `lmdb_db.rs` — `LmdbDb` (the raw-bytes key / opaque-value accessor and its full-scan `iter`) plus `open_db`, the one-line single-database open.
 - `txn.rs` — `with_read_txn` / `with_write_txn`, the only sanctioned read/write entry points, and the txn-lifetime rule.
 - `env_registry.rs` — `LmdbEnvRegistry` plus `open_shared_env` / `shared_env_is_live`: the path-keyed, weak-retention env cache and its process-global accessors.

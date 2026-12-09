@@ -1,10 +1,9 @@
 //! The `LmdbStore` lifecycle trait: the shared env lifecycle every LMDB-backed store gets for
 //! free. An implementor names its env's map size and its database, and holds an `LmdbSlot`
 //! recording where the env lives. The trait opens the env on first use and default-implements
-//! `read`/`write` (the transaction brackets pre-bound to the store's database) and `snapshot_to`
-//! (env copy). The point is correctness via shared code — the lifecycle is written once here, not
-//! re-derived per store where it could drift (e.g. forgetting `CompactionOption::Disabled` on a
-//! snapshot). A store's own domain operations stay inherent methods written over
+//! `read`/`write`, the transaction brackets pre-bound to the store's database. The point is
+//! correctness via shared code — the lifecycle is written once here, not re-derived per store
+//! where it could drift. A store's own domain operations stay inherent methods written over
 //! `self.read`/`self.write`.
 //!
 //! This is distinct from a future cross-engine store trait (e.g. File vs LMDB): that contract's
@@ -12,7 +11,7 @@
 //! cross-LMDB-store and shares one impl.
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use bytesize::ByteSize;
@@ -20,12 +19,11 @@ use heed::{RoTxn, RwTxn, WithoutTls};
 
 use super::env_registry::{SharedEnv, open_shared_env};
 use super::lmdb_db::LmdbDb;
-use super::lmdb_env::copy_lmdb_env_to_dir;
 use super::lmdb_error::LmdbLayerError;
 use super::txn::{with_read_txn, with_write_txn};
 
-/// Where a store's env lives, and its env and database once the first read, write, or snapshot has
-/// opened them. Holding the opened handles keeps the env live.
+/// Where a store's env lives, and its env and database once the first read or write has opened
+/// them. Holding the opened handles keeps the env live.
 pub(crate) struct LmdbSlot {
     env_dir: PathBuf,
     handles: OnceLock<LmdbHandles>,
@@ -69,12 +67,11 @@ fn opened<S: LmdbStore + ?Sized>(store: &S) -> Result<&LmdbHandles, LmdbLayerErr
 }
 
 /// Shared lifecycle for an LMDB-backed store: one env opened on first use holding one database,
-/// the transaction brackets, and env snapshotting, supplied as defaults so every store behaves
-/// identically.
+/// and the transaction brackets, supplied as defaults so every store behaves identically.
 ///
 /// An implementor names its map size and database and hands over its slot, then calls
 /// `self.read` / `self.write` from its own inherent domain methods. The env is not opened (or
-/// created on disk) until the first `read`, `write`, or `snapshot_to`.
+/// created on disk) until the first `read` or `write`.
 pub(crate) trait LmdbStore {
     /// The env's fixed map size (see `lmdb_env`).
     const LMDB_MAP_SIZE: ByteSize;
@@ -108,13 +105,6 @@ pub(crate) trait LmdbStore {
         let handles = opened(self)?;
         with_write_txn(&handles.shared.env, |txn| f(&handles.db, txn))
     }
-
-    /// Snapshot the store's env into `dst_dir` (point-in-time consistent), returning the copied
-    /// data file's path. See `copy_lmdb_env_to_dir` for the snapshot/compaction semantics.
-    fn snapshot_to(&self, dst_dir: &Path) -> Result<PathBuf, LmdbLayerError> {
-        let handles = opened(self)?;
-        copy_lmdb_env_to_dir(&handles.shared.env, dst_dir)
-    }
 }
 
 #[cfg(test)]
@@ -126,7 +116,6 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::lmdb::lmdb_env::open_lmdb_env;
 
     const TEST_MAP_SIZE: ByteSize = ByteSize::mib(16);
 
@@ -197,26 +186,5 @@ mod tests {
                 .expect("value present");
             assert_eq!(value.as_ref(), b"value");
         });
-    }
-
-    /// `snapshot_to` copies committed state; reopening the snapshot yields the same data.
-    #[test]
-    fn snapshot_to_copies_committed_state() {
-        let (_dir, store) = test_store();
-        store
-            .write(|db, txn| db.put(txn, b"key", b"value"))
-            .expect("write");
-
-        let dst = tempfile::tempdir().expect("create temp dir");
-        let data_file = store.snapshot_to(dst.path()).expect("snapshot");
-        assert!(data_file.exists());
-
-        let copied = open_lmdb_env(dst.path(), TEST_MAP_SIZE).expect("open snapshot");
-        let copied_db =
-            with_write_txn(&copied, |txn| LmdbDb::open(&copied, txn, "data")).expect("open db");
-        let value = with_read_txn(&copied, |txn| copied_db.get(txn, b"key"))
-            .expect("read")
-            .expect("value present");
-        assert_eq!(value.as_ref(), b"value");
     }
 }
