@@ -18,9 +18,8 @@ use crate::core::db::weak_cache::WeakDbCache;
 use crate::core::refs::with_ref_manager;
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::error::OxenError;
-use crate::model::merkle_tree::node::commit_node::CommitNodeOpts;
 use crate::model::merkle_tree::node::dir_node::DirNodeOpts;
-use crate::model::merkle_tree::node::{CommitNode, DirNode, EMerkleTreeNode};
+use crate::model::merkle_tree::node::{DirNode, EMerkleTreeNode};
 use crate::model::{Commit, LocalRepository, MerkleHash, NewCommit, NewCommitBody, User};
 use crate::opts::PaginateOpts;
 use crate::repositories::commits::commit_writer;
@@ -249,17 +248,7 @@ pub(crate) fn create_empty_commit(
     body: NewCommitBody,
 ) -> Result<Commit, OxenError> {
     let branch = repositories::branches::get_by_name(repo, branch_name)?;
-    let Some(existing_commit) = repositories::commits::get_by_id(repo, &branch.commit_id)? else {
-        return Err(OxenError::RevisionNotFound(branch.commit_id.into()));
-    };
-    let parent: MerkleHash = existing_commit.id.parse()?;
-    let existing_node = repositories::tree::get_node_by_id_with_children(repo, &parent)?
-        .ok_or_else(|| {
-            OxenError::basic_str(format!(
-                "Merkle tree node not found for commit: '{}'",
-                existing_commit.id
-            ))
-        })?;
+    let parent: MerkleHash = branch.commit_id.parse()?;
     let NewCommitBody {
         message,
         author,
@@ -272,41 +261,15 @@ pub(crate) fn create_empty_commit(
         email,
         timestamp: OffsetDateTime::now_utc(),
     };
-    let commit_node = CommitNode::new(CommitNodeOpts {
-        hash: commit_writer::compute_commit_id(&new_commit)?,
-        parent_ids: vec![parent],
-        email: new_commit.email,
-        author: new_commit.author,
-        message: new_commit.message,
-        timestamp: new_commit.timestamp,
-    })?;
-
-    let mut commit_db =
-        MerkleNodeDB::open_read_write(repo.merkle_node_store(), &commit_node, Some(parent))?;
-    let dir_node = existing_node
-        .children
-        .first()
-        .ok_or_else(|| {
-            OxenError::basic_str(format!("Commit '{parent}' has no root directory node"))
-        })?
-        .dir()?;
-    commit_db.add_child(&dir_node)?;
-    commit_db.close()?;
-
-    // Copy the dir hashes db to the new commit
-    repositories::tree::cp_dir_hashes_to(repo, &parent, commit_node.hash())?;
+    let commit = commit_writer::write_commit_with_tree_of(repo, new_commit, parent)?;
 
     // Move the branch only from the head the commit was built on, so a write that moved it since
     // fails this commit rather than being discarded.
     with_ref_manager(repo, |manager| {
-        manager.compare_and_swap_branch_commit_id(
-            branch_name,
-            &existing_commit.id,
-            &commit_node.hash().to_string(),
-        )
+        manager.compare_and_swap_branch_commit_id(branch_name, &branch.commit_id, &commit.id)
     })?;
 
-    Ok(commit_node.to_commit())
+    Ok(commit)
 }
 
 /// Create an initial empty commit for an empty repository.
@@ -339,18 +302,9 @@ pub fn create_initial_commit(
         timestamp,
     };
 
-    // Compute the commit hash
-    let commit_id = commit_writer::compute_commit_id(&new_commit)?;
-
-    // Create the commit node
-    let commit_node = CommitNode::new(CommitNodeOpts {
-        hash: commit_id,
-        parent_ids: vec![],
-        email: user.email.clone(),
-        author: user.name.clone(),
-        message: message.to_string(),
-        timestamp,
-    })?;
+    let claimed = commit_writer::ClaimedCommitNode::claim(repo, new_commit)?;
+    let commit_node = claimed.node();
+    let commit_id = *commit_node.hash();
 
     // Create an empty root directory node
     let empty_dir_hash = MerkleHash::new(0); // Empty hash for empty directory
@@ -367,8 +321,7 @@ pub fn create_initial_commit(
     })?;
 
     // Open the commit database and add the root directory
-    let mut commit_db =
-        MerkleNodeDB::open_read_write(repo.merkle_node_store(), &commit_node, None)?;
+    let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), commit_node, None)?;
     commit_db.add_child(&dir_node)?;
     commit_db.close()?;
 
@@ -1153,6 +1106,7 @@ mod tests {
 
     use super::*;
     use crate::repositories;
+    use crate::repositories::verify::misaddressed_commit;
     use crate::test;
 
     // Writes a commit with an explicit parent and timestamp. The normal commit
@@ -1171,28 +1125,7 @@ mod tests {
             email: "ox@oxen.ai".to_string(),
             timestamp,
         };
-        let hash = commit_writer::compute_commit_id(&new_commit)?;
-        let parent_hash: MerkleHash = parent.id.parse()?;
-        let parent_node = repositories::tree::get_node_by_id_with_children(repo, &parent_hash)?
-            .ok_or_else(|| OxenError::basic_str("parent node not found"))?;
-        let commit_node = CommitNode::new(CommitNodeOpts {
-            hash,
-            parent_ids: vec![parent_hash],
-            email: new_commit.email.clone(),
-            author: new_commit.author.clone(),
-            message: new_commit.message.clone(),
-            timestamp,
-        })?;
-        let mut commit_db = MerkleNodeDB::open_read_write(
-            repo.merkle_node_store(),
-            &commit_node,
-            Some(parent_node.hash),
-        )?;
-        let dir_node = parent_node.children.first().unwrap().dir()?;
-        commit_db.add_child(&dir_node)?;
-        commit_db.close()?;
-        repositories::tree::cp_dir_hashes_to(repo, &parent_hash, commit_node.hash())?;
-        Ok(commit_node.to_commit())
+        commit_writer::write_commit_with_tree_of(repo, new_commit, parent.id.parse()?)
     }
 
     // Regression for the base..head skew bug: a shared ancestor must be excluded
@@ -1222,6 +1155,38 @@ mod tests {
             assert!(
                 !ids.contains(&shared.id),
                 "shared ancestor must be excluded"
+            );
+
+            for commit in [&shared, &head, &base] {
+                let stored = get_by_id(&repo, &commit.id)?.expect("the commit should be stored");
+                assert!(
+                    misaddressed_commit(&stored)?.is_none(),
+                    "commit {} should be stored under the hash of what it stores",
+                    commit.id
+                );
+            }
+            let again = commit_at(
+                &repo,
+                &shared,
+                "head",
+                shared.timestamp + time::Duration::seconds(100),
+            );
+            assert!(
+                matches!(again, Err(OxenError::CommitIdTaken(_))),
+                "a second commit with head's id should be refused rather than overwrite it, got \
+                 {again:?}"
+            );
+            let orphan = NewCommit {
+                parent_ids: vec![MerkleHash::new(1).to_string()],
+                message: "orphan".to_string(),
+                author: "Ox".to_string(),
+                email: "ox@oxen.ai".to_string(),
+                timestamp: shared.timestamp,
+            };
+            let orphan = commit_writer::ClaimedCommitNode::claim(&repo, orphan).err();
+            assert!(
+                matches!(orphan, Some(OxenError::RevisionNotFound(_))),
+                "a commit whose parent the repository lacks should be refused, got {orphan:?}"
             );
             Ok(())
         })
