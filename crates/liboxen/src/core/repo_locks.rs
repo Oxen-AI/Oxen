@@ -98,8 +98,9 @@
 //!
 //! Every server write that makes a repository's first commit holds that repository's first-commit
 //! lock, from [`lock_if_no_commit`], from its check that the repository has no commit through the
-//! commit, so two such writes take turns and the later one finds the commit. It is taken while a
-//! [`WriteInFlight`] is held, and never together with a branch or workspace lock.
+//! commit and the branch it targets, so two such writes take turns and the later one finds both.
+//! Every upload checks under the lock, so one never sees the commit before its branch. It is taken
+//! while a [`WriteInFlight`] is held, and never together with a branch or workspace lock.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -475,17 +476,13 @@ pub(crate) async fn lock_first_commit(repo: &LocalRepository) -> KeyedLockGuard 
     lock_key(LockKey::FirstCommit(repo.path.clone())).await
 }
 
-/// `repo`'s first-commit lock while `repo` has no commit, checked again once the lock is held, or
-/// `None` once it has one. The caller makes the first commit while it holds the guard.
+/// `repo`'s first-commit lock while `repo` has no commit, or `None` once it has one. The caller
+/// makes the first commit while it holds the guard. The check waits for the lock even when `repo`
+/// has a commit, since a first upload publishes its commit before it creates the branch it
+/// targets, and a caller that saw the commit early would not find that branch.
 pub async fn lock_if_no_commit(
     repo: &LocalRepository,
 ) -> Result<Option<KeyedLockGuard>, OxenError> {
-    if repositories::commits::head_commit_maybe_async(repo)
-        .await?
-        .is_some()
-    {
-        return Ok(None);
-    }
     let guard = lock_first_commit(repo).await;
     Ok(repositories::commits::head_commit_maybe_async(repo)
         .await?
