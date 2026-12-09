@@ -4539,6 +4539,7 @@ dependencies = [
  "polars",
  "polars-arrow",
  "polars-buffer",
+ "polars-parquet-format",
  "qsv-sniffer",
  "rand 0.10.3",
  "rayon",

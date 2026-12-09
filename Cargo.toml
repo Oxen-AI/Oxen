@@ -122,6 +122,7 @@ percent-encoding = "2.1"
 polars = { version = "0.55.2", features = ["lazy", "parquet", "json", "ipc", "ipc_streaming", "dtype-full", "timezones", "random", "cloud", "aws"] }
 polars-arrow = { version = "0.55.2", default-features = false }
 polars-buffer = "0.55.2"
+polars-parquet-format = "0.1.0"
 # Only oxen-py may reach pyo3. pyo3's build script reruns when PATH or the active venv changes, so a
 # dependency that puts pyo3 under polars (pyo3-polars does, through polars-error's `python`
 # feature) rebuilds all of polars whenever the shell's PATH or venv changes.

@@ -109,6 +109,7 @@ pathdiff = { workspace = true }
 polars = { workspace = true }
 polars-arrow = { workspace = true, features = ["io_ipc"] }
 polars-buffer = { workspace = true }
+polars-parquet-format = { workspace = true }
 qsv-sniffer = { workspace = true }
 rand = { workspace = true }
 rayon = { workspace = true }
