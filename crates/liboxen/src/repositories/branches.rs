@@ -496,8 +496,10 @@ mod tests {
     use std::path::Path;
 
     use crate::constants::DEFAULT_BRANCH_NAME;
+    use crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path;
     use crate::core::refs::with_ref_manager;
     use crate::error::OxenError;
+    use crate::model::Branch;
     use crate::{repositories, test, util};
 
     #[tokio::test]
@@ -768,126 +770,56 @@ mod tests {
         .ok_or_else(|| OxenError::basic_str(format!("server repo not found for {name}")))
     }
 
-    // Both server ref-advance paths, branch update and new-branch create, must refuse to point a ref
-    // at a commit whose newly-added blob is missing.
+    // Every server ref-advance path (branch update, create at a commit, create from a branch)
+    // refuses to point a ref at a commit the server can't serve: one whose newly-added blob is
+    // missing, or one whose objects are all present but whose dir-hashes index is missing. The
+    // dir-hashes check lives in the shared `verify_advance_to`, so its update case covers every
+    // path. commit2 loses only its dir-hashes index and commit3 only c.txt's blob, so each refusal
+    // names its own defect.
     #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
     #[tokio::test]
-    async fn test_ref_advance_gates_reject_incomplete_commit() -> Result<(), OxenError> {
-        test::run_empty_local_repo_test_async(|repo| async {
-            let mut repo = repo;
-
-            // commit1 is complete; commit2 adds b.txt.
-            let a_path = repo.path.join("a.txt");
-            test::write_txt_file_to_path(&a_path, "alpha")?;
-            repositories::add(&repo, &a_path).await?;
-            let commit1 = repositories::commit(&repo, "add a.txt")?;
-
-            // Create the remote repo and point the local one at it
-            let remote_repo = test::connect_remote_repo(&mut repo).await?;
+    async fn test_ref_advance_gates_refuse_unservable_commits() -> Result<(), OxenError> {
+        test::run_empty_remote_repo_test(|mut repo, remote_repo| async move {
+            // Three complete commits, each adding one file, all pushed.
+            let mut commits = Vec::new();
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                let path = repo.path.join(name);
+                test::write_txt_file_to_path(&path, name)?;
+                repositories::add(&repo, &path).await?;
+                commits.push(repositories::commit(&repo, &format!("add {name}"))?);
+            }
+            test::attach_remote_repo(&mut repo, &remote_repo)?;
             repositories::push(&repo).await?;
-
-            let b_path = repo.path.join("b.txt");
-            test::write_txt_file_to_path(&b_path, "beta")?;
-            repositories::add(&repo, &b_path).await?;
-            let commit2 = repositories::commit(&repo, "add b.txt")?;
-            repositories::push(&repo).await?;
-
-            // The server loses b.txt's blob — referenced only by commit2.
-            let b_hash = repositories::tree::get_node_by_path(&repo, &commit2, "b.txt")?
-                .expect("b.txt in commit2")
-                .file()?
-                .hash()
-                .to_string();
-            let server = server_repo(&repo.dirname())?;
-            server.version_store().delete_version(&b_hash).await?;
-
-            // Resetting back to the complete commit1 is allowed (it adds nothing missing).
-            crate::api::client::branches::update(&remote_repo, DEFAULT_BRANCH_NAME, &commit1, None)
-                .await?;
-            let head = crate::api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
-                .await?
-                .expect("main exists");
-            assert_eq!(head.commit_id, commit1.id);
-
-            // update gate: re-advancing main to commit2 must be rejected.
-            let update_result = crate::api::client::branches::update(
-                &remote_repo,
-                DEFAULT_BRANCH_NAME,
-                &commit2,
-                None,
-            )
-            .await;
-            assert!(
-                update_result.is_err(),
-                "update onto a commit with a missing added blob must be rejected"
-            );
-            let head = crate::api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
-                .await?
-                .expect("main exists");
-            assert_eq!(
-                head.commit_id, commit1.id,
-                "update must not advance main onto an incomplete commit"
-            );
-
-            // create gate: creating a new branch at commit2 (main is at the complete commit1) must
-            // be rejected, and the branch must not be created.
-            let create_result = crate::api::client::branches::create_from_commit(
-                &remote_repo,
-                "at-commit2",
-                &commit2,
-            )
-            .await;
-            assert!(
-                create_result.is_err(),
-                "creating a branch at a commit with a missing added blob must be rejected"
-            );
-            assert!(
-                crate::api::client::branches::get_by_name(&remote_repo, "at-commit2")
-                    .await?
-                    .is_none(),
-                "a rejected create must not leave the branch behind"
-            );
-
-            crate::api::client::repositories::delete(&remote_repo).await?;
-            Ok(())
-        })
-        .await
-    }
-
-    // The gate also refuses a commit whose objects are all present but whose dir-hashes index is
-    // missing — the tree can't be served by path without it. The check lives in the shared
-    // `verify_advance_to`, so exercising the update gate covers both ref-advance paths. The test
-    // also moves a branch named `release/merge`, which a PUT reaches like any other branch.
-    #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
-    #[tokio::test]
-    async fn test_ref_advance_gate_requires_dir_hashes() -> Result<(), OxenError> {
-        test::run_empty_local_repo_test_async(|repo| async {
-            let mut repo = repo;
-
-            let a_path = repo.path.join("a.txt");
-            test::write_txt_file_to_path(&a_path, "alpha")?;
-            repositories::add(&repo, &a_path).await?;
-            let commit1 = repositories::commit(&repo, "add a.txt")?;
-
-            // Create the remote repo and point the local one at it
-            let remote_repo = test::connect_remote_repo(&mut repo).await?;
-            repositories::push(&repo).await?;
-
-            // commit2 is pushed complete: every node and blob it adds is on the server.
-            let b_path = repo.path.join("b.txt");
-            test::write_txt_file_to_path(&b_path, "beta")?;
-            repositories::add(&repo, &b_path).await?;
-            let commit2 = repositories::commit(&repo, "add b.txt")?;
-            repositories::push(&repo).await?;
+            let [commit1, commit2, commit3] = &commits[..] else {
+                unreachable!("three commits were made");
+            };
+            let main_head = async || {
+                crate::api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
+                    .await
+                    .map(|branch| branch.expect("main exists").commit_id)
+            };
+            // The gate answers a 400 whose message starts with the title of the defect it found.
+            let refused_for = |result: &Result<Branch, OxenError>, title: &str| {
+                matches!(
+                    result,
+                    Err(OxenError::HttpStatusError {
+                        status: StatusCode::BAD_REQUEST,
+                        message,
+                        ..
+                    }) if message.starts_with(title)
+                )
+            };
+            let missing_index = "Commit directory index missing on server";
+            let missing_objects = "Commit references objects missing on server";
 
             // A PUT to a branch whose name ends in `/merge` moves that branch like any other.
             let merge_named = "release/merge";
-            crate::api::client::branches::create_from_commit(&remote_repo, merge_named, &commit1)
+            crate::api::client::branches::create_from_commit(&remote_repo, merge_named, commit1)
                 .await?;
             crate::api::client::branches::update(
                 &remote_repo,
                 merge_named,
-                &commit2,
+                commit2,
                 Some(&commit1.id),
             )
             .await?;
@@ -899,132 +831,131 @@ mod tests {
                 "an update of release/merge moves that branch"
             );
 
-            // Reset main to commit1 from the head it is at, then remove commit2's dir-hashes index
-            // on the server.
-            crate::api::client::branches::update(
+            // "src" points at commit3 while it is complete.
+            crate::api::client::branches::create_from_branch(
                 &remote_repo,
+                "src",
                 DEFAULT_BRANCH_NAME,
-                &commit1,
-                Some(&commit2.id),
             )
             .await?;
 
-            // An update from a head main has moved past is refused with a 409, and main stays.
-            let stale = crate::api::client::branches::update(
+            // The server loses c.txt's blob, referenced only by commit3.
+            let c_hash = repositories::tree::get_file_by_path(&repo, commit3, "c.txt")?
+                .expect("c.txt in commit3")
+                .hash()
+                .to_string();
+            let server = server_repo(&repo.dirname())?;
+            server.version_store().delete_version(&c_hash).await?;
+
+            // Resetting main back to the complete commit1 is allowed (it adds nothing missing).
+            crate::api::client::branches::update(
                 &remote_repo,
                 DEFAULT_BRANCH_NAME,
-                &commit2,
-                Some(&commit2.id),
+                commit1,
+                Some(&commit3.id),
             )
-            .await;
-            assert!(
-                matches!(
-                    stale,
-                    Err(OxenError::HttpStatusError {
-                        status: StatusCode::CONFLICT,
-                        ..
-                    })
-                ),
-                "an update from a head main is no longer at is a conflict, got {stale:?}"
-            );
-            let head = crate::api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
-                .await?
-                .expect("main exists");
+            .await?;
             assert_eq!(
-                head.commit_id, commit1.id,
-                "a refused update must not move main"
+                main_head().await?,
+                commit1.id,
+                "resetting main onto the complete commit1 is allowed"
             );
 
-            let server = server_repo(&repo.dirname())?;
-            let dir_hashes =
-                crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path(&server, &commit2);
-            util::fs::remove_dir_all(&dir_hashes)?;
+            // An update from a head main has moved off is refused with a 409 and main stays,
+            // whether the update targets that head or another commit.
+            for (target, from) in [(commit2, commit2), (commit2, commit3)] {
+                let stale = crate::api::client::branches::update(
+                    &remote_repo,
+                    DEFAULT_BRANCH_NAME,
+                    target,
+                    Some(&from.id),
+                )
+                .await;
+                assert!(
+                    matches!(
+                        stale,
+                        Err(OxenError::HttpStatusError {
+                            status: StatusCode::CONFLICT,
+                            ..
+                        })
+                    ),
+                    "an update from a head main is no longer at is a conflict, got {stale:?}"
+                );
+                assert_eq!(
+                    main_head().await?,
+                    commit1.id,
+                    "a refused update must not move main"
+                );
+            }
 
-            // Re-advancing main to commit2 must be rejected even though its objects are all
-            // present, and main must stay at commit1.
+            // commit2's objects are all present, but without its dir-hashes index an advance
+            // onto it is refused.
+            util::fs::remove_dir_all(dir_hash_db_path(&server, commit2))?;
             let result = crate::api::client::branches::update(
                 &remote_repo,
                 DEFAULT_BRANCH_NAME,
-                &commit2,
+                commit2,
                 None,
             )
             .await;
             assert!(
-                result.is_err(),
-                "advance onto a commit missing its dir-hashes index must be rejected"
+                refused_for(&result, missing_index),
+                "an advance onto a commit missing its dir-hashes index is refused: {result:?}"
             );
-            let head = crate::api::client::branches::get_by_name(&remote_repo, DEFAULT_BRANCH_NAME)
-                .await?
-                .expect("main exists");
             assert_eq!(
-                head.commit_id, commit1.id,
+                main_head().await?,
+                commit1.id,
                 "a rejected advance must not move main"
             );
 
-            crate::api::client::repositories::delete(&remote_repo).await?;
-            Ok(())
-        })
-        .await
-    }
+            // Advancing main to commit3, whose c.txt blob is gone, is refused.
+            let update_result = crate::api::client::branches::update(
+                &remote_repo,
+                DEFAULT_BRANCH_NAME,
+                commit3,
+                None,
+            )
+            .await;
+            assert!(
+                refused_for(&update_result, missing_objects),
+                "an update onto a commit missing an added blob is refused: {update_result:?}"
+            );
+            assert_eq!(
+                main_head().await?,
+                commit1.id,
+                "update must not advance main onto an incomplete commit"
+            );
 
-    // Creating a branch *from another branch* is a ref advance too: it must refuse when the source
-    // branch's head commit is missing an added blob, just like commit-based creation.
-    #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
-    #[tokio::test]
-    async fn test_ref_advance_gate_rejects_create_from_incomplete_branch() -> Result<(), OxenError>
-    {
-        test::run_empty_local_repo_test_async(|repo| async {
-            let mut repo = repo;
-
-            let a_path = repo.path.join("a.txt");
-            test::write_txt_file_to_path(&a_path, "alpha")?;
-            repositories::add(&repo, &a_path).await?;
-            let commit1 = repositories::commit(&repo, "add a.txt")?;
-
-            // Create the remote repo and point the local one at it
-            let remote_repo = test::connect_remote_repo(&mut repo).await?;
-            repositories::push(&repo).await?;
-
-            let b_path = repo.path.join("b.txt");
-            test::write_txt_file_to_path(&b_path, "beta")?;
-            repositories::add(&repo, &b_path).await?;
-            let commit2 = repositories::commit(&repo, "add b.txt")?;
-            repositories::push(&repo).await?;
-
-            // "src" points at the complete commit2; then main resets to commit1 so the gate below
-            // diffs commit2 against commit1 and actually inspects b.txt.
-            crate::api::client::branches::create_from_branch(&remote_repo, "src", DEFAULT_BRANCH_NAME)
-                .await?;
-            crate::api::client::branches::update(&remote_repo, DEFAULT_BRANCH_NAME, &commit1, None)
-                .await?;
-
-            // The server loses b.txt's blob — referenced only by commit2 (src's head).
-            let b_hash = repositories::tree::get_node_by_path(&repo, &commit2, "b.txt")?
-                .expect("b.txt in commit2")
-                .file()?
-                .hash()
-                .to_string();
-            let server = server_repo(&repo.dirname())?;
-            server.version_store().delete_version(&b_hash).await?;
-
-            // Creating a branch from "src" (head = the now-incomplete commit2) must be rejected, and
-            // the new branch must not be created.
-            let result =
+            // The create gates check what a new branch adds over main's head, commit1, so they
+            // reach c.txt: a branch at commit3, or from "src" (at commit3), is refused and not
+            // created.
+            let create_result = crate::api::client::branches::create_from_commit(
+                &remote_repo,
+                "at-commit3",
+                commit3,
+            )
+            .await;
+            assert!(
+                refused_for(&create_result, missing_objects),
+                "a branch at a commit missing an added blob is refused: {create_result:?}"
+            );
+            let from_branch_result =
                 crate::api::client::branches::create_from_branch(&remote_repo, "derived", "src")
                     .await;
             assert!(
-                result.is_err(),
-                "create-from-branch off a source whose head is missing an added blob must be rejected"
+                refused_for(&from_branch_result, missing_objects),
+                "a branch from a head missing an added blob is refused: {from_branch_result:?}"
             );
-            assert!(
-                crate::api::client::branches::get_by_name(&remote_repo, "derived")
-                    .await?
-                    .is_none(),
-                "a rejected create-from-branch must not leave the branch behind"
-            );
+            for name in ["at-commit3", "derived"] {
+                assert!(
+                    crate::api::client::branches::get_by_name(&remote_repo, name)
+                        .await?
+                        .is_none(),
+                    "a rejected create must not leave {name} behind"
+                );
+            }
 
-            crate::api::client::repositories::delete(&remote_repo).await?;
-            Ok(())
+            Ok(remote_repo)
         })
         .await
     }
