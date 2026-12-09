@@ -296,6 +296,17 @@ fn reload(workspace: &Workspace) -> Result<Workspace, OxenError> {
         .ok_or_else(|| OxenError::WorkspaceNotFound(workspace.id.clone().into()))
 }
 
+/// Fails with `WorkspaceNotEditable` for a workspace that holds a read-only index of its commit,
+/// whose indexes answer queries on the files they were built from, so nothing may stage a change in
+/// it or move it to another commit.
+fn ensure_editable(workspace: &Workspace) -> Result<(), OxenError> {
+    if workspace.is_editable {
+        Ok(())
+    } else {
+        Err(OxenError::WorkspaceNotEditable(workspace.id.clone()))
+    }
+}
+
 /// Wait for `workspace`'s lock and take it, without holding a thread while it waits, and without
 /// loading the workspace again, for a delete that must not depend on its config. Dropping the
 /// future before it resolves leaves the lock to the next waiter.
@@ -376,11 +387,20 @@ pub(crate) async fn wait_for_lock_waiter(workspace: &Workspace) {
 
 /// Wait for `workspace`'s lock and take it, holding no thread while it waits, and load the
 /// workspace as it is once it has the lock, for the edit to work on. Fails with
-/// `WorkspaceNotFound` when the workspace is gone by then. Dropping the future before it resolves
+/// `WorkspaceNotFound` when the workspace is gone by then, and with `WorkspaceNotEditable` for a
+/// workspace that holds a read-only index of its commit. Dropping the future before it resolves
 /// leaves the lock to the next waiter.
 pub async fn lock_workspace(
     workspace: &Workspace,
 ) -> Result<(WorkspaceGuard, Workspace), OxenError> {
+    let (guard, current) = lock_and_reload(workspace).await?;
+    ensure_editable(&current)?;
+    Ok((guard, current))
+}
+
+/// [`lock_workspace`] for an edit to a data frame's index alone, which also takes a workspace that
+/// holds a read-only index of its commit.
+async fn lock_and_reload(workspace: &Workspace) -> Result<(WorkspaceGuard, Workspace), OxenError> {
     let guard = take_workspace_lock(workspace).await;
     let workspace = workspace.clone();
     let current = tasks::spawn_blocking(move || reload(&workspace)).await??;
@@ -390,7 +410,8 @@ pub async fn lock_workspace(
 /// Run `edit` while it has `workspace`'s lock. The edit runs as a task of its own, so it finishes, and
 /// keeps the lock until it does, even when the caller stops waiting for it.
 /// `edit` gets the workspace as loaded once the lock is taken, and the guard to pass to the
-/// `_locked` functions it calls.
+/// `_locked` functions it calls. Fails with `WorkspaceNotEditable`, running nothing, for a
+/// workspace that holds a read-only index of its commit.
 pub(crate) async fn with_workspace_lock<T, Fut>(
     workspace: &Workspace,
     edit: impl FnOnce(Workspace, Arc<WorkspaceGuard>) -> Fut + Send + 'static,
@@ -402,6 +423,25 @@ where
     let workspace = workspace.clone();
     tasks::spawn(async move {
         let (guard, workspace) = lock_workspace(&workspace).await?;
+        let guard = Arc::new(guard);
+        edit(workspace, Arc::clone(&guard)).await
+    })
+    .await?
+}
+
+/// [`with_workspace_lock`] for an edit to a data frame's index alone, which also runs on a
+/// workspace that holds a read-only index of its commit.
+pub(crate) async fn with_index_lock<T, Fut>(
+    workspace: &Workspace,
+    edit: impl FnOnce(Workspace, Arc<WorkspaceGuard>) -> Fut + Send + 'static,
+) -> Result<T, OxenError>
+where
+    Fut: Future<Output = Result<T, OxenError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let workspace = workspace.clone();
+    tasks::spawn(async move {
+        let (guard, workspace) = lock_and_reload(&workspace).await?;
         let guard = Arc::new(guard);
         edit(workspace, Arc::clone(&guard)).await
     })
@@ -474,6 +514,21 @@ pub(crate) async fn with_branch_lock<T: Send + 'static>(
 /// is taken, with the workspace loaded on that thread. No thread is tied up while the edit waits
 /// for the lock.
 pub(crate) async fn with_workspace_lock_blocking<T>(
+    workspace: &Workspace,
+    edit: impl FnOnce(&Workspace, &Arc<WorkspaceGuard>) -> Result<T, OxenError> + Send + 'static,
+) -> Result<T, OxenError>
+where
+    T: Send + 'static,
+{
+    with_index_lock_blocking(workspace, move |workspace, guard| {
+        ensure_editable(workspace)?;
+        edit(workspace, guard)
+    })
+    .await
+}
+
+/// [`with_index_lock`] for an edit that blocks, as [`with_workspace_lock_blocking`] runs one.
+pub(crate) async fn with_index_lock_blocking<T>(
     workspace: &Workspace,
     edit: impl FnOnce(&Workspace, &Arc<WorkspaceGuard>) -> Result<T, OxenError> + Send + 'static,
 ) -> Result<T, OxenError>

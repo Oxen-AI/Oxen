@@ -40,7 +40,8 @@ struct CommitGuard {
 }
 
 /// Commit what `workspace` stages onto `branch_name`, refusing with `BranchNotFound` when no such
-/// branch exists.
+/// branch exists, and with `WorkspaceNotEditable` for a workspace that holds a read-only index of
+/// its commit.
 pub async fn commit(
     workspace: &Workspace,
     new_commit: &NewCommitBody,
@@ -250,10 +251,6 @@ fn rebase_locked(
     branch_name: &str,
     guard: &WorkspaceGuard,
 ) -> Result<Workspace, OxenError> {
-    // A read-only workspace is found by the commit it indexes, so it stays on that commit.
-    if !workspace.is_editable {
-        return Err(OxenError::WorkspaceNotEditable(workspace.id.clone()));
-    }
     let branch = repositories::branches::get_by_name(&workspace.base_repo, branch_name)?;
     if branch.commit_id == workspace.commit.id {
         return Ok(workspace.clone());
