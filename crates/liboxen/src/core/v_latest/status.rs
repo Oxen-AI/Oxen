@@ -325,23 +325,15 @@ fn maybe_add_schemas(node: &FileNode, staged_data: &mut StagedData) -> Result<()
     Ok(())
 }
 
+/// Every staged entry, grouped under its parent directory, with the number of entries read.
 pub fn read_staged_entries(
-    repo: &LocalRepository,
-    db: &DB,
-    read_progress: &ProgressBar,
-) -> Result<(HashMap<PathBuf, Vec<StagedMerkleTreeNode>>, usize), OxenError> {
-    read_staged_entries_below_path(repo, db, Path::new(""), read_progress)
-}
-
-/// Duplicate function using staged db manager in workspaces
-pub fn read_staged_entries_with_staged_db_manager(
     repo: &LocalRepository,
     read_progress: &ProgressBar,
 ) -> Result<(HashMap<PathBuf, Vec<StagedMerkleTreeNode>>, usize), OxenError> {
     read_staged_entries_below_path_with_staged_db_manager(repo, Path::new(""), read_progress)
 }
 
-/// Duplicate function using staged db manager in workspaces
+/// [`read_staged_entries`] for the entries at or below `start_path`.
 pub fn read_staged_entries_below_path_with_staged_db_manager(
     repo: &LocalRepository,
     start_path: impl AsRef<Path>,

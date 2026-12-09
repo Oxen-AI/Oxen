@@ -93,6 +93,14 @@
 //! the branch under it, and fails if the branch is no longer where it was built. Writes to different
 //! branches never wait on each other. A workspace commit takes its workspace's lock before the
 //! branch lock, and nothing takes a workspace lock while it holds a branch lock.
+//!
+//! # First-commit lock
+//!
+//! Every server write that makes a repository's first commit holds that repository's first-commit
+//! lock, from [`lock_if_no_commit`], from its check that the repository has no commit through the
+//! commit and the branch it targets, so two such writes take turns and the later one finds both.
+//! Every upload checks under the lock, so one never sees the commit before its branch. It is taken
+//! while a [`WriteInFlight`] is held, and never together with a branch or workspace lock.
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -408,20 +416,26 @@ where
     .await?
 }
 
-/// A branch, as its repository's path and its name.
-type BranchKey = (PathBuf, String);
+/// What one of the keyed locks guards.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum LockKey {
+    /// A branch, as its repository's path and its name.
+    Branch(PathBuf, String),
+    /// A repository's first commit, as the repository's path.
+    FirstCommit(PathBuf),
+}
 
-/// The branch locks. An entry stays while a holder or a waiter has its mutex.
-static BRANCH_LOCKS: LazyLock<Mutex<HashMap<BranchKey, Arc<AsyncMutex<()>>>>> =
+/// The keyed locks. An entry stays while a holder or a waiter has its mutex.
+static KEYED_LOCKS: LazyLock<Mutex<HashMap<LockKey, Arc<AsyncMutex<()>>>>> =
     LazyLock::new(Default::default);
 
-/// Removes a branch's entry from [`BRANCH_LOCKS`] when it drops, if no holder or waiter has the
+/// Removes a key's entry from [`KEYED_LOCKS`] when it drops, if no holder or waiter has the
 /// entry's mutex by then.
-struct RemoveIfUnused(BranchKey);
+struct RemoveIfUnused(LockKey);
 
 impl Drop for RemoveIfUnused {
     fn drop(&mut self) {
-        let mut locks = BRANCH_LOCKS.lock();
+        let mut locks = KEYED_LOCKS.lock();
         if locks
             .get(&self.0)
             .is_some_and(|lock| Arc::strong_count(lock) == 1)
@@ -431,9 +445,20 @@ impl Drop for RemoveIfUnused {
     }
 }
 
-/// One branch's lock, which this keeps until it drops.
-#[must_use = "the branch lock is released the moment this drops"]
-pub(crate) struct BranchGuard {
+/// Wait for `key`'s lock and take it.
+async fn lock_key(key: LockKey) -> KeyedLockGuard {
+    // Declared before the wait, so a canceled wait releases the mutex before the entry is checked.
+    let entry = RemoveIfUnused(key.clone());
+    let lock = Arc::clone(KEYED_LOCKS.lock().entry(key).or_default());
+    KeyedLockGuard {
+        _lock: lock.lock_owned().await,
+        _entry: entry,
+    }
+}
+
+/// One of the keyed locks, which this keeps until it drops.
+#[must_use = "the lock is released the moment this drops"]
+pub struct KeyedLockGuard {
     // Dropped first, so the entry is checked once the lock is released.
     _lock: OwnedMutexGuard<()>,
     _entry: RemoveIfUnused,
@@ -441,15 +466,28 @@ pub(crate) struct BranchGuard {
 
 /// Wait for `branch`'s lock in `repo` and take it, without holding a thread while it waits.
 /// Dropping the future before it resolves leaves the lock to the next waiter.
-pub(crate) async fn lock_branch(repo: &LocalRepository, branch: &str) -> BranchGuard {
-    let key = (repo.path.clone(), branch.to_string());
-    // Declared before the wait, so a canceled wait releases the mutex before the entry is checked.
-    let entry = RemoveIfUnused(key.clone());
-    let lock = Arc::clone(BRANCH_LOCKS.lock().entry(key).or_default());
-    BranchGuard {
-        _lock: lock.lock_owned().await,
-        _entry: entry,
-    }
+pub(crate) async fn lock_branch(repo: &LocalRepository, branch: &str) -> KeyedLockGuard {
+    lock_key(LockKey::Branch(repo.path.clone(), branch.to_string())).await
+}
+
+/// Wait for `repo`'s first-commit lock and take it, without holding a thread while it waits.
+/// Dropping the future before it resolves leaves the lock to the next waiter.
+pub(crate) async fn lock_first_commit(repo: &LocalRepository) -> KeyedLockGuard {
+    lock_key(LockKey::FirstCommit(repo.path.clone())).await
+}
+
+/// `repo`'s first-commit lock while `repo` has no commit, or `None` once it has one. The caller
+/// makes the first commit while it holds the guard. The check waits for the lock even when `repo`
+/// has a commit, since a first upload publishes its commit before it creates the branch it
+/// targets, and a caller that saw the commit early would not find that branch.
+pub async fn lock_if_no_commit(
+    repo: &LocalRepository,
+) -> Result<Option<KeyedLockGuard>, OxenError> {
+    let guard = lock_first_commit(repo).await;
+    Ok(repositories::commits::head_commit_maybe_async(repo)
+        .await?
+        .is_none()
+        .then_some(guard))
 }
 
 /// Run `write` on a blocking thread, with `repo` and `branch`, while it has `branch`'s lock in
@@ -496,10 +534,10 @@ pub(crate) async fn wait_for_branch_lock_waiters(
     branch: &str,
     waiters: usize,
 ) {
-    let key = (repo.path.clone(), branch.to_string());
+    let key = LockKey::Branch(repo.path.clone(), branch.to_string());
     // The registry's handle, the holder's, and one per waiter.
     wait_until("writes should wait on the branch's lock", || {
-        BRANCH_LOCKS.lock().get(&key).map_or(0, Arc::strong_count) >= 2 + waiters
+        KEYED_LOCKS.lock().get(&key).map_or(0, Arc::strong_count) >= 2 + waiters
     })
     .await;
 }
@@ -635,9 +673,9 @@ mod tests {
             drop(main_guard);
             write.await??;
             assert!(
-                !BRANCH_LOCKS
+                !KEYED_LOCKS
                     .lock()
-                    .contains_key(&(repo.path.clone(), "main".to_string())),
+                    .contains_key(&LockKey::Branch(repo.path.clone(), "main".to_string())),
                 "the last user of a branch's lock, a canceled waiter included, leaves no entry"
             );
             Ok(())

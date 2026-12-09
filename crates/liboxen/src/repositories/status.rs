@@ -1018,7 +1018,7 @@ mod tests {
             let new_path = util::fs::path_relative_to_dir(&new_file, repo_path)?;
             assert_eq!(
                 status.modified_files,
-                HashSet::from([relative_path, new_path]),
+                HashSet::from([relative_path, new_path.clone()]),
                 "a staged edit or addition edited again is modified"
             );
 
@@ -1048,6 +1048,20 @@ mod tests {
                     (ChangeType::Added, "New, edited after staging".to_string()),
                 ],
                 "a staged addition is the baseline for an edit made after it"
+            );
+
+            // Each command that opens the staged db after a diff in the same process shares the
+            // handle the diff left open. Holding a manager keeps that handle open even if other
+            // tests in the process push it out of the registry's warm set.
+            let _open = crate::core::staged::get_staged_db_manager(&repo)?;
+            repositories::restore(&repo, RestoreOpts::from_staged_path(&new_file)).await?;
+            repositories::add(&repo, &new_file).await?;
+            repositories::rm(&repo, &RmOpts::from_staged_path(&new_file)).await?;
+            repositories::add(&repo, &new_file).await?;
+            let commit = repositories::commit(&repo, "staged after a diff")?;
+            assert!(
+                repositories::entries::get_file(&repo, &commit, &new_path)?.is_some(),
+                "the commit records the staged addition"
             );
 
             Ok(())

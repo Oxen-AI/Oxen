@@ -166,6 +166,7 @@ pub async fn create_initial_commit(
     user: &User,
     message: &str,
 ) -> Result<Commit, OxenError> {
+    let _first_commit = repo_locks::lock_first_commit(repo).await;
     let (repo, branch_name, user, message) = (
         repo.clone(),
         branch_name.to_string(),

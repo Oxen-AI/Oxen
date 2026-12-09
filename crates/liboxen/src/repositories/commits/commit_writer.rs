@@ -15,15 +15,15 @@ use time::OffsetDateTime;
 
 use crate::config::UserConfig;
 use crate::constants::DEFAULT_BRANCH_NAME;
+use crate::constants::HEAD_FILE;
 use crate::constants::MERGE_HEAD_FILE;
 use crate::constants::ORIG_HEAD_FILE;
-use crate::constants::{HEAD_FILE, STAGED_DIR};
 use crate::core::db;
 use crate::core::db::key_val::str_val_db;
 use crate::core::db::merkle_node::MerkleNodeDB;
 use crate::core::refs::with_ref_manager;
+use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::index::CommitMerkleTree;
-use crate::core::v_latest::status;
 use crate::error::OxenError;
 use crate::model::MerkleHash;
 use crate::model::MerkleTreeNodeType;
@@ -169,15 +169,9 @@ pub(crate) fn commit_with_cfg(
     let start_time = Instant::now();
     let message = message.as_ref();
 
-    // Read the staged files from the staged db
-    let opts = db::key_val::opts::default();
-    let staged_db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    log::debug!("commit_with_cfg staged db path: {staged_db_path:?}");
-    let staged_db: DB = DB::open(&opts, dunce::simplified(&staged_db_path))?;
-
     // Read all the staged entries
-    let (dir_entries, total_changes) =
-        status::read_staged_entries(repo, &staged_db, commit_progress_bar)?;
+    let (dir_entries, total_changes, staged_snapshot) =
+        get_staged_db_manager(repo)?.read_staged_entries_for_commit(commit_progress_bar)?;
     commit_progress_bar.set_message(format!("Committing {total_changes} changes"));
 
     log::debug!("got dir entries: {:?}", dir_entries.len());
@@ -200,10 +194,8 @@ pub(crate) fn commit_with_cfg(
     let maybe_branch_name = branch.map(|b| b.name);
     let commit = commit_dir_entries_new(repo, dir_entries, &new_commit)?;
 
-    // Clear the staged db
-    let staged_db_path = staged_db.path().to_owned();
-    drop(staged_db);
-    util::fs::remove_dir_all(staged_db_path)?;
+    // Unstage what the commit took, keeping anything staged or restaged since it was read
+    get_staged_db_manager(repo)?.remove_unchanged(&staged_snapshot)?;
 
     // Write HEAD file and update branch
     let head_path = util::fs::oxen_hidden_dir(&repo.path).join(HEAD_FILE);

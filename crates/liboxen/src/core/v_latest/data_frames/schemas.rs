@@ -181,7 +181,8 @@ pub fn rm(repo: &LocalRepository, path: impl AsRef<Path>, staged: bool) -> Resul
     }
 
     let path = path.as_ref();
-    let db = get_staged_db(repo)?;
+    let staged_db_manager = get_staged_db_manager(repo)?;
+    let db = staged_db_manager.lock_for_write();
     let key = path.to_string_lossy();
     db.delete(key.as_bytes())?;
 
@@ -195,7 +196,8 @@ pub fn add_schema_metadata(
     metadata: &serde_json::Value,
 ) -> Result<HashMap<PathBuf, Schema>, OxenError> {
     let path = path.as_ref();
-    let db = get_staged_db(repo)?;
+    let staged_db_manager = get_staged_db_manager(repo)?;
+    let db = staged_db_manager.lock_for_write();
 
     let key = path.to_string_lossy();
 
@@ -293,7 +295,8 @@ pub fn add_column_metadata(
     column: impl AsRef<str>,
     metadata: &serde_json::Value,
 ) -> Result<HashMap<PathBuf, Schema>, OxenError> {
-    let db = get_staged_db(repo)?;
+    let staged_db_manager = get_staged_db_manager(repo)?;
+    let db = staged_db_manager.lock_for_write();
     let path = path.as_ref();
     let path = util::fs::path_relative_to_dir(path, &repo.path)?;
 
@@ -412,15 +415,8 @@ pub fn add_column_metadata(
     Ok(results)
 }
 
-pub fn get_staged_db(repo: &LocalRepository) -> Result<DB, OxenError> {
-    let path = staged_db_path(&repo.path)?;
-    let opts = db::key_val::opts::default();
-    let db: DB = DB::open(&opts, dunce::simplified(&path))?;
-    Ok(db)
-}
-
-pub fn get_staged_db_read_only(repo: &LocalRepository) -> Result<Option<DB>, OxenError> {
-    let path = staged_db_path_no_side_effects(&repo.path)?;
+fn get_staged_db_read_only(repo: &LocalRepository) -> Result<Option<DB>, OxenError> {
+    let path = util::fs::oxen_hidden_dir(&repo.path).join(constants::STAGED_DIR);
     let opts = db::key_val::opts::default();
 
     if !path.exists() {
@@ -434,18 +430,4 @@ pub fn get_staged_db_read_only(repo: &LocalRepository) -> Result<Option<DB>, Oxe
             }
         }
     }
-}
-
-pub fn staged_db_path(path: &Path) -> Result<PathBuf, OxenError> {
-    let path = util::fs::oxen_hidden_dir(path).join(Path::new(constants::STAGED_DIR));
-    log::debug!("staged_db_path {path:?}");
-    if !path.exists() {
-        util::fs::create_dir_all(&path)?;
-    }
-    Ok(path)
-}
-
-pub fn staged_db_path_no_side_effects(path: &Path) -> Result<PathBuf, OxenError> {
-    let path = util::fs::oxen_hidden_dir(path).join(Path::new(constants::STAGED_DIR));
-    Ok(path)
 }

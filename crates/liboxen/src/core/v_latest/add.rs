@@ -2,7 +2,7 @@ use filetime::FileTime;
 use futures::stream::{self, Stream, StreamExt};
 use par_stream::prelude::*;
 use parking_lot::Mutex;
-use rocksdb::{DB, WriteBatch};
+use rocksdb::WriteBatch;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -14,8 +14,7 @@ use walkdir::{DirEntry, WalkDir};
 
 use indicatif::{ProgressBar, ProgressStyle};
 
-use crate::constants::{OXEN_HIDDEN_DIR, STAGED_DIR};
-use crate::core::db;
+use crate::constants::OXEN_HIDDEN_DIR;
 use crate::core::oxenignore;
 use crate::core::staged::staged_db_manager::{
     StagedDBManager, delete_empty_staged_ancestors, get_staged_db_manager,
@@ -115,7 +114,7 @@ impl StagedChanges {
     async fn write(
         &self,
         repo: &LocalRepository,
-        staged_db: &Arc<DB>,
+        staged_db: &Arc<StagedDBManager>,
         version_store: &Arc<dyn VersionStore>,
         removed: HashSet<PathBuf>,
     ) -> Result<CumulativeStats, OxenError> {
@@ -147,8 +146,9 @@ impl StagedChanges {
             .map(|(hash, err)| (hash, Some(err)))
             .collect();
 
-        let (repo, db) = (repo.clone(), Arc::clone(staged_db));
+        let (repo, staged_db) = (repo.clone(), Arc::clone(staged_db));
         tasks::spawn_blocking(move || {
+            let db = staged_db.lock_for_write();
             let mut batch = WriteBatch::default();
             let mut stats = CumulativeStats::default();
             let mut dirs: BTreeSet<PathBuf> = dirs.into_iter().collect();
@@ -207,7 +207,9 @@ impl StagedChanges {
             }
             // On Linux the `syncfs` writes the WAL out itself
             db.flush_wal(!cfg!(target_os = "linux"))?;
-            sync_filesystem(db.path())?;
+            let staged_dir = db.path().to_path_buf();
+            drop(db);
+            sync_filesystem(&staged_dir)?;
             if failures.is_empty() {
                 Ok(stats)
             } else {
@@ -282,11 +284,7 @@ pub async fn add<T: AsRef<Path>>(
     // Get the version store from the repository
     let version_store = repo.version_store();
 
-    // Open the staged db once at the beginning and reuse the connection
-    let opts = db::key_val::opts::default();
-    let db_path = repo_path.join(OXEN_HIDDEN_DIR).join(STAGED_DIR);
-
-    let staged_db: Arc<DB> = Arc::new(DB::open(&opts, dunce::simplified(&db_path))?);
+    let staged_db = Arc::new(get_staged_db_manager(repo)?);
 
     let _stats = add_files(repo, &repo_path, &expanded_paths, staged_db, &version_store).await?;
 
@@ -297,7 +295,7 @@ pub async fn add_files(
     repo: &LocalRepository,
     repo_path: &PathBuf,
     paths: &HashSet<PathBuf>, // We assume all paths provided are relative to the repo root
-    staged_db: Arc<DB>,
+    staged_db: Arc<StagedDBManager>,
     version_store: &Arc<dyn VersionStore>,
 ) -> Result<CumulativeStats, OxenError> {
     log::debug!("add files got paths: {:?}", paths.len());
@@ -404,9 +402,7 @@ pub async fn add_dir_except(
     path: PathBuf,
     excluded_hashes: HashSet<MerkleHash>,
 ) -> Result<CumulativeStats, OxenError> {
-    let opts = db::key_val::opts::default();
-    let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
-    let staged_db = Arc::new(DB::open(&opts, dunce::simplified(&db_path))?);
+    let staged_db = Arc::new(get_staged_db_manager(repo)?);
 
     // Get the version store from the repository
     let version_store = repo.version_store();
@@ -435,7 +431,7 @@ async fn process_add_dir(
     repo: &LocalRepository,
     repo_path: &Path,
     maybe_head_commit: &Option<Commit>,
-    staged_db: Arc<DB>,
+    staged_db: Arc<StagedDBManager>,
     path: PathBuf,
     excluded_hashes: HashSet<MerkleHash>,
     gitignore: &Option<Gitignore>,
@@ -762,7 +758,7 @@ async fn add_file_inner(
     repo_path: &PathBuf,
     maybe_head_commit: &Option<Commit>,
     path: &Path,
-    staged_db: &Arc<DB>,
+    staged_db: &Arc<StagedDBManager>,
     mtime_tolerance: Duration,
 ) -> Result<AddOutcome, OxenError> {
     let maybe_dir_node = if let Some(head_commit) = maybe_head_commit {
@@ -851,7 +847,7 @@ pub(super) fn status_against_node(
 fn process_add_file(
     repo_path: &Path,         // Path to the repository
     file_status: &FileStatus, // All the metadata including if the file is added, modified, or deleted
-    staged_db: &DB,
+    staged_db: &StagedDBManager,
     path: &Path, // Path to the file in the repository, or path defined by the user
     merge_conflicts: &HashSet<PathBuf>,
 ) -> Result<AddOutcome, OxenError> {
@@ -884,12 +880,10 @@ fn process_add_file(
     // A file that matches HEAD drops a staged removal or a staged edit it has since reverted, and
     // keeps an entry staging its current content, such as one carrying a schema change
     if status == StagedEntryStatus::Unmodified {
-        let key = relative_path.to_string_lossy();
-        let Some(value) = staged_db.get_pinned(key.as_bytes())? else {
+        let Some(staged) = staged_db.read_staged_entry(&relative_path)? else {
             log::debug!("file has not changed - skipping add");
             return Ok(AddOutcome::Unchanged);
         };
-        let staged: StagedMerkleTreeNode = rmp_serde::from_slice(&value)?;
         if keeps_staged_entry(&staged, &hash)? {
             log::debug!("file matches HEAD - keeping its staged entry");
             return Ok(AddOutcome::Unchanged);
