@@ -157,6 +157,18 @@ mod tests {
                     .await?;
             assert_eq!(workspace.id, workspace_id);
 
+            let meta = api::client::metadata::get_file(
+                &remote_repo,
+                workspace_id,
+                test::test_bounding_box_csv(),
+            )
+            .await?
+            .expect("a committed file has an entry in a workspace that stages nothing");
+            assert!(
+                matches!(meta.entry, EMetadataEntry::MetadataEntry(_)),
+                "a workspace that stages nothing gives its commit's files no status"
+            );
+
             let full_path = local_repo.path.join(file_path);
             util::fs::write(&full_path, b"test content")?;
 
@@ -181,6 +193,14 @@ mod tests {
             assert_eq!(
                 workspace_entry.changes.unwrap().status,
                 StagedEntryStatus::Added
+            );
+
+            let meta = api::client::metadata::get_file(&remote_repo, workspace_id, directory_name)
+                .await?
+                .expect("a committed directory has an entry");
+            assert!(
+                matches!(meta.entry, EMetadataEntry::MetadataEntry(_)),
+                "adding a file to a committed directory does not mark the directory added"
             );
 
             let file_path = test::test_bounding_box_csv();
@@ -208,6 +228,31 @@ mod tests {
             assert_eq!(
                 workspace_entry.changes.unwrap().status,
                 StagedEntryStatus::Modified
+            );
+
+            api::client::workspaces::files::rm_files(
+                &local_repo,
+                &remote_repo,
+                workspace_id,
+                vec![file_path.clone()],
+            )
+            .await?;
+            let meta = api::client::metadata::get_file(&remote_repo, workspace_id, &file_path)
+                .await?
+                .expect("a removed file still has an entry");
+            let EMetadataEntry::WorkspaceMetadataEntry(workspace_entry) = meta.entry else {
+                panic!("Expected workspace metadata entry");
+            };
+            assert_eq!(
+                workspace_entry.changes.unwrap().status,
+                StagedEntryStatus::Removed
+            );
+
+            assert!(
+                api::client::metadata::get_file(&remote_repo, workspace_id, "missing.txt")
+                    .await?
+                    .is_none(),
+                "a path neither the commit nor the workspace has is not found"
             );
 
             Ok(remote_repo)

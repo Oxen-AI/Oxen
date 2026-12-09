@@ -2,10 +2,11 @@ use crate::errors::OxenHttpError;
 use crate::helpers::get_repo_async;
 use crate::params::{app_data, parse_resource_async, path_param};
 
+use liboxen::current_function;
+use liboxen::repositories::{entries, workspaces};
 use liboxen::view::StatusMessage;
 use liboxen::view::entries::EMetadataEntry;
 use liboxen::view::entry_metadata::EMetadataEntryResponseView;
-use liboxen::{current_function, repositories};
 
 use actix_web::{HttpRequest, HttpResponse};
 use utoipa;
@@ -33,13 +34,6 @@ pub async fn file(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpE
     let repo_name = path_param(&req, "repo_name")?.to_string();
     let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
     let resource = parse_resource_async(&req, &repo).await?;
-    let workspace_ref = resource.workspace.as_ref();
-
-    let commit = if let Some(workspace) = workspace_ref {
-        workspace.commit.clone()
-    } else {
-        resource.commit.clone().ok_or(OxenHttpError::NotFound)?
-    };
 
     log::debug!(
         "{} resource {}/{}",
@@ -48,50 +42,19 @@ pub async fn file(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpE
         resource
     );
 
-    log::debug!(
-        "{} resolve commit {} -> '{}'",
-        current_function!(),
-        commit.id,
-        commit.message
-    );
-
-    let meta = if let Some(workspace) = resource.workspace.as_ref() {
-        match repositories::entries::get_meta_entry_async(&repo, &commit, &resource.path).await {
-            Ok(entry) => {
-                let mut entry = repositories::workspaces::populate_entry_with_workspace_data(
-                    resource.path.as_ref(),
-                    entry,
-                    workspace,
-                )
-                .await?;
-                entry.set_resource(Some(resource.clone().into()));
-                EMetadataEntryResponseView {
-                    status: StatusMessage::resource_found(),
-                    entry,
-                }
-            }
-            Err(_) => {
-                let added_entry = repositories::workspaces::get_added_entry(
-                    &repo,
-                    &resource.path,
-                    workspace,
-                    &resource,
-                )
-                .await?;
-                EMetadataEntryResponseView {
-                    status: StatusMessage::resource_found(),
-                    entry: added_entry,
-                }
-            }
-        }
+    let entry = if let Some(workspace) = resource.workspace.as_ref() {
+        let mut entry = workspaces::get_meta_entry_async(&repo, workspace, &resource.path).await?;
+        entry.resource = Some(resource.into());
+        EMetadataEntry::WorkspaceMetadataEntry(entry)
     } else {
-        let mut entry =
-            repositories::entries::get_meta_entry_async(&repo, &commit, &resource.path).await?;
-        entry.resource = Some(resource.clone().into());
-        EMetadataEntryResponseView {
-            status: StatusMessage::resource_found(),
-            entry: EMetadataEntry::MetadataEntry(entry),
-        }
+        let commit = resource.commit.as_ref().ok_or(OxenHttpError::NotFound)?;
+        let mut entry = entries::get_meta_entry_async(&repo, commit, &resource.path).await?;
+        entry.resource = Some(resource.into());
+        EMetadataEntry::MetadataEntry(entry)
+    };
+    let meta = EMetadataEntryResponseView {
+        status: StatusMessage::resource_found(),
+        entry,
     };
 
     Ok(HttpResponse::Ok().json(meta))
