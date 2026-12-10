@@ -175,14 +175,15 @@ pub(crate) fn write_commit_with_tree_of(
     let root_dir = repositories::tree::get_root_dir(&tree_commit)?.dir()?;
     let claimed = ClaimedCommitNode::claim(repo, new_commit)?;
     let node = claimed.node();
+    // Copy `tree_of`'s path -> dir hash mapping so path-based tree lookups work for the new commit.
+    // It goes first, so a failed copy leaves no commit node behind to block a retry.
+    repositories::tree::cp_dir_hashes_to(repo, tree_of, *node.hash())?;
     let mut commit_db =
         MerkleNodeDB::open_read_write(repo.merkle_node_store(), node, Some(tree_of))?;
     // The tree is content-addressed, so the new commit's tree equals `tree_of`'s tree without any
     // tree rebuild or copy.
     commit_db.add_child(&root_dir)?;
     commit_db.close()?;
-    // Copy `tree_of`'s path -> dir hash mapping so path-based tree lookups work for the new commit.
-    repositories::tree::cp_dir_hashes_to(repo, tree_of, *node.hash())?;
     Ok(node.to_commit())
 }
 

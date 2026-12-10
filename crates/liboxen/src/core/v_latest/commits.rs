@@ -320,17 +320,18 @@ pub fn create_initial_commit(
         data_type_sizes: HashMap::new(),
     })?;
 
-    // Open the commit database and add the root directory
-    let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), commit_node, None)?;
-    commit_db.add_child(&dir_node)?;
-    commit_db.close()?;
-
-    // Initialize the dir_hash_db with the root directory hash
+    // Initialize the dir_hash_db with the root directory hash. It goes before the commit node, so
+    // a failure here leaves no commit node behind to block a retry.
     let commit_id_string = commit_id.to_string();
     let dir_hash_db_path =
         CommitMerkleTree::dir_hash_db_path_from_commit_id(repo, &commit_id_string);
     let dir_hash_db: DB = DB::open(&opts::default(), dunce::simplified(&dir_hash_db_path))?;
     str_val_db::put(&dir_hash_db, "", &dir_node.hash().to_string())?;
+
+    // Open the commit database and add the root directory
+    let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), commit_node, None)?;
+    commit_db.add_child(&dir_node)?;
+    commit_db.close()?;
 
     // Create the branch pointing to this commit
     with_ref_manager(repo, |manager| {
@@ -1197,6 +1198,37 @@ mod tests {
                 matches!(zero_padded, Some(OxenError::InternalError(_))),
                 "a parent id spelled other than as its commit's id should be refused, since the \
                  id would hash that spelling, got {zero_padded:?}"
+            );
+
+            // A dir hash copy that fails leaves no commit node behind, so a retry of the same
+            // commit in the same second is not refused as a taken id.
+            let blocked = NewCommit {
+                parent_ids: vec![shared.id.clone()],
+                message: "blocked dir hash copy".to_string(),
+                author: "Ox".to_string(),
+                email: "ox@oxen.ai".to_string(),
+                timestamp: shared.timestamp,
+            };
+            let blocked_id = commit_writer::compute_commit_id(&blocked)?;
+            let blocker =
+                CommitMerkleTree::dir_hash_db_path_from_commit_id(&repo, &blocked_id.to_string());
+            util::fs::create_dir_all(blocker.parent().expect("the dir hash path has a parent"))?;
+            std::fs::write(&blocker, "a file where the dir hash copy goes")?;
+            let tree_of: MerkleHash = shared.id.parse()?;
+            assert!(
+                commit_writer::write_commit_with_tree_of(&repo, blocked.clone(), tree_of).is_err(),
+                "the dir hash copy should fail onto a file"
+            );
+            assert!(
+                !repo.merkle_node_store().exists(&blocked_id)?,
+                "a failed dir hash copy should leave no commit node behind"
+            );
+            std::fs::remove_file(&blocker)?;
+            let retried = commit_writer::write_commit_with_tree_of(&repo, blocked, tree_of)?;
+            assert_eq!(
+                retried.id,
+                blocked_id.to_string(),
+                "the retry should store the commit under the id the failed attempt computed"
             );
             Ok(())
         })
