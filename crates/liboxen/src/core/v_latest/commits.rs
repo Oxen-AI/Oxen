@@ -1183,10 +1183,20 @@ mod tests {
                 email: "ox@oxen.ai".to_string(),
                 timestamp: shared.timestamp,
             };
+            let zero_padded = NewCommit {
+                parent_ids: vec![format!("0{}", shared.id)],
+                ..orphan.clone()
+            };
             let orphan = commit_writer::ClaimedCommitNode::claim(&repo, orphan).err();
             assert!(
                 matches!(orphan, Some(OxenError::RevisionNotFound(_))),
                 "a commit whose parent the repository lacks should be refused, got {orphan:?}"
+            );
+            let zero_padded = commit_writer::ClaimedCommitNode::claim(&repo, zero_padded).err();
+            assert!(
+                matches!(zero_padded, Some(OxenError::InternalError(_))),
+                "a parent id spelled other than as its commit's id should be refused, since the \
+                 id would hash that spelling, got {zero_padded:?}"
             );
             Ok(())
         })

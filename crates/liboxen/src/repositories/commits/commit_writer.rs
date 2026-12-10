@@ -123,19 +123,25 @@ pub(crate) struct ClaimedCommitNode {
 impl ClaimedCommitNode {
     /// The commit node `new_commit` describes, with its id claimed in `repo`. Returns
     /// [`OxenError::CommitIdTaken`] when another commit holds the id, and
-    /// [`OxenError::RevisionNotFound`] when `repo` lacks one of its parents. Keep the result until
-    /// the node is written.
+    /// [`OxenError::RevisionNotFound`] when `repo` lacks one of its parents, and an error when a
+    /// parent id is not written the way a commit id displays. Keep the result until the node is
+    /// written.
     pub(crate) fn claim(repo: &LocalRepository, new_commit: NewCommit) -> Result<Self, OxenError> {
         let hash = compute_commit_id(&new_commit)?;
-        let parent_ids = new_commit
-            .parent_ids
-            .iter()
-            .map(|id| id.parse())
-            .collect::<Result<Vec<MerkleHash>, _>>()?;
-        for parent_id in &parent_ids {
-            if !repo.merkle_node_store().exists(parent_id)? {
-                return Err(OxenError::RevisionNotFound(parent_id.to_string().into()));
+        let mut parent_ids = Vec::with_capacity(new_commit.parent_ids.len());
+        for id in &new_commit.parent_ids {
+            let parent: MerkleHash = id.parse()?;
+            // The id hashes each parent id as written while the node stores the parsed hash, so
+            // any other spelling would store the commit under an id its fields do not produce.
+            if parent.to_string() != *id {
+                return Err(OxenError::internal_error(format!(
+                    "Parent commit id '{id}' is not written as '{parent}'"
+                )));
             }
+            if !repo.merkle_node_store().exists(&parent)? {
+                return Err(OxenError::RevisionNotFound(id.as_str().into()));
+            }
+            parent_ids.push(parent);
         }
         let claim = CommitIdClaim::new(repo, hash)?;
         let node = CommitNode::new(CommitNodeOpts {
