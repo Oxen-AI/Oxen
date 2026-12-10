@@ -589,6 +589,7 @@ mod tests {
     use crate::core::df::tabular;
     use crate::error::OxenError;
     use crate::model::EntryDataType;
+    use crate::model::metadata::generic_metadata::GenericMetadata;
     use crate::repositories;
     use crate::test;
     use crate::util;
@@ -670,7 +671,26 @@ mod tests {
 
             util::fs::write_to_path(&full_path, "head version")?;
             repositories::add(&repo, &full_path).await?;
-            repositories::commit(&repo, "add hello")?;
+            let audio_name = "121-121726-0005.wav";
+            let audio_path = Path::new(audio_name);
+            let full_audio_path = repo.path.join(audio_path);
+            util::fs::copy(
+                test::test_audio_file_with_name(audio_name),
+                &full_audio_path,
+            )?;
+            repositories::add(&repo, &full_audio_path).await?;
+            let commit = repositories::commit(&repo, "add hello and audio")?;
+
+            let metadata =
+                repositories::entries::get_meta_entry(&repo, &commit, audio_path)?.metadata;
+            let Some(GenericMetadata::MetadataAudio(audio)) = &metadata else {
+                panic!("committed audio reads back as audio metadata, not video, got {metadata:?}");
+            };
+            assert_eq!(
+                (audio.audio.num_channels, audio.audio.sample_rate),
+                (1, 16000),
+                "the channel count and sample rate keep their places"
+            );
 
             let committed =
                 repositories::metadata::get_cli_at_revision(&repo, relative_path, "HEAD")?;

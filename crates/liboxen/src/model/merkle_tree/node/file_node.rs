@@ -59,8 +59,28 @@ pub enum EFileNode {
 }
 
 #[derive(Deserialize, Serialize, Clone)]
+#[serde(from = "StoredFileNode")]
 pub struct FileNode {
     pub node: EFileNode,
+}
+
+/// A file node as decoded.
+#[derive(Deserialize)]
+struct StoredFileNode {
+    node: EFileNode,
+}
+
+impl From<StoredFileNode> for FileNode {
+    fn from(StoredFileNode { mut node }: StoredFileNode) -> Self {
+        // Nodes are stored without field names, so audio metadata decodes as the video variant
+        // whose fields line up with it, and only the node's data type tells the two apart.
+        let EFileNode::V0_25_0(data) = &mut node;
+        data.metadata = data
+            .metadata
+            .take()
+            .map(|metadata| metadata.into_variant_for(&data.data_type));
+        Self { node }
+    }
 }
 
 impl FileNode {
@@ -94,9 +114,10 @@ impl FileNode {
             Err(primary_error) => {
                 // This is a fallback for old versions of the file node
                 match rmp_serde::from_slice(data) {
-                    Ok(file_node) => Self {
+                    Ok(file_node) => StoredFileNode {
                         node: EFileNode::V0_25_0(file_node),
-                    },
+                    }
+                    .into(),
                     // Wrapped nodes should report why their current representation failed to
                     // decode, not the misleading error from interpreting `V0_25_0` as a raw
                     // `MerkleTreeNodeType` in the legacy fallback.

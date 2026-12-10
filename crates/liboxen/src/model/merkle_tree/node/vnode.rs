@@ -137,8 +137,12 @@ impl TMerkleTreeNode for VNode {}
 #[cfg(test)]
 mod on_disk_format {
     use super::*;
+    use crate::model::EntryDataType;
     use crate::model::merkle_tree::node::commit_node::{CommitNode, ECommitNode};
     use crate::model::merkle_tree::node::dir_node::{DirNode, EDirNode};
+    use crate::model::merkle_tree::node::file_node::{EFileNode, FileNode};
+    use crate::model::metadata::generic_metadata::GenericMetadata;
+    use crate::model::metadata::{MetadataAudio, MetadataVideo};
 
     // Merkle nodes are serialized with `rmp_serde::to_vec`, which tags enum variants by
     // *name* (`{"V0_25_0": ...}`), not by ordinal position. That name tag is what lets us drop
@@ -171,5 +175,39 @@ mod on_disk_format {
             CommitNode::deserialize(&commit_bytes).unwrap().node,
             ECommitNode::V0_25_0(_)
         ));
+
+        // A file node's metadata has no field names on disk, where audio and video metadata line
+        // up, so each must come back in its own variant from a wrapped node and a legacy bare one.
+        for (data_type, metadata) in [
+            (
+                EntryDataType::Audio,
+                GenericMetadata::MetadataAudio(MetadataAudio::new(3.1, 1, 16000)),
+            ),
+            (
+                EntryDataType::Video,
+                GenericMetadata::MetadataVideo(MetadataVideo::new(3.1, 1, 16000)),
+            ),
+        ] {
+            let mut file = FileNode::default();
+            let EFileNode::V0_25_0(data) = &mut file.node;
+            data.data_type = data_type.clone();
+            data.metadata = Some(metadata);
+            let wrapped = rmp_serde::to_vec(&file).unwrap();
+            let EFileNode::V0_25_0(data) = &file.node;
+            let legacy = rmp_serde::to_vec(data).unwrap();
+            for bytes in [&wrapped, &legacy] {
+                let decoded = FileNode::deserialize(bytes).unwrap();
+                assert_eq!(
+                    serde_json::to_string(&decoded.metadata()).unwrap(),
+                    serde_json::to_string(&file.metadata()).unwrap(),
+                    "{data_type:?} metadata keeps its variant"
+                );
+                assert_eq!(
+                    rmp_serde::to_vec(&decoded).unwrap(),
+                    wrapped,
+                    "decoding {data_type:?} metadata changes no stored bytes"
+                );
+            }
+        }
     }
 }
