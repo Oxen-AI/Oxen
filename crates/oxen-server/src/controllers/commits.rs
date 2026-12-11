@@ -9,6 +9,7 @@ use liboxen::model::{Commit, LocalRepository, MerkleHash, NewCommitBody};
 use liboxen::opts::PaginateOpts;
 use liboxen::perf_guard;
 use liboxen::repositories;
+use liboxen::repositories::commits::list_from_commit;
 use liboxen::util;
 use liboxen::util::fs::AtomicFile;
 use liboxen::util::hasher;
@@ -16,8 +17,8 @@ use liboxen::view::MerkleHashesResponse;
 use liboxen::view::entries::ListCommitEntryResponse;
 use liboxen::view::tree::merkle_hashes::MerkleHashes;
 use liboxen::view::{
-    CommitResponse, ListCommitResponse, PaginatedCommits, Pagination, PathHistoryPage,
-    RootCommitResponse, StatusMessage,
+    CommitResponse, PaginatedCommits, Pagination, PathHistoryPage, RootCommitResponse,
+    StatusMessage,
 };
 
 use crate::errors::OxenHttpError;
@@ -292,54 +293,17 @@ pub async fn show(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpE
     }))
 }
 
-/// Get a commit's parents
-#[utoipa::path(
-    get,
-    path = "/api/repos/{namespace}/{repo_name}/commits/{commit_or_branch}/parents",
-    tag = "Commits",
-    description = "Get the parent commits of a specific commit or the tip of a branch.",
-    params(
-        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
-        ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
-        ("commit_or_branch" = String, Path, description = "Commit ID or Branch name", example = "main"),
-    ),
-    responses(
-        (status = 200, description = "List of parent commits", body = ListCommitResponse),
-        (status = 404, description = "Commit or Branch not found")
-    )
-)]
-pub async fn parents(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpError> {
-    let app_data = app_data(&req)?;
-    let namespace = path_param(&req, "namespace")?.to_string();
-    let name = path_param(&req, "repo_name")?.to_string();
-    let commit_or_branch = path_param(&req, "commit_or_branch")?.to_string();
-    let repository = get_repo_async(app_data, &namespace, &name).await?;
-    // Resolving the revision and walking its history are sync RocksDB reads, and opening the
-    // commit-count cache can spin for the whole LOCK-retry window.
-    let parents = tasks::spawn_blocking(move || {
-        let commit = repositories::revisions::get(&repository, &commit_or_branch)?
-            .ok_or_else(|| OxenError::RevisionNotFound(commit_or_branch.into()))?;
-        repositories::commits::list_from(&repository, &commit.id)
-    })
-    .await
-    .map_err(OxenError::from)??;
-    Ok(HttpResponse::Ok().json(ListCommitResponse {
-        status: StatusMessage::resource_found(),
-        commits: parents,
-    }))
-}
-
 /// Download dir hashes DB
 #[tracing::instrument(skip_all)]
 #[utoipa::path(
     get,
-    path = "/api/repos/{namespace}/{repo_name}/commits/{base_head}/dir_hashes_db",
+    path = "/api/repos/{namespace}/{repo_name}/commits/{base_head}/download_dir_hashes_db",
     tag = "Commits",
     description = "Download directory hashes database for a commit range as a tarball.",
     params(
         ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
-        ("base_head" = String, Path, description = "Commit ID range (base..head) or single commit ID", example = "abc1234..84c76a5"),
+        ("base_head" = String, Path, description = "Commit ID range (base..head) or single commit ID", example = "1a2b3c4d5e6f708192a3b4c5d6e7f809..84c76a5b2e9a2637f9091991475c404d"),
     ),
     responses(
         (status = 200, description = "Tarball of dir hashes DB"),
@@ -359,21 +323,27 @@ pub async fn download_dir_hashes_db(
 
     // Let user pass in base..head to download a range of commits
     // or we just get all the commits from the base commit to the first commit
-    let range = maybe_parse_two_dot(&base_head)?;
+    let (base_commit_id, head_commit_id) = maybe_parse_two_dot(&base_head)?;
+    // Each side is a commit id, never a branch name.
+    let base_commit = repositories::commits::get_by_id_async(&repository, &base_commit_id)
+        .await?
+        .ok_or_else(|| OxenError::RevisionNotFound(base_commit_id.into()))?;
+    let head_commit = match head_commit_id {
+        Some(head_commit_id) => Some(
+            repositories::commits::get_by_id_async(&repository, &head_commit_id)
+                .await?
+                .ok_or_else(|| OxenError::RevisionNotFound(head_commit_id.into()))?,
+        ),
+        None => None,
+    };
 
-    // Resolving revisions, walking history, and tarring the dir_hashes DBs are all sync RocksDB
-    // and gzip work, and opening the commit-count cache can spin for the whole LOCK-retry window.
+    // Walking history and tarring the dir_hashes DBs are sync RocksDB and gzip work.
     let buffer = tasks::spawn_blocking(move || -> Result<Vec<u8>, OxenError> {
-        let commits = match range {
-            (base_commit_id, Some(head_commit_id)) => {
-                let base_commit = repositories::revisions::get(&repository, &base_commit_id)?
-                    .ok_or_else(|| OxenError::RevisionNotFound(base_commit_id.into()))?;
-                let head_commit = repositories::revisions::get(&repository, &head_commit_id)?
-                    .ok_or_else(|| OxenError::RevisionNotFound(head_commit_id.into()))?;
-
+        let commits = match head_commit {
+            Some(head_commit) => {
                 repositories::commits::list_for_download(&repository, &base_commit, &head_commit)?
             }
-            (revision, None) => repositories::commits::list_from(&repository, &revision)?,
+            None => list_from_commit(&repository, &base_commit)?,
         };
         compress_commits(&repository, &commits)
     })
@@ -386,13 +356,13 @@ pub async fn download_dir_hashes_db(
 /// Download commit entries DB
 #[utoipa::path(
     get,
-    path = "/api/repos/{namespace}/{repo_name}/commits/{commit_or_branch}/commit_db",
+    path = "/api/repos/{namespace}/{repo_name}/commits/{commit_id}/commit_db",
     tag = "Commits",
     description = "Download the commit entries database for a specific commit as a tarball.",
     params(
         ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
-        ("commit_or_branch" = String, Path, description = "Commit ID or Branch name", example = "main"),
+        ("commit_id" = String, Path, description = "Commit ID", example = "84c76a5b2e9a2637f9091991475c404d"),
     ),
     responses(
         (status = 200, description = "Tarball of commit entries DB"),
@@ -405,12 +375,12 @@ pub async fn download_commit_entries_db(
     let app_data = app_data(&req)?;
     let namespace = path_param(&req, "namespace")?.to_string();
     let name = path_param(&req, "repo_name")?.to_string();
-    let commit_or_branch = path_param(&req, "commit_or_branch")?.to_string();
+    let commit_id = path_param(&req, "commit_id")?.to_string();
     let repository = get_repo_async(app_data, &namespace, &name).await?;
 
-    let commit = repositories::revisions::get_async(&repository, &commit_or_branch)
+    let commit = repositories::commits::get_by_id_async(&repository, &commit_id)
         .await?
-        .ok_or_else(|| OxenError::RevisionNotFound(commit_or_branch.into()))?;
+        .ok_or_else(|| OxenError::RevisionNotFound(commit_id.into()))?;
     let buffer = tasks::spawn_blocking(move || compress_commit(&repository, &commit))
         .await
         .map_err(OxenError::from)??;

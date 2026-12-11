@@ -59,10 +59,10 @@ use liboxen::view::workspaces::{ListWorkspaceResponseView, NewWorkspace, Workspa
 use liboxen::view::{
     CommitEntryVersion, CommitResponse, CommitStatsResponse, DataTypeCount, ErrorFileInfo,
     ErrorFilesResponse, FilePathsResponse, FileWithHash, FilesNotStagedResponse,
-    ListCommitResponse, ListNamespacesResponse, ListRepositoryResponse, MerkleHashesResponse,
-    NamespaceResponse, NamespaceView, PaginatedCommits, PaginatedEntryVersions,
-    PaginatedEntryVersionsResponse, ParseResourceResponse, PathHistoryPage, RepositoryResponse,
-    RepositoryView, RootCommitResponse, StatusMessage,
+    ListNamespacesResponse, ListRepositoryResponse, MerkleHashesResponse, NamespaceResponse,
+    NamespaceView, PaginatedCommits, PaginatedEntryVersions, PaginatedEntryVersionsResponse,
+    ParseResourceResponse, PathHistoryPage, RepositoryResponse, RepositoryView, RootCommitResponse,
+    StatusMessage,
 };
 
 use sentry::integrations::tracing as sentry_tracing;
@@ -171,7 +171,6 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::commits::list_missing,
         crate::controllers::commits::list_missing_files,
         crate::controllers::commits::show,
-        crate::controllers::commits::parents,
         crate::controllers::commits::download_dir_hashes_db,
         crate::controllers::commits::download_commit_entries_db,
         crate::controllers::commits::create,
@@ -237,7 +236,7 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
             RepositoryStatsView, DataTypeView, DataTypeCount,
             RenameRepoRequest, RepoNew, TransferNamespaceRequest, User,
             // Commit Schemas
-            CommitResponse, ListCommitResponse, PaginatedCommits, PathHistoryPage,
+            CommitResponse, PaginatedCommits, PathHistoryPage,
             crate::controllers::commits::CommitHistory, crate::controllers::commits::EmptyCommitRequest,
             RootCommitResponse,
             MerkleHashesResponse, MerkleHashes, ListCommitEntryResponse, Commit,

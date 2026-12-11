@@ -349,12 +349,17 @@ pub fn create_initial_commit(
 
 /// List commits on the current branch from HEAD
 pub fn list(repo: &LocalRepository) -> Result<Vec<Commit>, OxenError> {
-    if let Some(commit) = head_commit_maybe(repo)? {
-        let (results, _) = list_recursive_paginated(repo, commit, 0, usize::MAX, None, None)?;
-        Ok(results)
-    } else {
-        Ok(vec![])
+    match head_commit_maybe(repo)? {
+        Some(commit) => list_from_commit(repo, &commit),
+        None => Ok(vec![]),
     }
+}
+
+/// List `commit` and every commit it reaches, newest first. Unlike [`list_from`], this resolves no
+/// branch name, so a branch named like the commit's id cannot select another history.
+pub fn list_from_commit(repo: &LocalRepository, commit: &Commit) -> Result<Vec<Commit>, OxenError> {
+    let (commits, _) = list_recursive_paginated(repo, commit.clone(), 0, usize::MAX, None, None)?;
+    Ok(commits)
 }
 
 fn list_forward_paginated(
