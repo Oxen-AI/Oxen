@@ -8,10 +8,7 @@
 //! oxen diff <file_1> <file_2> [options]
 //! ```
 
-use crate::constants::{
-    CACHE_DIR, COMPARES_DIR, LEFT_COMPARE_COMMIT, MAX_TEXT_DIFF_BYTES, MAX_TEXT_DIFF_LINES,
-    RIGHT_COMPARE_COMMIT,
-};
+use crate::constants::{CACHE_DIR, COMPARES_DIR, MAX_TEXT_DIFF_BYTES, MAX_TEXT_DIFF_LINES};
 use crate::core::merge::entry_merge_conflict_reader::EntryMergeConflictReader;
 use crate::core::staged::get_staged_db_manager;
 use crate::model::entry::commit_entry::CommitPath;
@@ -21,18 +18,12 @@ use crate::tasks;
 use crate::core::df::tabular;
 use crate::error::OxenError;
 use crate::model::diff::diff_entry_status::DiffEntryStatus;
-use crate::model::diff::tabular_diff::{
-    TabularDiff, TabularDiffDupes, TabularDiffMods, TabularDiffParameters, TabularDiffSchemas,
-    TabularDiffSummary, TabularSchemaDiff,
-};
+use crate::model::diff::tabular_diff::TabularDiff;
 
 use crate::model::parsed_resource::ParsedResourceView;
 use crate::model::staged_data::StagedDataOpts;
-use crate::model::{
-    Commit, CommitEntry, DataFrameDiff, DiffEntry, EntryDataType, LocalRepository, Schema,
-};
+use crate::model::{Commit, DataFrameDiff, DiffEntry, EntryDataType, LocalRepository, Schema};
 use crate::storage::version_store::VersionStore;
-use crate::util::fs::AtomicFile;
 use crate::view::Pagination;
 use crate::{constants, repositories, util};
 
@@ -56,7 +47,6 @@ pub mod utf8_diff;
 
 const TARGETS_HASH_COL: &str = "_targets_hash";
 const KEYS_HASH_COL: &str = "_keys_hash";
-const DUPES_PATH: &str = "dupes.json";
 
 fn is_files_tabular(file_1: impl AsRef<Path>, file_2: impl AsRef<Path>) -> bool {
     util::fs::is_tabular(file_1.as_ref()) && util::fs::is_tabular(file_2.as_ref())
@@ -1236,31 +1226,16 @@ pub use crate::core::v_latest::diff::diff_entries;
 
 pub use crate::core::v_latest::diff::list_changed_dirs;
 
-/// Record `diff` under `compare_id`, with the commits of the two entries it compares, off the async
-/// worker.
+/// Record the rows of `diff` under `compare_id`, off the async worker.
 pub async fn cache_tabular_diff(
     repo: &LocalRepository,
     compare_id: &str,
-    commit_entry_1: CommitEntry,
-    commit_entry_2: CommitEntry,
     diff: &TabularDiff,
 ) -> Result<(), OxenError> {
-    let repo = repo.clone();
-    let compare_id = compare_id.to_string();
+    let diff_path = get_diff_cache_path(repo, compare_id);
     // A data frame's columns are reference counted, so this clone copies no rows.
-    let contents = diff.contents.clone();
-    let dupes = diff.summary.dupes.clone();
-    tasks::spawn_blocking(move || {
-        write_diff_commit_ids(
-            &repo,
-            &compare_id,
-            &Some(commit_entry_1),
-            &Some(commit_entry_2),
-        )?;
-        write_diff_df_cache(&repo, &compare_id, contents)?;
-        write_diff_dupes(&repo, &compare_id, &dupes)
-    })
-    .await?
+    let mut contents = diff.contents.clone();
+    tasks::spawn_blocking(move || tabular::write_df(&mut contents, &diff_path)).await?
 }
 
 /// Remove the diff cached under `compare_id`, if there is one, off the async worker.
@@ -1276,189 +1251,7 @@ pub async fn delete_df_diff(repo: &LocalRepository, compare_id: &str) -> Result<
     .await?
 }
 
-fn write_diff_dupes(
-    repo: &LocalRepository,
-    compare_id: &str,
-    dupes: &TabularDiffDupes,
-) -> Result<(), OxenError> {
-    let dupes_path = get_diff_dir(repo, compare_id).join(DUPES_PATH);
-
-    AtomicFile::new(dupes_path).write(serde_json::to_string(&dupes)?.as_bytes())?;
-
-    Ok(())
-}
-
-pub async fn get_cached_diff(
-    repo: &LocalRepository,
-    compare_id: &str,
-    compare_entry_1: Option<CommitEntry>,
-    compare_entry_2: Option<CommitEntry>,
-) -> Result<Option<DiffResult>, OxenError> {
-    // Check if commits have changed since LEFT and RIGHT files were last cached
-    let (cached_left_id, cached_right_id, dupes) = {
-        let repo = repo.clone();
-        let compare_id = compare_id.to_string();
-        tasks::spawn_blocking(move || -> Result<_, OxenError> {
-            let (left_id, right_id) = get_diff_commit_ids(&repo, &compare_id)?;
-            // Read only for a diff whose commits are both recorded, the only one served from here.
-            let dupes = if left_id.is_some() && right_id.is_some() {
-                read_dupes(&repo, &compare_id)?
-            } else {
-                TabularDiffDupes::empty()
-            };
-            Ok((left_id, right_id, dupes))
-        })
-        .await??
-    };
-
-    // If commits cache files do not exist or have changed since last hash (via branch name) then return None to recompute
-    if cached_left_id.is_none() || cached_right_id.is_none() {
-        return Ok(None);
-    }
-
-    if compare_entry_1.is_none() || compare_entry_2.is_none() {
-        return Ok(None);
-    }
-
-    // Checked these above
-    let left_entry = compare_entry_1.unwrap();
-    let right_entry = compare_entry_2.unwrap();
-
-    // TODO this should be cached
-    let version_store = repo.version_store();
-    let left_full_df = tabular::maybe_read_version_df(
-        repo,
-        &version_store,
-        &left_entry.hash,
-        &left_entry.path,
-        &left_entry.commit_id,
-        &DFOpts::empty(),
-    )
-    .await?;
-    let right_full_df = tabular::maybe_read_version_df(
-        repo,
-        &version_store,
-        &right_entry.hash,
-        &right_entry.path,
-        &right_entry.commit_id,
-        &DFOpts::empty(),
-    )
-    .await?;
-
-    let schema_diff = TabularSchemaDiff::from_schemas(
-        &Schema::from_polars(left_full_df.schema()),
-        &Schema::from_polars(right_full_df.schema()),
-    )?;
-
-    let diff_df = tabular::read_df(get_diff_cache_path(repo, compare_id), DFOpts::empty()).await?;
-
-    let schemas = TabularDiffSchemas {
-        left: Schema::from_polars(left_full_df.schema()),
-        right: Schema::from_polars(right_full_df.schema()),
-        diff: Schema::from_polars(diff_df.schema()),
-    };
-
-    let row_mods = AddRemoveModifyCounts::from_diff_df(&diff_df)?;
-
-    let tab_diff_summary = TabularDiffSummary {
-        schemas,
-        modifications: TabularDiffMods {
-            row_counts: row_mods,
-            col_changes: schema_diff,
-        },
-        dupes,
-    };
-
-    let diff_results = TabularDiff {
-        summary: tab_diff_summary,
-        // Don't have or need server-updated keys, targets, display on cache hit
-        parameters: TabularDiffParameters::empty(),
-        contents: diff_df,
-        filename1: None,
-        filename2: None,
-    };
-
-    Ok(Some(DiffResult::Tabular(diff_results)))
-}
-
-fn read_dupes(repo: &LocalRepository, compare_id: &str) -> Result<TabularDiffDupes, OxenError> {
-    let compare_dir = get_diff_dir(repo, compare_id);
-    let dupes_path = compare_dir.join(DUPES_PATH);
-
-    if !dupes_path.exists() {
-        return Ok(TabularDiffDupes::empty());
-    }
-
-    let dupes: TabularDiffDupes = serde_json::from_str(&std::fs::read_to_string(dupes_path)?)?;
-
-    Ok(dupes)
-}
-
 pub use crate::core::v_latest::diff::list_diff_entries;
-
-fn write_diff_df_cache(
-    repo: &LocalRepository,
-    compare_id: &str,
-    mut df: DataFrame,
-) -> Result<(), OxenError> {
-    let compare_dir = get_diff_dir(repo, compare_id);
-    if !compare_dir.exists() {
-        util::fs::create_dir_all(&compare_dir)?;
-    }
-
-    log::debug!("getting diff cache path");
-    let diff_path = get_diff_cache_path(repo, compare_id);
-    log::debug!("about to create at path {diff_path:?}");
-    tabular::write_df(&mut df, &diff_path)?;
-    Ok(())
-}
-
-fn get_diff_commit_ids(
-    repo: &LocalRepository,
-    compare_id: &str,
-) -> Result<(Option<String>, Option<String>), OxenError> {
-    let compare_dir = get_diff_dir(repo, compare_id);
-
-    if !compare_dir.exists() {
-        return Ok((None, None));
-    }
-
-    let left_path = compare_dir.join(LEFT_COMPARE_COMMIT);
-    let right_path = compare_dir.join(RIGHT_COMPARE_COMMIT);
-
-    // Should exist together or not at all, but recalculate if for some reaosn one not present
-    if !left_path.exists() || !right_path.exists() {
-        return Ok((None, None));
-    }
-
-    let left_id = std::fs::read_to_string(left_path)?;
-    let right_id = std::fs::read_to_string(right_path)?;
-
-    Ok((Some(left_id), Some(right_id)))
-}
-fn write_diff_commit_ids(
-    repo: &LocalRepository,
-    compare_id: &str,
-    left_entry: &Option<CommitEntry>,
-    right_entry: &Option<CommitEntry>,
-) -> Result<(), OxenError> {
-    let compare_dir = get_diff_dir(repo, compare_id);
-
-    let left_path = compare_dir.join(LEFT_COMPARE_COMMIT);
-    let right_path = compare_dir.join(RIGHT_COMPARE_COMMIT);
-
-    if let Some(commit_entry) = left_entry {
-        let left_id = &commit_entry.commit_id;
-        AtomicFile::new(left_path).write(left_id.as_bytes())?;
-    }
-
-    if let Some(commit_entry) = right_entry {
-        let right_id = &commit_entry.commit_id;
-        AtomicFile::new(right_path).write(right_id.as_bytes())?;
-    }
-
-    Ok(())
-}
 
 // TODO: linear scan is not the most efficient way to do this
 pub fn get_add_remove_modify_counts(entries: &[DiffEntry]) -> AddRemoveModifyCounts {
@@ -1483,12 +1276,12 @@ pub fn get_add_remove_modify_counts(entries: &[DiffEntry]) -> AddRemoveModifyCou
     }
 }
 
-fn get_diff_cache_path(repo: &LocalRepository, compare_id: &str) -> PathBuf {
-    let compare_dir = get_diff_dir(repo, compare_id);
-    compare_dir.join("diff.parquet")
+/// The file holding the rows of the diff cached under `compare_id`.
+pub fn get_diff_cache_path(repo: &LocalRepository, compare_id: &str) -> PathBuf {
+    get_diff_dir(repo, compare_id).join("diff.parquet")
 }
 
-pub fn get_diff_dir(repo: &LocalRepository, compare_id: &str) -> PathBuf {
+fn get_diff_dir(repo: &LocalRepository, compare_id: &str) -> PathBuf {
     util::fs::oxen_hidden_dir(&repo.path)
         .join(CACHE_DIR)
         .join(COMPARES_DIR)

@@ -31,10 +31,6 @@ pub fn compare() -> Scope {
         )
         .route(
             "/data_frames/{compare_id}",
-            web::post().to(controllers::diff::get_df_diff),
-        )
-        .route(
-            "/data_frames/{compare_id}",
             web::put().to(controllers::diff::update_df_diff),
         )
         .route(

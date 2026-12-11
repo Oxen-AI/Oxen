@@ -10,12 +10,11 @@ use liboxen::core::repo_locks;
 use liboxen::core::v_latest::diff::get_dir_diff_entry_with_summary;
 use liboxen::error::OxenError;
 use liboxen::model::data_frame::DataFrameSchemaSize;
-use liboxen::model::diff::DiffResult;
 use liboxen::model::diff::diff_entry_status::DiffEntryStatus;
 use liboxen::model::diff::dir_diff_summary::{DirDiffSummary, DirDiffSummaryImpl};
 use liboxen::model::diff::generic_diff_summary::GenericDiffSummary;
 use liboxen::model::merkle_tree::node::FileNode;
-use liboxen::model::{Commit, CommitEntry, DataFrameSize, LocalRepository, Schema};
+use liboxen::model::{Commit, DataFrameSize, LocalRepository, Schema};
 use liboxen::opts::df_opts::DFOptsView;
 use liboxen::opts::{DFOpts, SliceRange};
 use liboxen::view::compare::{
@@ -34,7 +33,7 @@ use liboxen::{constants, repositories, util};
 
 use crate::helpers::get_repo_async;
 use crate::params::{
-    DFOptsQuery, PageNumQuery, app_data, df_opts_query, parse_base_head, parse_two_dot, path_param,
+    DFOptsQuery, PageNumQuery, app_data, df_opts_query, parse_base_head, path_param,
     resolve_base_head, resolve_diff_base,
 };
 
@@ -495,17 +494,7 @@ pub async fn create_df_diff(
     .await?;
 
     // Cache the diff on the server
-    let entry_1 = CommitEntry::from_file_node(&node_1);
-    let entry_2 = CommitEntry::from_file_node(&node_2);
-
-    repositories::diffs::cache_tabular_diff(
-        &repository,
-        &compare_id,
-        entry_1,
-        entry_2,
-        &diff_result,
-    )
-    .await?;
+    repositories::diffs::cache_tabular_diff(&repository, &compare_id, &diff_result).await?;
 
     let mut messages: Vec<OxenMessage> = vec![];
 
@@ -596,17 +585,8 @@ pub async fn update_df_diff(
     )
     .await?;
 
-    let entry_1 = CommitEntry::from_file_node(&node_1);
-    let entry_2 = CommitEntry::from_file_node(&node_2);
     // Cache the diff on the server
-    repositories::diffs::cache_tabular_diff(
-        &repository,
-        &compare_id,
-        entry_1,
-        entry_2,
-        &diff_result,
-    )
-    .await?;
+    repositories::diffs::cache_tabular_diff(&repository, &compare_id, &diff_result).await?;
 
     let mut messages: Vec<OxenMessage> = vec![];
 
@@ -623,91 +603,6 @@ pub async fn update_df_diff(
         messages,
     };
     Ok(HttpResponse::Ok().json(view))
-}
-
-/// Get a cached tabular data frame diff
-#[utoipa::path(
-    get,
-    path = "/api/repos/{namespace}/{repo_name}/compare/data_frames/{compare_id}",
-    tag = "Data Frames",
-    description = "Retrieve a previously cached tabular diff by its comparison ID.",
-    params(
-        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
-        ("repo_name" = String, Path, description = "Name of the repository", example = "compare-datasets"),
-        ("compare_id" = String, Path, description = "The unique ID of the comparison session", example = "uuid-1234"),
-        ("base_head" = String, Path, description = "The base and head revisions separated by '..'", example = "main..feature/add-labels"),
-    ),
-    request_body(
-        content = TabularCompareBody,
-        description = "Tabular comparison information needed to fetch the correct cached diff (files, revisions)",
-    ),
-    responses(
-        (status = 200, description = "Cached data frame diff found successfully", body = CompareTabularResponse),
-        (status = 404, description = "Cached diff not found for the given ID and entries")
-    )
-)]
-pub async fn get_df_diff(
-    req: HttpRequest,
-    body: String,
-) -> actix_web::Result<HttpResponse, OxenHttpError> {
-    let app_data = app_data(&req)?;
-    let namespace = path_param(&req, "namespace")?;
-    let name = path_param(&req, "repo_name")?;
-    let compare_id = path_param(&req, "compare_id")?;
-    let repository = get_repo_async(app_data, namespace, name).await?;
-    let base_head = path_param(&req, "base_head")?;
-
-    let data: TabularCompareBody = serde_json::from_str(&body)?;
-
-    let (left, right) = parse_two_dot(base_head)?;
-    let (left_commit, right_commit) = resolve_base_head(&repository, &left, &right).await?;
-
-    let (left_entry, right_entry) = {
-        let repository = repository.clone();
-        tasks::spawn_blocking(move || -> Result<_, OxenError> {
-            let entry = |commit: &Commit, path: String| {
-                repositories::entries::get_commit_entry(&repository, commit, Path::new(&path))?
-                    .ok_or_else(|| OxenError::ResourceNotFound(format!("{path}@{commit}").into()))
-            };
-            Ok((
-                entry(&left_commit, data.left.path)?,
-                entry(&right_commit, data.right.path)?,
-            ))
-        })
-        .await
-        .map_err(OxenError::from)??
-    };
-
-    let maybe_cached_diff = repositories::diffs::get_cached_diff(
-        &repository,
-        compare_id,
-        Some(left_entry.clone()),
-        Some(right_entry.clone()),
-    )
-    .await?;
-
-    if let Some(diff) = maybe_cached_diff {
-        let mut messages: Vec<OxenMessage> = vec![];
-
-        match diff {
-            DiffResult::Tabular(diff) => {
-                if diff.summary.dupes.left > 0 || diff.summary.dupes.right > 0 {
-                    let cdupes = CompareDupes::from_tabular_diff_dupes(&diff.summary.dupes);
-                    messages.push(cdupes.to_message());
-                }
-
-                let view = CompareTabularResponse {
-                    status: StatusMessage::resource_found(),
-                    dfs: CompareTabular::from(diff),
-                    messages,
-                };
-                Ok(HttpResponse::Ok().json(view))
-            }
-            _ => Err(OxenHttpError::NotFound),
-        }
-    } else {
-        Err(OxenHttpError::NotFound)
-    }
 }
 
 /// Delete DF Diff
@@ -768,9 +663,7 @@ pub async fn get_derived_df(
     let compare_id = path_param(&req, "compare_id")?.to_string();
     // let base_head = path_param(&req, "base_head")?.to_string();
 
-    let compare_dir = repositories::diffs::get_diff_dir(&repo, &compare_id);
-
-    let derived_df_path = compare_dir.join("diff.parquet");
+    let derived_df_path = repositories::diffs::get_diff_cache_path(&repo, &compare_id);
 
     // TODO: If this structure holds for diff + query, there is some amt of reusability with
     // controllers::df::get logic
