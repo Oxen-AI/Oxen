@@ -26,9 +26,7 @@ fn commit_from_package(manifest_dir: &Path) -> Option<String> {
 }
 
 /// HEAD's commit, in a build from a checkout of the Oxen repository, including a worktree. Reruns
-/// this script when HEAD moves: when it switches branches (HEAD), when its branch moves (the
-/// branch's own ref file, or `packed-refs` once `git gc` packs it), and with every ref in a
-/// reftable repository.
+/// this script when HEAD switches branches or its branch gets a new commit.
 fn commit_from_checkout(manifest_dir: &Path) -> Option<String> {
     // The crate sits at `crates/oxen-server` in the workspace.
     let root = manifest_dir.ancestors().nth(2)?;
@@ -47,14 +45,20 @@ fn commit_from_checkout(manifest_dir: &Path) -> Option<String> {
     let mut lines = output.lines();
     let (git_dir, common_dir) = (Path::new(lines.next()?), Path::new(lines.next()?));
     let (commit, head_ref) = (lines.next()?, lines.next()?);
-    let mut watched = vec![
-        git_dir.join("HEAD"),
-        common_dir.join("packed-refs"),
-        common_dir.join("reftable"),
-    ];
-    // A detached HEAD is `HEAD` here, with no branch to watch.
+    // HEAD changes when it switches branches, and every ref lives in `reftable` in a reftable
+    // repository.
+    let mut watched = vec![git_dir.join("HEAD"), common_dir.join("reftable")];
+    // A detached HEAD is `HEAD` here, with no branch to watch. A commit on the branch appends to
+    // its reflog, which `git pack-refs` keeps, unlike the branch's own ref file. With reflogs
+    // turned off the ref file is next, then `refs/heads` while the ref is packed, which also reruns
+    // this script when any other branch moves.
     if head_ref != "HEAD" {
-        watched.push(common_dir.join(head_ref));
+        let candidates = [
+            common_dir.join("logs").join(head_ref),
+            common_dir.join(head_ref),
+            common_dir.join("refs/heads"),
+        ];
+        watched.extend(candidates.into_iter().find(|path| path.exists()));
     }
     // Cargo reruns this script on every build while a watched path is missing.
     for path in watched.iter().filter(|path| path.exists()) {
