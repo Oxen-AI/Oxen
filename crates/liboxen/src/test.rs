@@ -210,6 +210,27 @@ pub async fn create_remote_repo(repo: &LocalRepository) -> Result<RemoteReposito
     api::client::repositories::create_from_local(repo, repo_new).await
 }
 
+/// Open the test server's own copy of `remote_repo`, so a test can change what the server stores.
+/// `bin/test` starts oxen-server on `$SYNC_DIR`, which the test process inherits.
+pub fn server_repo(remote_repo: &RemoteRepository) -> Result<LocalRepository, OxenError> {
+    let sync_dir = PathBuf::from(
+        env::var("SYNC_DIR")
+            .map_err(|_| OxenError::basic_str("SYNC_DIR not set; run tests via bin/test"))?,
+    );
+    repositories::get_by_namespace_and_name(
+        &sync_dir,
+        &remote_repo.namespace,
+        &remote_repo.name,
+        None,
+    )?
+    .ok_or_else(|| {
+        OxenError::basic_str(format!(
+            "the test server has no repository {}",
+            remote_repo.name
+        ))
+    })
+}
+
 /// Point `repo` at `remote_repo` under the default remote name and persist it.
 ///
 /// The recorded remote carries the UUID `remote_repo` reports.

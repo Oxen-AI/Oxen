@@ -148,7 +148,9 @@ pub async fn fetch_remote_branch(
         missing_entries.len() as u64,
         total_bytes,
     ));
-    pull_entries_to_versions_dir(repo, remote_repo, &missing_entries, &pull_progress).await?;
+    let missing =
+        pull_entries_to_versions_dir(repo, remote_repo, &missing_entries, &pull_progress).await?;
+    fail_on_missing_version_files(missing)?;
 
     // If we fetched the data, we're no longer shallow
     repo.write_is_shallow(false)?;
@@ -565,7 +567,7 @@ pub async fn maybe_fetch_missing_entries(
 
     // Recursively download the entries
     let directory = PathBuf::from("");
-    r_download_entries(
+    let missing = r_download_entries(
         repo,
         &remote_repo,
         &commit_merkle_tree,
@@ -574,16 +576,19 @@ pub async fn maybe_fetch_missing_entries(
     )
     .await?;
 
-    Ok(())
+    fail_on_missing_version_files(missing)
 }
 
+/// Download the files under `node` that `repo` lacks, and return those the server has no version
+/// file for.
 async fn r_download_entries(
     repo: &LocalRepository,
     remote_repo: &RemoteRepository,
     node: &MerkleTreeNode,
     directory: &Path,
     pull_progress: &Arc<PullProgress>,
-) -> Result<(), OxenError> {
+) -> Result<Vec<(String, PathBuf)>, OxenError> {
+    let mut missing = Vec::new();
     log::debug!(
         "fetch r_download_entries ({}) {:?} {:?}",
         node.children.len(),
@@ -597,14 +602,16 @@ async fn r_download_entries(
         }
 
         if child.has_children() {
-            Box::pin(r_download_entries(
-                repo,
-                remote_repo,
-                child,
-                &new_directory,
-                pull_progress,
-            ))
-            .await?;
+            missing.extend(
+                Box::pin(r_download_entries(
+                    repo,
+                    remote_repo,
+                    child,
+                    &new_directory,
+                    pull_progress,
+                ))
+                .await?,
+            );
         }
     }
 
@@ -630,13 +637,17 @@ async fn r_download_entries(
             }
         }
 
-        pull_entries_to_versions_dir(repo, remote_repo, &missing_entries, pull_progress).await?;
+        missing.extend(
+            pull_entries_to_versions_dir(repo, remote_repo, &missing_entries, pull_progress)
+                .await?,
+        );
     }
 
-    Ok(())
+    Ok(missing)
 }
 
-// pull entries from remote repo to versions dir
+/// Pull `entries` from the remote repository into the version store, and return the `(hash, path)`
+/// pairs of those the server has no version file for.
 #[tracing::instrument(
     skip_all,
     fields(oxen.repository_path = %repo.path.display(), oxen.entry_count = entries.len())
@@ -646,10 +657,10 @@ pub async fn pull_entries_to_versions_dir(
     remote_repo: &RemoteRepository,
     entries: &[CommitEntry],
     progress_bar: &Arc<PullProgress>,
-) -> Result<(), OxenError> {
+) -> Result<Vec<(String, PathBuf)>, OxenError> {
     log::debug!("entries.len() {}", entries.len());
     if entries.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let version_store = repo.version_store();
@@ -657,7 +668,7 @@ pub async fn pull_entries_to_versions_dir(
     log::debug!("Pulling {} missing entries", missing_entries.len());
 
     if missing_entries.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     // Some files may be much larger than others....so we can't just download them within a single body
@@ -685,18 +696,19 @@ pub async fn pull_entries_to_versions_dir(
 
     let small_entries_sync = pull_small_entries(repo, remote_repo, smaller_entries, progress_bar);
 
-    match tokio::join!(large_entries_sync, small_entries_sync) {
-        (Ok(_), Ok(_)) => {
+    let missing = match tokio::join!(large_entries_sync, small_entries_sync) {
+        (Ok(()), Ok(missing)) => {
             log::debug!("Successfully synced entries!");
+            missing
         }
-        (Err(err), Ok(_)) | (Ok(_), Err(err)) => return Err(err),
+        (Err(err), Ok(_)) | (Ok(()), Err(err)) => return Err(err),
         (Err(large_err), Err(small_err)) => {
             log::error!("Large entries sync also failed: {large_err}");
             return Err(small_err);
         }
-    }
+    };
 
-    Ok(())
+    Ok(missing)
 }
 
 async fn pull_large_entries(
@@ -781,9 +793,9 @@ async fn pull_small_entries(
     remote_repo: &RemoteRepository,
     entries: Vec<CommitEntry>,
     progress_bar: &Arc<PullProgress>,
-) -> Result<(), OxenError> {
+) -> Result<Vec<(String, PathBuf)>, OxenError> {
     if entries.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let total_size = repositories::entries::compute_entries_size(&entries)?;
@@ -846,27 +858,28 @@ async fn pull_small_entries(
             Ok(missing)
         }));
     }
-    join_batch_workers(handles).await?;
+    let missing = join_batch_workers(handles).await?;
 
     log::debug!("All tasks done. :-)");
 
-    Ok(())
+    Ok(missing)
 }
 
-// download entries to working dir
+/// Download `entries` into the working directory `dst`, and return the `(hash, path)` pairs of
+/// those the server has no version file for.
 pub async fn download_entries_to_working_dir(
     remote_repo: &RemoteRepository,
     entries: &[CommitEntry],
     dst: &Path,
     progress_bar: &Arc<PullProgress>,
-) -> Result<(), OxenError> {
+) -> Result<Vec<(String, PathBuf)>, OxenError> {
     log::debug!(
         "download_entries_to_working_dir entries.len() {}",
         entries.len()
     );
 
     if entries.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     for entry in entries {
@@ -877,7 +890,7 @@ pub async fn download_entries_to_working_dir(
     log::debug!("Pulling {} missing entries", missing_entries.len());
 
     if missing_entries.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     // Some files may be much larger than others....so we can't just download them within a single body
@@ -908,18 +921,19 @@ pub async fn download_entries_to_working_dir(
         download_small_entries(remote_repo, smaller_entries, &dst, progress_bar);
     log::info!("Downloaded small entries");
 
-    match tokio::join!(large_entries_sync, small_entries_sync) {
-        (Ok(_), Ok(_)) => {
+    let missing = match tokio::join!(large_entries_sync, small_entries_sync) {
+        (Ok(()), Ok(missing)) => {
             log::debug!("Successfully synced entries!");
+            missing
         }
-        (Err(err), Ok(_)) | (Ok(_), Err(err)) => return Err(err),
+        (Err(err), Ok(_)) | (Ok(()), Err(err)) => return Err(err),
         (Err(large_err), Err(small_err)) => {
             log::error!("Large entries sync also failed: {large_err}");
             return Err(small_err);
         }
-    }
+    };
     log::info!("Finished download_entries_to_working_dir");
-    Ok(())
+    Ok(missing)
 }
 
 async fn download_large_entries(
@@ -1012,9 +1026,9 @@ async fn download_small_entries(
     entries: Vec<CommitEntry>,
     dst: impl AsRef<Path>,
     progress_bar: &Arc<PullProgress>,
-) -> Result<(), OxenError> {
+) -> Result<Vec<(String, PathBuf)>, OxenError> {
     if entries.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
 
     let total_size = repositories::entries::compute_entries_size(&entries)?;
@@ -1070,10 +1084,10 @@ async fn download_small_entries(
             Ok(missing)
         }));
     }
-    join_batch_workers(handles).await?;
+    let missing = join_batch_workers(handles).await?;
     log::debug!("All tasks done. :-)");
 
-    Ok(())
+    Ok(missing)
 }
 
 /// Download one batch into `destination`, adding what it stored to `progress_bar`, and return the
@@ -1094,9 +1108,11 @@ async fn download_batch_or_missing(
 /// server has no version file for.
 type BatchWorker = JoinHandle<Result<Vec<(String, PathBuf)>, OxenError>>;
 
-/// Wait for every batch download worker, and fail with the first worker's error, or else with
+/// Wait for every batch download worker, and fail with the first worker's error, or else return
 /// every file the workers found the server has no version file for.
-async fn join_batch_workers(workers: Vec<BatchWorker>) -> Result<(), OxenError> {
+async fn join_batch_workers(
+    workers: Vec<BatchWorker>,
+) -> Result<Vec<(String, PathBuf)>, OxenError> {
     let mut missing = Vec::new();
     for joined in future::join_all(workers).await {
         match joined {
@@ -1105,6 +1121,14 @@ async fn join_batch_workers(workers: Vec<BatchWorker>) -> Result<(), OxenError> 
             Ok(Ok(files)) => missing.extend(files),
         }
     }
+    Ok(missing)
+}
+
+/// Fail with every file in `missing`, the `(hash, path)` pairs of files the server has no version
+/// file for, if there are any.
+pub(crate) fn fail_on_missing_version_files(
+    missing: Vec<(String, PathBuf)>,
+) -> Result<(), OxenError> {
     if missing.is_empty() {
         Ok(())
     } else {
@@ -1153,7 +1177,6 @@ mod tests {
     use std::path::PathBuf;
 
     use super::join_batch_workers;
-    use crate::error::OxenError;
     use crate::tasks;
 
     #[tokio::test]
@@ -1165,16 +1188,11 @@ mod tests {
             tasks::spawn(ready(Ok(Vec::new()))),
             tasks::spawn(ready(Ok(second.clone()))),
         ];
-        let err = join_batch_workers(workers)
-            .await
-            .expect_err("workers that found missing files fail the download");
-        let OxenError::VersionFilesMissingOnServer { files } = err else {
-            panic!("workers that found missing files fail with the files they found: {err:?}");
-        };
+        let missing = join_batch_workers(workers).await.expect("no worker failed");
         assert_eq!(
-            files,
+            missing,
             [first, second].concat(),
-            "one error lists every worker's missing files"
+            "the workers' missing files are returned together"
         );
     }
 }
