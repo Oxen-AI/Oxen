@@ -236,18 +236,17 @@ enum BufferUse {
     Bitmap(u64),
     /// As values of a fixed width, decompressed to at most this many bytes.
     Fixed(u64),
-    /// As values of a type aligned to 16 bytes, decompressed to at most this many bytes. A read
-    /// uses a buffer stored as is in place, where the 8-byte length before it leaves it off that
-    /// alignment.
+    /// As values of a type aligned to 16 bytes, decompressed to at most this many bytes. Refused
+    /// when stored as is.
     Wide(u64),
-    /// As the offsets of this many rows, each `width` bytes, decompressed to at most one more
-    /// offset than the rows. A read takes the last offset, so it needs at least one.
+    /// As the offsets of this many rows, each `width` bytes, decompressed to at least one offset
+    /// and at most one more offset than the rows.
     Offsets { rows: u64, width: u64 },
     /// As variable-length values up to the last offset, decompressed to whatever length the buffer
     /// declares. A read takes none of it when the last offset is 0.
     Values,
-    /// As a view column's data buffer, decompressed to whatever length the buffer declares. A read
-    /// decompresses every one, empty or not.
+    /// As a view column's data buffer, which may not be empty, decompressed to whatever length the
+    /// buffer declares.
     Variadic,
 }
 
@@ -679,14 +678,13 @@ pub(super) mod tests {
             "an empty compressed buffer a read decompresses"
         );
 
-        // A read decompresses every data buffer of a view column, the string column's first
-        // among them.
+        // An empty compressed data buffer in a view column, the string column's first.
         let (no_data, count) = patched(&lz4, 4096, data_len, 0);
         assert_eq!(count, 1, "the string column's first data buffer's length");
         assert!(refused(no_data), "an empty compressed data buffer");
 
-        // A read takes the last of a string column's offsets, which the oldest format keeps in
-        // their own buffer, after the column's validity.
+        // The oldest format keeps a string column's offsets in their own buffer, after the
+        // column's validity.
         let mut one_string = mixed.select(["s"]).expect("the column selects").slice(0, 1);
         let mut one_large = Vec::new();
         IpcWriter::new(&mut one_large)
@@ -711,8 +709,7 @@ pub(super) mod tests {
         stored[start..start + as_is.len()].copy_from_slice(&as_is);
         assert_eq!(rows_of(&stored), 1, "offsets stored as is");
 
-        // A read uses 16-byte values stored as is in place, after their 8-byte length. Spread
-        // values compress to more bytes than they take.
+        // Spread values compress to more bytes than they take, so they fit in place stored as is.
         let spread = (0..64i128)
             .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15_F39C_C060_5CED_C835_u128 as i128))
             .collect::<Vec<_>>();

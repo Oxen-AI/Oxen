@@ -308,7 +308,6 @@ fn scan_df_parquet(source: &ByteSource, n_rows: Option<usize>) -> Result<LazyFra
 }
 
 fn scan_df_arrow(source: &ByteSource, n_rows: Option<usize>) -> Result<LazyFrame, OxenError> {
-    // Polars sizes column buffers from the lengths the file declares.
     ipc_layout::rows(source.open()?)?;
     LazyFrame::scan_ipc_sources(
         source.scan_sources()?,
