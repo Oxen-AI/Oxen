@@ -2,13 +2,15 @@ use std::path::{Path, PathBuf};
 
 use crate::core::db::data_frames::DataFrameError;
 use crate::core::df::tabular;
-use crate::core::v_latest::workspaces;
 use crate::model::LocalRepository;
 use crate::opts::DFOpts;
 use crate::repositories;
+use crate::repositories::workspaces::data_frames::{
+    get_queryable_data_frame_workspace, index_in_read_only_workspace,
+    is_queryable_data_frame_indexed,
+};
 use crate::{core::db::data_frames::df_db, error::OxenError};
 use polars::frame::DataFrame;
-use uuid::Uuid;
 
 pub async fn query_df_from_repo(
     sql: String,
@@ -18,16 +20,13 @@ pub async fn query_df_from_repo(
 ) -> Result<DataFrame, OxenError> {
     let commit = repositories::commits::head_commit(repo)?;
 
-    if !repositories::workspaces::data_frames::is_queryable_data_frame_indexed(repo, path, &commit)?
-    {
-        // If not, proceed to create a new workspace and index the data frame.
-        let workspace_id = Uuid::new_v4().to_string();
-        let workspace = repositories::workspaces::create(repo, &commit, workspace_id, false)?;
-        repositories::workspaces::data_frames::index(repo, &workspace, path).await?;
-    }
-
-    let workspace =
-        workspaces::data_frames::get_queryable_data_frame_workspace(repo, path, &commit)?;
+    // A read-only workspace at the commit that holds no usable index of the frame, such as one
+    // that indexed another frame or one an older release let stage this one, gets it indexed again.
+    let workspace = if is_queryable_data_frame_indexed(repo, path, &commit)? {
+        get_queryable_data_frame_workspace(repo, path, &commit)?
+    } else {
+        index_in_read_only_workspace(repo, &commit, path).await?
+    };
 
     let db_path = repositories::workspaces::data_frames::duckdb_path(&workspace, path);
     let df = df_db::with_hardened_query_conn(&db_path, |conn| query_df(conn, sql, Some(opts)))?;

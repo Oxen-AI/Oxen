@@ -25,6 +25,7 @@ use duckdb::arrow::array::RecordBatch;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 pub mod columns;
 pub mod embeddings;
@@ -181,6 +182,34 @@ pub async fn index(
         core::v_latest::workspaces::data_frames::index(&workspace, &path).await
     })
     .await
+}
+
+/// Index the data frame at `path` in `commit`'s read-only workspace, which a commit has at most one
+/// of, creating it when the commit has none, and return the workspace. An index the workspace
+/// already holds of `path` is rebuilt from the commit's file.
+pub async fn index_in_read_only_workspace(
+    repo: &LocalRepository,
+    commit: &Commit,
+    path: &Path,
+) -> Result<Workspace, OxenError> {
+    let workspace = {
+        let repo = repo.clone();
+        let commit = commit.clone();
+        tasks::spawn_blocking(move || {
+            if let Some(workspace) = super::get_non_editable_by_commit_id(&repo, &commit.id)? {
+                return Ok(workspace);
+            }
+            let workspace_id = Uuid::new_v4().to_string();
+            match super::create(&repo, &commit, workspace_id, false) {
+                Ok(workspace) => Ok(workspace),
+                // Another caller may have created the commit's read-only workspace since the lookup.
+                Err(e) => super::get_non_editable_by_commit_id(&repo, &commit.id)?.ok_or(e),
+            }
+        })
+        .await??
+    };
+    index(repo, &workspace, path).await?;
+    Ok(workspace)
 }
 
 /// Rebuild a staged data frame left by an older version of oxen from its own
@@ -2247,6 +2276,7 @@ mod tests {
                 // indexing the frame again rebuilds it from the commit's file.
                 let staged = workspaces::create(&repo, &commit, "staged-read-only-df", true)?;
                 index(&repo, &staged, &path).await?;
+                let committed_rows = count(&staged, &path)?;
                 rows::add(&staged, &path, row()).await?;
                 repoint_workspace(&staged, &commit.id)?;
                 assert!(!is_queryable_data_frame_indexed(&repo, &path, &commit)?);
@@ -2267,8 +2297,26 @@ mod tests {
                     "a rebuild that fails before it replaces the table keeps the staged entry"
                 );
                 assert!(!is_queryable_data_frame_indexed(&repo, &path, &commit)?);
-                index(&repo, &staged, &path).await?;
+
+                // A query from the working tree at the commit that workspace is pinned to indexes
+                // the frame in it again, since a second read-only workspace can't be created there,
+                // and reaches the SQL. Malformed SQL fails there without reading rows into polars,
+                // which this test's single-threaded runtime can't do.
+                let head = commits::head_commit(&repo)?;
+                repoint_workspace(&staged, &head.id)?;
+                let sql = "SELECT * FROM df WHERE".to_string();
+                let err = sql::query_df_from_repo(sql, &repo, &path, &DFOpts::empty())
+                    .await
+                    .err();
+                assert!(
+                    matches!(
+                        err,
+                        Some(OxenError::DataFrameError(DataFrameError::SqlParse(_)))
+                    ),
+                    "a query past a read-only workspace that staged the frame, got {err:?}"
+                );
                 assert!(is_queryable_data_frame_indexed(&repo, &path, &commit)?);
+                assert_eq!(count(&staged, &path)?, committed_rows, "the rebuilt index");
                 assert!(
                     !workspaces::files::exists(&staged, &path)?,
                     "indexing discards what the read-only workspace staged"
