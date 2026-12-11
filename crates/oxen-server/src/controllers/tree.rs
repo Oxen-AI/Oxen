@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 use liboxen::model::merkle_tree::node::{EMerkleTreeNode, MerkleTreeNode};
 use liboxen::repositories;
+use liboxen::repositories::commits::list_from_commit;
 use liboxen::repositories::tree;
 use liboxen::util;
 use liboxen::view::tree::nodes::{
@@ -352,7 +353,7 @@ pub async fn download_tree_nodes(
     let depth = query.depth;
 
     // Resolving the commits, collecting node hashes, and compressing them are all sync RocksDB
-    // and gzip work, and opening the commit-count cache can spin for the whole LOCK-retry window.
+    // and gzip work.
     let buffer = tasks::spawn_blocking(move || -> Result<Vec<u8>, OxenError> {
         let base_commit = repositories::commits::get_by_id(&repository, &base_commit_id)?
             .ok_or_else(|| OxenError::RevisionNotFound(base_commit_id.into()))?;
@@ -420,7 +421,7 @@ fn get_commit_list(
         return Ok(vec![base_commit.clone()]);
     }
 
-    let mut commits = repositories::commits::list_from(repository, &base_commit.id)?;
+    let mut commits = list_from_commit(repository, base_commit)?;
     // Reverse the list so we get the commits in *chronological* order
     commits.reverse();
     Ok(commits)

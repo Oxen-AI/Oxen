@@ -30,11 +30,7 @@ pub fn commits() -> Scope {
             web::get().to(controllers::commits::history),
         )
         .route(
-            "/{commit_or_branch:.*}/parents",
-            web::get().to(controllers::commits::parents),
-        )
-        .route(
-            "/{commit_or_branch:.*}/commit_db",
+            "/{commit_id}/commit_db",
             web::get().to(controllers::commits::download_commit_entries_db),
         )
         .route(

@@ -196,6 +196,9 @@ pub fn list_from(repo: &LocalRepository, revision: &str) -> Result<Vec<Commit>, 
     core::v_latest::commits::list_from(repo, revision)
 }
 
+/// List `commit` and every commit it reaches, without resolving a branch name
+pub use crate::core::v_latest::commits::list_from_commit;
+
 pub fn list_from_with_depth(
     repo: &LocalRepository,
     revision: &str,

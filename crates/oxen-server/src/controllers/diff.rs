@@ -1021,12 +1021,21 @@ fn group_dir_diffs_by_dir(dir_diffs: Vec<(PathBuf, DiffEntryStatus)>) -> Vec<Dir
 
 #[cfg(test)]
 mod tests {
-    use actix_web::http::StatusCode;
-    use actix_web::{ResponseError, web};
-    use liboxen::{error::OxenError, repositories};
+    use std::collections::BTreeSet;
+    use std::ops::Range;
 
+    use actix_web::http::StatusCode;
+    use actix_web::test::{TestRequest, call_service, init_service, read_body};
+    use actix_web::{App, ResponseError, web};
+    use flate2::read::GzDecoder;
+    use liboxen::repositories::branches;
+    use liboxen::test::write_txt_file_to_path;
+    use liboxen::{error::OxenError, repositories};
+    use tar::Archive;
+
+    use crate::app_data::OxenAppData;
     use crate::params::DFOptsQuery;
-    use crate::{controllers, test};
+    use crate::{controllers, routes, test};
 
     #[actix_web::test]
     async fn test_controllers_compare_create() -> Result<(), OxenError> {
@@ -1050,7 +1059,7 @@ mod tests {
 
         repositories::status(&repo).await?;
 
-        repositories::commit(&repo, "commit 1")?;
+        let commit = repositories::commit(&repo, "commit 1")?;
 
         // A file compare takes the longest revision in head, and the path after it is the file.
         let compare_file = |base_head: &'static str| {
@@ -1075,6 +1084,90 @@ mod tests {
             .await
             .expect_err("main..main names no file");
         assert_eq!(err.error_response().status(), StatusCode::NOT_FOUND);
+
+        // Through the routes the server registers, a commit's entries database and dir hashes are
+        // found by commit id alone, so a branch name is never resolved there, even one that looks
+        // like a commit id, and no route answers for a commit's parents. A branch under `history/`
+        // reaches the commit history route.
+        let routed = init_service(
+            App::new()
+                .app_data(OxenAppData::new(sync_dir.clone()))
+                .service(web::scope("/api/repos").configure(routes::config)),
+        )
+        .await;
+        let get = |path: &str| {
+            TestRequest::get()
+                .uri(&format!(
+                    "/api/repos/{namepsace}/{repo_name}/commits/{path}"
+                ))
+                .to_request()
+        };
+        let hex_branch = "beef";
+        for branch in ["history/feature", "feature/x", hex_branch] {
+            repositories::branches::create(&repo, branch, &commit.id)?;
+        }
+        let id = &commit.id;
+        for path in [
+            format!("{id}/commit_db"),
+            format!("{id}/download_dir_hashes_db"),
+            format!("{id}..{id}/download_dir_hashes_db"),
+        ] {
+            let resp = call_service(&routed, get(&path)).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+        }
+        for path in [
+            "history/feature/commit_db".to_string(),
+            "history/feature/parents".to_string(),
+            "feature/x/commit_db".to_string(),
+            "main/commit_db".to_string(),
+            format!("{hex_branch}/commit_db"),
+            format!("{id}/parents"),
+            "main/download_dir_hashes_db".to_string(),
+            format!("main..{id}/download_dir_hashes_db"),
+        ] {
+            let resp = call_service(&routed, get(&path)).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+
+        // A branch named like a commit's id selects no other history: the dir hashes and the
+        // tree nodes downloaded for the commit cover its own history, not the newer commit the
+        // branch points at. Each archive's entries sit under a directory per commit or node hash.
+        write_txt_file_to_path(repo.path.join("file3.csv"), csv1)?;
+        repositories::add(&repo, &repo.path).await?;
+        let later = repositories::commit(&repo, "commit 2")?;
+        branches::create(&repo, id, &later.id)?;
+        let archive_hashes = async |uri: String, hash_components: Range<usize>| {
+            let resp = call_service(&routed, TestRequest::get().uri(&uri).to_request()).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            let body = read_body(resp).await;
+            let mut archive = Archive::new(GzDecoder::new(&body[..]));
+            archive
+                .entries()
+                .expect("the archive lists its entries")
+                .map(|entry| {
+                    let entry = entry.expect("the archive reads each entry");
+                    let path = entry.path().expect("each entry has a path");
+                    let hash: String = path
+                        .iter()
+                        .skip(hash_components.start)
+                        .take(hash_components.len())
+                        .map(|component| component.to_string_lossy())
+                        .collect();
+                    hash
+                })
+                .collect::<BTreeSet<String>>()
+        };
+        let repo_uri = format!("/api/repos/{namepsace}/{repo_name}");
+        let dir_hashes = archive_hashes(
+            format!("{repo_uri}/commits/{id}/download_dir_hashes_db"),
+            1..2,
+        )
+        .await;
+        assert_eq!(dir_hashes, BTreeSet::from([id.clone()]));
+        // A node's directory is the first 3 characters of its hash, then the rest.
+        let nodes = archive_hashes(format!("{repo_uri}/tree/download/{id}"), 2..4).await;
+        assert!(nodes.contains(id), "{nodes:?}");
+        assert!(!nodes.contains(&later.id), "{nodes:?}");
 
         Ok(())
     }
