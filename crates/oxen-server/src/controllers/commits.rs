@@ -530,7 +530,7 @@ pub struct EmptyCommitRequest {
         (status = 200, description = "Commit created", body = CommitResponse),
         (status = 400, description = "The body is not JSON with `message`, `author`, `email`, and `branch_name`"),
         (status = 404, description = "Branch not found"),
-        (status = 429, description = "Another write moved the branch while the commit was written. Retry after Retry-After"),
+        (status = 429, description = "Another write moved the branch while the commit was written, or another commit made in the same second has the same parent, message, author, and email. Retry after Retry-After"),
     )
 )]
 pub async fn create(
@@ -568,9 +568,11 @@ pub async fn create(
             status: StatusMessage::resource_created(),
             commit,
         })),
-        Err(err @ (OxenError::BranchNotFound(_) | OxenError::BranchHeadMismatch { .. })) => {
-            Err(err.into())
-        }
+        Err(
+            err @ (OxenError::BranchNotFound(_)
+            | OxenError::BranchHeadMismatch { .. }
+            | OxenError::CommitIdTaken(_)),
+        ) => Err(err.into()),
         Err(err) => {
             log::error!("Err create_commit: {err}");
             Err(OxenHttpError::InternalServerError)

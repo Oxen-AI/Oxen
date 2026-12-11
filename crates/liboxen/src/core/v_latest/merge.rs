@@ -1,7 +1,6 @@
 use crate::config::UserConfig;
 use crate::constants;
 use crate::core::db;
-use crate::core::db::merkle_node::MerkleNodeDB;
 pub use crate::core::merge::entry_merge_conflict_db_reader::EntryMergeConflictDBReader;
 pub use crate::core::merge::node_merge_conflict_db_reader::NodeMergeConflictDBReader;
 use crate::core::merge::node_merge_conflict_reader::NodeMergeConflictReader;
@@ -16,9 +15,7 @@ use crate::error::OxenError;
 use crate::model::NewCommit;
 use crate::model::StagedEntryStatus;
 use crate::model::merge_conflict::NodeMergeConflict;
-use crate::model::merkle_tree::node::CommitNode;
 use crate::model::merkle_tree::node::StagedMerkleTreeNode;
-use crate::model::merkle_tree::node::commit_node::CommitNodeOpts;
 use crate::model::merkle_tree::node::file_node::FileNode;
 use crate::model::merkle_tree::node::{EMerkleTreeNode, MerkleTreeNode};
 use crate::model::{Branch, Commit, LocalRepository, User};
@@ -1039,62 +1036,17 @@ fn create_empty_merge_commit(
     merge_commits: &MergeCommits,
     author: &User,
 ) -> Result<Commit, OxenError> {
-    let author_name = author.name.clone();
-    let author_email = author.email.clone();
-    let timestamp = time::OffsetDateTime::now_utc();
-    let new_commit_data = NewCommit {
+    let new_commit = NewCommit {
         parent_ids: vec![
             merge_commits.base.id.clone(),
             merge_commits.merge.id.clone(),
         ],
         message: merge_commits.commit_message(),
-        author: author_name.clone(),
-        email: author_email.clone(),
-        timestamp,
+        author: author.name.clone(),
+        email: author.email.clone(),
+        timestamp: time::OffsetDateTime::now_utc(),
     };
-    let commit_id = commit_writer::compute_commit_id(&new_commit_data)?;
-
-    let base_commit_hash: MerkleHash = merge_commits.base.id.parse()?;
-    let merge_commit_hash: MerkleHash = merge_commits.merge.id.parse()?;
-
-    let commit_node = CommitNode::new(CommitNodeOpts {
-        hash: commit_id,
-        // CommitNode.parent_ids holds parent commit hashes (matches `create_empty_commit`
-        // in core/v_latest/commits.rs).
-        parent_ids: vec![base_commit_hash, merge_commit_hash],
-        email: author_email,
-        author: author_name,
-        message: merge_commits.commit_message(),
-        timestamp,
-    })?;
-
-    // Open the new commit's MerkleNodeDB and add base's existing root DirNode as the only child.
-    // Tree is content-addressed, so the new commit's tree equals base's tree without any tree
-    // rebuild or copy.
-    let base_node = repositories::tree::get_node_by_id_with_children(repo, &base_commit_hash)?
-        .ok_or_else(|| {
-            OxenError::resource_not_found(format!(
-                "Merkle tree node not found for base commit '{}'",
-                merge_commits.base.id
-            ))
-        })?;
-    let mut commit_db = MerkleNodeDB::open_read_write(
-        repo.merkle_node_store(),
-        &commit_node,
-        Some(base_node.hash),
-    )?;
-    let root_dir = base_node
-        .children
-        .first()
-        .expect("base commit must have a root dir as its first child")
-        .dir()?;
-    commit_db.add_child(&root_dir)?;
-    commit_db.close()?;
-
-    // Copy base's path -> dir hash mapping so path-based tree lookups work for the new commit.
-    repositories::tree::cp_dir_hashes_to(repo, &base_commit_hash, commit_node.hash())?;
-
-    Ok(commit_node.to_commit())
+    commit_writer::write_commit_with_tree_of(repo, new_commit, merge_commits.base.id.parse()?)
 }
 
 /// The common ancestor of `base_commit` and `merge_commit` that is nearest to `base_commit`, or

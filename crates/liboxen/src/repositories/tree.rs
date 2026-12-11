@@ -10,19 +10,18 @@ use std::str;
 use tar::{Archive, EntryType, Header};
 
 use crate::constants::{NODES_DIR, OXEN_HIDDEN_DIR, TREE_DIR};
+use crate::core::db::merkle_node::MerkleNodeStore;
 use crate::core::db::merkle_node::merkle_node_db::{CHILDREN_FILE, MerkleDbError, NODE_FILE};
-use crate::core::db::merkle_node::{MerkleNodeDB, MerkleNodeStore};
 use crate::core::node_sync_status;
 use crate::core::v_latest::index::CommitMerkleTree as CommitMerkleTreeLatest;
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::error::OxenError;
 use crate::model::merkle_tree::merkle_transport::{PackOptions, UnpackOptions};
 use crate::model::merkle_tree::node::{
-    CommitNode, DirNodeWithPath, EMerkleTreeNode, FileNode, FileNodeWithDir, MerkleTreeNode,
+    DirNodeWithPath, EMerkleTreeNode, FileNode, FileNodeWithDir, MerkleTreeNode,
 };
 use crate::model::{
     Commit, EntryDataType, LocalRepository, MerkleHash, MerkleTreeNodeType, PartialNode,
-    TMerkleTreeNode,
 };
 use crate::tasks;
 use crate::{repositories, util};
@@ -754,10 +753,10 @@ fn r_list_files_by_type(
     Ok(())
 }
 
-pub fn cp_dir_hashes_to(
+pub(crate) fn cp_dir_hashes_to(
     repo: &LocalRepository,
-    original_commit_id: &MerkleHash,
-    new_commit_id: &MerkleHash,
+    original_commit_id: MerkleHash,
+    new_commit_id: MerkleHash,
 ) -> Result<(), OxenError> {
     let original_dir_hashes_path =
         CommitMerkleTree::dir_hash_db_path_from_commit_id(repo, &original_commit_id.to_string());
@@ -1347,52 +1346,6 @@ pub(crate) fn unpack(
         report,
     )
     .map_err(OxenError::from)
-}
-
-/// Write a node to disk
-pub fn write_tree(repo: &LocalRepository, node: &MerkleTreeNode) -> Result<(), OxenError> {
-    let EMerkleTreeNode::Commit(commit_node) = &node.node else {
-        return Err(OxenError::basic_str("Expected commit node"));
-    };
-    let commit_node = CommitNode::new(commit_node.get_opts())?;
-    p_write_tree(repo, node, &commit_node)?;
-    Ok(())
-}
-
-/// Write the entire merkle tree, starting from the node (`node_impl`) to the local repository.
-///
-/// Recursively writes the node and all its children to disk. To write a full tree, the node
-/// (`node_impl`) **MUST** be the root of the tree -- i.e. a `Commit` node.
-fn p_write_tree(
-    repo: &LocalRepository,
-    node: &MerkleTreeNode,
-    node_impl: &impl TMerkleTreeNode,
-) -> Result<(), OxenError> {
-    let parent_id = node.parent_id;
-
-    let mut db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), node_impl, parent_id)?;
-    for child in &node.children {
-        match &child.node {
-            EMerkleTreeNode::VNode(vnode) => {
-                db.add_child(vnode)?;
-                p_write_tree(repo, child, vnode)?;
-            }
-            EMerkleTreeNode::Directory(dir_node) => {
-                db.add_child(dir_node)?;
-                p_write_tree(repo, child, dir_node)?;
-            }
-            EMerkleTreeNode::File(file_node) => {
-                db.add_child(file_node)?;
-            }
-            node => {
-                return Err(OxenError::basic_str(format!(
-                    "p_write_tree unexpected node type: {node:?}"
-                )));
-            }
-        }
-    }
-    db.close()?;
-    Ok(())
 }
 
 // TODO: Refactor to remove 'is_download' var here

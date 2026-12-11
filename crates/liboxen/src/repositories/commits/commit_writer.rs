@@ -113,6 +113,80 @@ impl Drop for CommitIdClaim {
     }
 }
 
+/// A commit node whose id [`compute_commit_id`] recomputes from the fields it stores, with a claim
+/// on that id that lasts until it is dropped.
+pub(crate) struct ClaimedCommitNode {
+    node: CommitNode,
+    _claim: CommitIdClaim,
+}
+
+impl ClaimedCommitNode {
+    /// The commit node `new_commit` describes, with its id claimed in `repo`. Returns
+    /// [`OxenError::CommitIdTaken`] when another commit holds the id, and
+    /// [`OxenError::RevisionNotFound`] when `repo` lacks one of its parents, and an error when a
+    /// parent id is not written the way a commit id displays. Keep the result until the node is
+    /// written.
+    pub(crate) fn claim(repo: &LocalRepository, new_commit: NewCommit) -> Result<Self, OxenError> {
+        let hash = compute_commit_id(&new_commit)?;
+        let mut parent_ids = Vec::with_capacity(new_commit.parent_ids.len());
+        for id in &new_commit.parent_ids {
+            let parent: MerkleHash = id.parse()?;
+            // The id hashes each parent id as written while the node stores the parsed hash, so
+            // any other spelling would store the commit under an id its fields do not produce.
+            if parent.to_string() != *id {
+                return Err(OxenError::internal_error(format!(
+                    "Parent commit id '{id}' is not written as '{parent}'"
+                )));
+            }
+            if !repo.merkle_node_store().exists(&parent)? {
+                return Err(OxenError::RevisionNotFound(id.as_str().into()));
+            }
+            parent_ids.push(parent);
+        }
+        let claim = CommitIdClaim::new(repo, hash)?;
+        let node = CommitNode::new(CommitNodeOpts {
+            hash,
+            parent_ids,
+            email: new_commit.email,
+            author: new_commit.author,
+            message: new_commit.message,
+            timestamp: new_commit.timestamp,
+        })?;
+        Ok(Self {
+            node,
+            _claim: claim,
+        })
+    }
+
+    pub(crate) fn node(&self) -> &CommitNode {
+        &self.node
+    }
+}
+
+/// Writes the commit `new_commit` describes with the tree of the commit `tree_of`, and returns it.
+/// Moves no ref.
+pub(crate) fn write_commit_with_tree_of(
+    repo: &LocalRepository,
+    new_commit: NewCommit,
+    tree_of: MerkleHash,
+) -> Result<Commit, OxenError> {
+    let tree_commit = CommitMerkleTree::read_depth(repo, &tree_of, 0)?
+        .ok_or_else(|| OxenError::RevisionNotFound(tree_of.to_string().into()))?;
+    let root_dir = repositories::tree::get_root_dir(&tree_commit)?.dir()?;
+    let claimed = ClaimedCommitNode::claim(repo, new_commit)?;
+    let node = claimed.node();
+    // Copy `tree_of`'s path -> dir hash mapping so path-based tree lookups work for the new commit.
+    // It goes first, so a failed copy leaves no commit node behind to block a retry.
+    repositories::tree::cp_dir_hashes_to(repo, tree_of, *node.hash())?;
+    let mut commit_db =
+        MerkleNodeDB::open_read_write(repo.merkle_node_store(), node, Some(tree_of))?;
+    // The tree is content-addressed, so the new commit's tree equals `tree_of`'s tree without any
+    // tree rebuild or copy.
+    commit_db.add_child(&root_dir)?;
+    commit_db.close()?;
+    Ok(node.to_commit())
+}
+
 #[derive(Clone)]
 pub struct EntryVNode {
     pub id: MerkleHash,
@@ -271,27 +345,9 @@ pub(crate) fn commit_dir_entries_with_parents(
     let timestamp = OffsetDateTime::now_utc();
 
     let new_commit = create_commit_data(repo, message, timestamp, parent_commits, new_commit)?;
-
-    // Compute the commit hash
-    let commit_id = compute_commit_id(&new_commit)?;
-    let _claim = CommitIdClaim::new(repo, commit_id)?;
-
-    let mut parent_hashes = Vec::new();
-    for parent_id in &new_commit.parent_ids {
-        if let Some(parent_commit) = repositories::commits::get_by_id(repo, parent_id)? {
-            let node = CommitMerkleTree::from_commit(repo, &parent_commit)?;
-            parent_hashes.push(node.root.hash);
-        }
-    }
-
-    let node = CommitNode::new(CommitNodeOpts {
-        hash: commit_id,
-        parent_ids: parent_hashes,
-        email: new_commit.email.clone(),
-        author: new_commit.author.clone(),
-        message: message.to_string(),
-        timestamp,
-    })?;
+    let claimed = ClaimedCommitNode::claim(repo, new_commit)?;
+    let node = claimed.node();
+    let commit_id = *node.hash();
 
     let opts = db::key_val::opts::default();
     let commit_id_string = format!("{commit_id}").to_string();
@@ -309,7 +365,7 @@ pub(crate) fn commit_dir_entries_with_parents(
 
     put_dir_hashes(&dir_hash_db, &dir_hashes)?;
 
-    let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), &node, parent_id)?;
+    let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), node, parent_id)?;
     write_commit_entries(
         repo,
         commit_id,
@@ -353,7 +409,6 @@ pub fn commit_dir_entries_new(
     // Sort children and split into VNodes
     let vnode_entries = split_into_vnodes(repo, &dir_entries, &existing_nodes, new_commit)?;
 
-    // Compute the commit hash
     let timestamp = OffsetDateTime::now_utc();
     let new_commit = create_commit_data(
         repo,
@@ -363,21 +418,9 @@ pub fn commit_dir_entries_new(
         new_commit,
     )?;
 
-    let commit_id = compute_commit_id(&new_commit)?;
-    let _claim = CommitIdClaim::new(repo, commit_id)?;
-
-    let node = CommitNode::new(CommitNodeOpts {
-        hash: commit_id,
-        parent_ids: new_commit
-            .parent_ids
-            .iter()
-            .map(|id: &String| id.parse().unwrap())
-            .collect(),
-        email: new_commit.email.clone(),
-        author: new_commit.author.clone(),
-        message: message.to_string(),
-        timestamp,
-    })?;
+    let claimed = ClaimedCommitNode::claim(repo, new_commit)?;
+    let node = claimed.node();
+    let commit_id = *node.hash();
 
     let opts = db::key_val::opts::default();
     let commit_id_string = format!("{commit_id}").to_string();
@@ -395,7 +438,7 @@ pub fn commit_dir_entries_new(
 
     put_dir_hashes(&dir_hash_db, &dir_hashes)?;
 
-    let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), &node, parent_id)?;
+    let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), node, parent_id)?;
 
     write_commit_entries(
         repo,
@@ -478,7 +521,6 @@ pub(crate) fn commit_dir_entries(
     // Sort children and split into VNodes
     let vnode_entries = split_into_vnodes(repo, &dir_entries, &existing_nodes, new_commit)?;
 
-    // Compute the commit hash
     let timestamp = commit_timestamp(&repo.path);
     let new_commit = NewCommit {
         parent_ids: vec![parent_hash.to_string()],
@@ -487,17 +529,9 @@ pub(crate) fn commit_dir_entries(
         email: new_commit.email.clone(),
         timestamp,
     };
-    let commit_id = compute_commit_id(&new_commit)?;
-    let _claim = CommitIdClaim::new(repo, commit_id)?;
-
-    let node = CommitNode::new(CommitNodeOpts {
-        hash: commit_id,
-        parent_ids: vec![parent_hash],
-        email: new_commit.email.clone(),
-        author: new_commit.author.clone(),
-        message: message.to_string(),
-        timestamp,
-    })?;
+    let claimed = ClaimedCommitNode::claim(repo, new_commit)?;
+    let node = claimed.node();
+    let commit_id = *node.hash();
 
     let opts = db::key_val::opts::default();
     let commit_id_string = format!("{commit_id}").to_string();
@@ -509,7 +543,7 @@ pub(crate) fn commit_dir_entries(
 
     put_dir_hashes(&dir_hash_db, &dir_hashes)?;
 
-    let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), &node, None)?;
+    let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), node, None)?;
     write_commit_entries(
         repo,
         commit_id,
