@@ -10,6 +10,7 @@ use liboxen::error::{OxenError, PathBufError};
 use liboxen::model::{DataFrameSize, NewCommitBody};
 use liboxen::opts::df_opts::DFOptsView;
 use liboxen::repositories;
+use liboxen::repositories::workspaces::data_frames::index_in_read_only_workspace;
 use liboxen::view::data_frames::FromDirectoryRequest;
 use liboxen::view::entries::ResourceVersion;
 
@@ -21,7 +22,6 @@ use liboxen::view::{
 };
 
 use utoipa;
-use uuid::Uuid;
 
 /// Get data frame slice
 #[utoipa::path(
@@ -169,14 +169,7 @@ pub async fn index(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttp
         )));
     } else {
         log::debug!("data frame is not indexed");
-        // If not, proceed to create a new workspace and index the data frame.
-        let workspace_id = Uuid::new_v4().to_string();
-        let workspace = match repositories::workspaces::create(&repo, &commit, workspace_id, false)
-        {
-            Ok(workspace) => workspace,
-            Err(_e) => repositories::workspaces::get_non_editable_by_commit_id(&repo, &commit.id)?,
-        };
-        repositories::workspaces::data_frames::index(&repo, &workspace, &path).await?;
+        index_in_read_only_workspace(&repo, &commit, &path).await?;
     }
 
     Ok(HttpResponse::Ok().json(StatusMessage::resource_updated()))

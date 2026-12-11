@@ -5,6 +5,7 @@ use clap::{Arg, Command, arg};
 
 use liboxen::model::LocalRepository;
 use liboxen::repositories;
+use liboxen::repositories::workspaces::data_frames::index_in_read_only_workspace;
 
 use crate::cmd::RunCmd;
 pub const NAME: &str = "index";
@@ -60,12 +61,8 @@ impl RunCmd for EmbeddingsIndexCmd {
             path,
             &commit,
         )? {
-            // If not, proceed to create a new workspace and index the data frame.
-            // create the workspace id from the file path + commit id
-            let workspace_id = format!("{}-{}", path, commit.id);
             let workspace =
-                repositories::workspaces::create(&repository, &commit, workspace_id, false)?;
-            repositories::workspaces::data_frames::index(&repository, &workspace, path).await?;
+                index_in_read_only_workspace(&repository, &commit, Path::new(path)).await?;
             repositories::workspaces::data_frames::embeddings::index(
                 &workspace,
                 Path::new(path),
