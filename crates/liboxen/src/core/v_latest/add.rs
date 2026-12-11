@@ -33,6 +33,7 @@ use ignore::gitignore::Gitignore;
 use pathdiff::diff_paths;
 use std::ops::AddAssign;
 
+use crate::core::merge::node_merge_conflict_writer::mark_conflicts_as_resolved_in_db;
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::core::v_latest::rm;
 use crate::core::v_latest::workspaces::files::{
@@ -41,6 +42,8 @@ use crate::core::v_latest::workspaces::files::{
 use crate::model::merkle_tree::node::{
     EMerkleTreeNode, FileNode, MerkleTreeNode, StagedMerkleTreeNode,
 };
+#[cfg(target_os = "linux")]
+use crate::util::fs::sync_dir;
 use crate::util::fs::{self, NodeComparison, path_relative_to_dir, sync_filesystem};
 use crate::util::hasher;
 
@@ -194,9 +197,6 @@ impl StagedChanges {
                 batch.delete(path.to_string_lossy().as_bytes());
             }
             db.write(batch)?;
-            for path in &resolved {
-                repositories::merge::mark_conflict_as_resolved(&repo, path)?;
-            }
             if !unstaged.is_empty() {
                 delete_empty_staged_ancestors(&db, &unstaged)?;
             }
@@ -205,10 +205,17 @@ impl StagedChanges {
                 log::trace!("removing paths: {removed:?}");
                 rm::stage_removal_of_deleted_paths(&removed, &repo, &db)?;
             }
-            // On Linux the `syncfs` writes the WAL out itself
-            db.flush_wal(!cfg!(target_os = "linux"))?;
+            db.flush_wal(true)?;
             let staged_dir = db.path().to_path_buf();
             drop(db);
+            // A first add creates the staged db's directory, whose entry RocksDB leaves unsynced
+            #[cfg(target_os = "linux")]
+            if let Some(oxen_dir) = staged_dir.parent() {
+                sync_dir(oxen_dir)?;
+            }
+            // After the staged entries are durable, so no crash leaves a resolution unstaged
+            mark_conflicts_as_resolved_in_db(&repo, &resolved)?;
+            // On macOS RocksDB's synced writes are a plain `fsync(2)`, which this makes durable
             sync_filesystem(&staged_dir)?;
             if failures.is_empty() {
                 Ok(stats)
