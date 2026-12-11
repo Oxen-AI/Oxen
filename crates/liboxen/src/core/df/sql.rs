@@ -7,7 +7,6 @@ use crate::opts::DFOpts;
 use crate::repositories;
 use crate::repositories::workspaces::data_frames::{
     get_queryable_data_frame_workspace, index_in_read_only_workspace,
-    is_queryable_data_frame_indexed,
 };
 use crate::{core::db::data_frames::df_db, error::OxenError};
 use polars::frame::DataFrame;
@@ -22,10 +21,12 @@ pub async fn query_df_from_repo(
 
     // A read-only workspace at the commit that holds no usable index of the frame, such as one
     // that indexed another frame or one an older release let stage this one, gets it indexed again.
-    let workspace = if is_queryable_data_frame_indexed(repo, path, &commit)? {
-        get_queryable_data_frame_workspace(repo, path, &commit)?
-    } else {
-        index_in_read_only_workspace(repo, &commit, path).await?
+    let workspace = match get_queryable_data_frame_workspace(repo, path, &commit) {
+        Ok(workspace) => workspace,
+        Err(OxenError::QueryableWorkspaceNotFound) => {
+            index_in_read_only_workspace(repo, &commit, path).await?
+        }
+        Err(e) => return Err(e),
     };
 
     let db_path = repositories::workspaces::data_frames::duckdb_path(&workspace, path);
