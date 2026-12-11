@@ -197,17 +197,15 @@ pub async fn index_in_read_only_workspace(
     path: &Path,
 ) -> Result<Workspace, OxenError> {
     let workspace = {
+        // Concurrent first callers at a commit share the one read-only workspace the first creates.
+        let guard = repo_locks::lock_read_only_workspace(repo, &commit.id).await;
         let repo = repo.clone();
         let commit = commit.clone();
         tasks::spawn_blocking(move || {
-            if let Some(workspace) = super::get_non_editable_by_commit_id(&repo, &commit.id)? {
-                return Ok(workspace);
-            }
-            let workspace_id = Uuid::new_v4().to_string();
-            match super::create(&repo, &commit, workspace_id, false) {
-                Ok(workspace) => Ok(workspace),
-                // Another caller may have created the commit's read-only workspace since the lookup.
-                Err(e) => super::get_non_editable_by_commit_id(&repo, &commit.id)?.ok_or(e),
+            let _guard = guard;
+            match super::get_non_editable_by_commit_id(&repo, &commit.id)? {
+                Some(workspace) => Ok(workspace),
+                None => super::create(&repo, &commit, Uuid::new_v4().to_string(), false),
             }
         })
         .await??
@@ -2417,6 +2415,30 @@ mod tests {
                     !workspaces::files::exists(&staged, &path)?,
                     "indexing discards what the read-only workspace staged"
                 );
+
+                // Concurrent first callers at a commit no read-only workspace is pinned to share the
+                // one the first creates, rather than each creating its own.
+                write_to_path(repo.path.join("fresh.txt"), "fresh")?;
+                repositories::add(&repo, repo.path.join("fresh.txt")).await?;
+                let fresh = repositories::commit(&repo, "Add a file no workspace has seen")?;
+                let held = repo_locks::lock_read_only_workspace(&repo, &fresh.id).await;
+                let index_at_fresh = || {
+                    let (repo, fresh, path) = (repo.clone(), fresh.clone(), path.clone());
+                    tasks::spawn(
+                        async move { index_in_read_only_workspace(&repo, &fresh, &path).await },
+                    )
+                };
+                let (first, second) = (index_at_fresh(), index_at_fresh());
+                repo_locks::wait_for_read_only_workspace_lock_waiters(&repo, &fresh.id, 2).await;
+                drop(held);
+                let (first, second) = (first.await??, second.await??);
+                assert_eq!(first.id, second.id);
+                let read_only_at_fresh = workspaces::list(&repo)
+                    .await?
+                    .into_iter()
+                    .filter(|workspace| !workspace.is_editable && workspace.commit.id == fresh.id)
+                    .count();
+                assert_eq!(read_only_at_fresh, 1, "one read-only workspace per commit");
             }
 
             {

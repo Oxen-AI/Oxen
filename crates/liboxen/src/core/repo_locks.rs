@@ -463,6 +463,8 @@ enum LockKey {
     Branch(PathBuf, String),
     /// A repository's first commit, as the repository's path.
     FirstCommit(PathBuf),
+    /// Finding or creating a commit's read-only workspace, as its repository's path and its id.
+    ReadOnlyWorkspace(PathBuf, String),
 }
 
 /// The keyed locks. An entry stays while a holder or a waiter has its mutex.
@@ -514,6 +516,19 @@ pub(crate) async fn lock_branch(repo: &LocalRepository, branch: &str) -> KeyedLo
 /// Dropping the future before it resolves leaves the lock to the next waiter.
 pub(crate) async fn lock_first_commit(repo: &LocalRepository) -> KeyedLockGuard {
     lock_key(LockKey::FirstCommit(repo.path.clone())).await
+}
+
+/// Wait for the lock on finding or creating the read-only workspace of the commit `commit_id` in
+/// `repo`, and take it, so a commit gets one however many callers ask for it at once.
+pub(crate) async fn lock_read_only_workspace(
+    repo: &LocalRepository,
+    commit_id: &str,
+) -> KeyedLockGuard {
+    lock_key(LockKey::ReadOnlyWorkspace(
+        repo.path.clone(),
+        commit_id.to_string(),
+    ))
+    .await
 }
 
 /// `repo`'s first-commit lock while `repo` has no commit, or `None` once it has one. The caller
@@ -594,6 +609,23 @@ pub(crate) async fn wait_for_branch_lock_waiters(
     wait_until("writes should wait on the branch's lock", || {
         KEYED_LOCKS.lock().get(&key).map_or(0, Arc::strong_count) >= 2 + waiters
     })
+    .await;
+}
+
+/// Resolve once `waiters` callers wait for the lock on the read-only workspace of the commit
+/// `commit_id` in `repo`, for tests that hold the lock. Panics when they do not within 10 seconds.
+#[cfg(test)]
+pub(crate) async fn wait_for_read_only_workspace_lock_waiters(
+    repo: &LocalRepository,
+    commit_id: &str,
+    waiters: usize,
+) {
+    let key = LockKey::ReadOnlyWorkspace(repo.path.clone(), commit_id.to_string());
+    // The registry's handle, the holder's, and one per waiter.
+    wait_until(
+        "callers should wait on the commit's read-only workspace lock",
+        || KEYED_LOCKS.lock().get(&key).map_or(0, Arc::strong_count) >= 2 + waiters,
+    )
     .await;
 }
 
