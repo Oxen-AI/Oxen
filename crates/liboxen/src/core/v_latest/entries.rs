@@ -1,4 +1,4 @@
-use crate::core;
+use crate::core::v_latest::workspaces::data_frames::is_queryable_data_frame_indexed_by_hash;
 use crate::error::OxenError;
 use crate::model::entry::metadata_entry::WorkspaceMetadataEntry;
 use crate::model::merkle_tree::node::{DirNode, EMerkleTreeNode, FileNode, MerkleTreeNode};
@@ -454,12 +454,17 @@ fn file_node_to_metadata_entry(
 
     let _perf_indexed = crate::perf_guard!("core::entries::check_if_indexed");
     let is_indexed = if *data_type == EntryDataType::Tabular {
+        // A workspace that fails the lookup costs this entry its index rather than the listing.
         Some(
-            core::v_latest::workspaces::data_frames::is_queryable_data_frame_indexed_by_hash(
-                repo,
-                *file_node.hash(),
-                &file_path,
-            )?,
+            is_queryable_data_frame_indexed_by_hash(repo, *file_node.hash(), &file_path)
+                .unwrap_or_else(|e| {
+                    tracing::warn!(
+                        oxen.file_path = %file_path.display(),
+                        exception.message = ?e,
+                        "Failed to look up a data frame's queryable index"
+                    );
+                    false
+                }),
         )
     } else {
         None
