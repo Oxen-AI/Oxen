@@ -1,7 +1,8 @@
+# .git stays in the context: both Dockerfiles leave it out of every COPY and mount it read-only
+# for the build step, so oxen-server records the commit it is built from.
 target
 data
 oxen-python
-.git
 .github
 images
 examples

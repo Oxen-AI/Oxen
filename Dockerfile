@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Toolchain and system dependencies, shared by every stage that compiles anything.
 FROM rust:1.94-bookworm AS chef
 
@@ -58,7 +59,7 @@ RUN . /tmp/tool-versions.env \
 # recipe.json describes the dependency graph from the manifests alone. A source edit
 # that leaves them untouched produces an identical recipe, so the cook layer survives.
 FROM chef AS planner
-COPY . .
+COPY --exclude=.git . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM chef AS builder
@@ -82,12 +83,20 @@ COPY --from=planner /usr/src/oxen-server/recipe.json recipe.json
 RUN cargo chef cook --release --features liboxen/ffmpeg,oxen-server/otel \
     -p oxen-cli -p oxen-server --recipe-path recipe.json
 
-COPY . .
+# .git stays out of every layer. Only the build step below sees it.
+COPY --exclude=.git . .
 # `oxen-server/otel` compiles the OTLP span and log-record exporters and inbound W3C trace-context
 # extraction into the binary; all stay dormant until an OTLP endpoint is configured at runtime, and
 # log export additionally waits on OTEL_LOGS_EXPORTER. Named explicitly rather than via the
 # `production` feature, which additionally turns on `perf-logging`.
-RUN cargo build --workspace --exclude oxen-py --release --features liboxen/ffmpeg,oxen-server/otel
+# The step links .git from a read-only mount of the build context, so oxen-server's build script
+# records the commit it is built from. The server reports no commit when the context has no .git (a
+# source archive) or comes from a git worktree, whose .git points at a path outside the context.
+RUN --mount=type=bind,target=/tmp/context \
+    ln -sfn /tmp/context/.git .git \
+    && cargo build --workspace --exclude oxen-py --release \
+        --features liboxen/ffmpeg,oxen-server/otel \
+    && rm .git
 
 # The CLI ships without a symbol table. Only oxen-server reports panics.
 RUN strip target/release/oxen

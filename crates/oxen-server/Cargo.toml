@@ -84,6 +84,10 @@ zip = { workspace = true }
 libc = { workspace = true }
 signal-hook = { workspace = true }
 
+[build-dependencies]
+# Reads the commit `cargo package` records in `.cargo_vcs_info.json`.
+serde_json = { workspace = true }
+
 [dev-dependencies]
 actix-multipart-test = { workspace = true }
 # Only so tests can construct an `image::ImageError` and read a resized image's size; the crate
