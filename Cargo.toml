@@ -28,7 +28,7 @@ linker_messages = "allow"
 actix-http = "3.22.0"
 actix-multipart = "0.8.8"
 actix-multipart-test = "0.0.3"
-actix-web = { version = "4.20.0", features = ["rustls"] }
+actix-web = { version = "4.22.0", features = ["rustls"] }
 anyhow = "1.0.102"
 approx = "0.5.1"
 arrow = "=58.1.0"
