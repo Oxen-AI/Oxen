@@ -540,8 +540,8 @@ pub async fn delete(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
 #[cfg(test)]
 mod tests {
     use crate::app_data::OxenAppData;
-    use crate::controllers;
     use crate::test;
+    use crate::{controllers, routes};
     use actix_web::body::{BodySize, MessageBody};
     use actix_web::{App, web};
     use liboxen::core::db::data_frames::df_db::with_df_db_manager;
@@ -575,6 +575,8 @@ mod tests {
             history.push_str(&format!("{i},label_{i}\n"));
         }
         util::fs::write_to_path(csv_dir.join("history.csv"), &history)?;
+        // A column named for the column routes' `resource` segment
+        util::fs::write_to_path(csv_dir.join("columns.csv"), "resource,col_b\n1,2\n")?;
         util::fs::write_to_path(repo.path.join("README.md"), "# Not a data frame\n")?;
         repositories::add(&repo, &repo.path).await?;
         let commit = repositories::commit(&repo, "Add data frames")?;
@@ -1027,7 +1029,52 @@ mod tests {
         let resp = actix_web::test::call_service(&app, req).await;
         assert_eq!(resp.status(), actix_web::http::StatusCode::NOT_FOUND);
 
-        drop((app, workspace, editable));
+        // The deprecated column routes, kept until 0.72.0, take the column's name from the path, a
+        // column named `resource` included, though its path looks like the routes that take the
+        // name from a `column` query parameter.
+        let file_path = std::path::Path::new("data/columns.csv");
+        repositories::workspaces::data_frames::index(&repo, &workspace, file_path).await?;
+        let routed = actix_web::test::init_service(
+            App::new()
+                .app_data(OxenAppData::new(sync_dir.clone()))
+                .service(web::scope("/api/repos").configure(routes::config)),
+        )
+        .await;
+        let columns_uri = format!(
+            "/api/repos/{namespace}/{repo_name}/workspaces/{workspace_id}/data_frames/columns"
+        );
+        let req = actix_web::test::TestRequest::put()
+            .uri(&format!("{columns_uri}/resource/resource/data/columns.csv"))
+            .set_json(json!({"new_name": "renamed"}))
+            .to_request();
+        let resp = actix_web::test::call_service(&routed, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let req = actix_web::test::TestRequest::delete()
+            .uri(&format!("{columns_uri}/col_b/resource/data/columns.csv"))
+            .to_request();
+        let resp = actix_web::test::call_service(&routed, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        let response = get_data_frame_page(
+            &sync_dir,
+            namespace,
+            repo_name,
+            &workspace_id,
+            "data/columns.csv",
+            page_query(1, 10, None),
+        )
+        .await;
+        let schema = response
+            .data_frame
+            .expect("an indexed data frame")
+            .view
+            .schema;
+        let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+        assert!(
+            names.contains(&"renamed") && !names.contains(&"resource") && !names.contains(&"col_b"),
+            "`resource` renamed and `col_b` deleted: {names:?}"
+        );
+
+        drop((app, routed, workspace, editable));
         test::cleanup_repo_and_sync_dir(repo, &sync_dir)?;
         Ok(())
     }

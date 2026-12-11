@@ -2,8 +2,11 @@ use serde::Deserialize;
 use utoipa::IntoParams;
 
 #[derive(Deserialize, Debug, IntoParams)]
+#[into_params(parameter_in = Query)]
 pub struct PageNumQuery {
+    /// Page number for pagination (starts at 1)
     pub page: Option<usize>,
+    /// Page size for pagination
     pub page_size: Option<usize>,
 }
 
