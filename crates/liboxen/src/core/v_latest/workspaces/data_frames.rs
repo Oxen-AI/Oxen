@@ -163,16 +163,23 @@ pub(crate) fn is_queryable_data_frame_indexed_by_hash(
 /// whose hash is `file_hash`, or `None` when no workspace holds one. An index built before indexes
 /// recorded their sources counts as built from the file its workspace's commit has at `path`. Reads
 /// each workspace's config, opens the index of `path` in each non-editable workspace that has one,
-/// and loads each workspace whose index may hold the file, until one matches.
+/// and loads each workspace whose index may hold the file, until one matches. When none matches, a
+/// failure to read a workspace that might have is returned, since that workspace may hold the index.
 fn find_queryable_workspace(
     repo: &LocalRepository,
     file_hash: MerkleHash,
     path: &Path,
 ) -> Result<Option<Workspace>, OxenError> {
+    let mut first_error = None;
     for workspace_dir in list_workspace_dirs(repo)? {
-        let Some(config) = read_workspace_config(&workspace_dir)? else {
+        let config = match read_workspace_config(&workspace_dir) {
+            Ok(Some(config)) => config,
             // A workspace dir with no config is one being created or torn down.
-            continue;
+            Ok(None) => continue,
+            Err(e) => {
+                first_error.get_or_insert(e);
+                continue;
+            }
         };
         if config.is_editable {
             continue;
@@ -199,47 +206,56 @@ fn find_queryable_workspace(
         {
             continue;
         }
-        match workspace_holding_file(repo, &workspace_dir, path, file_hash, sources.is_some()) {
-            Ok(Some(workspace)) => return Ok(Some(workspace)),
-            Ok(None) => {}
+        let workspace = match repositories::workspaces::get_by_dir(repo, &workspace_dir) {
+            Ok(Some(workspace)) => workspace,
+            Ok(None) => continue,
             // A workspace that cannot be loaded, such as one pinned to a commit the repo lacks,
             // cannot answer a query.
-            Err(e) => tracing::debug!(
-                file.path = %workspace_dir.display(),
-                exception.message = ?e,
-                "Skipping a read-only workspace that cannot be loaded"
-            ),
+            Err(e) => {
+                tracing::debug!(
+                    file.path = %workspace_dir.display(),
+                    exception.message = ?e,
+                    "Skipping a read-only workspace that cannot be loaded"
+                );
+                continue;
+            }
+        };
+        match workspace_holds_file(repo, &workspace, path, file_hash, sources.is_some()) {
+            Ok(true) => return Ok(Some(workspace)),
+            Ok(false) => {}
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
         }
     }
-    Ok(None)
+    first_error.map_or(Ok(None), Err)
 }
 
-/// The non-editable workspace in `workspace_dir`, when its index of `path` holds the rows of the
-/// file whose hash is `file_hash`: it stages nothing at `path`, which an older release let a
-/// read-only workspace do without recording it in the index, and an index that recorded no sources
-/// is of the file its commit has there.
-fn workspace_holding_file(
+/// Whether `workspace`'s index of `path` holds the rows of the file whose hash is `file_hash`: an
+/// index that recorded no sources is of the file its commit has there, and the workspace stages
+/// nothing at `path`, which an older release let a read-only workspace do without recording it in
+/// the index.
+fn workspace_holds_file(
     repo: &LocalRepository,
-    workspace_dir: &Path,
+    workspace: &Workspace,
     path: &Path,
     file_hash: MerkleHash,
     sources_recorded: bool,
-) -> Result<Option<Workspace>, OxenError> {
-    let Some(workspace) = repositories::workspaces::get_by_dir(repo, workspace_dir)? else {
-        return Ok(None);
-    };
-    if let Some(staged_db) = existing_staged_db_manager(&workspace.workspace_repo)?
-        && staged_db.read_from_staged_db(path)?.is_some()
-    {
-        return Ok(None);
+) -> Result<bool, OxenError> {
+    let of_file = sources_recorded
+        || repositories::tree::get_file_by_path(repo, &workspace.commit, path)?
+            .is_some_and(|file| *file.hash() == file_hash);
+    if !of_file {
+        return Ok(false);
     }
-    if !sources_recorded
-        && !repositories::tree::get_file_by_path(repo, &workspace.commit, path)?
-            .is_some_and(|file| *file.hash() == file_hash)
-    {
-        return Ok(None);
-    }
-    Ok(Some(workspace))
+    // Only a workspace whose index is of the file opens its staged db, so one holding another
+    // file's index can't fail the lookup.
+    Ok(
+        match existing_staged_db_manager(&workspace.workspace_repo)? {
+            Some(staged_db) => staged_db.read_from_staged_db(path)?.is_none(),
+            None => true,
+        },
+    )
 }
 
 /// The non-editable workspace holding a queryable index of `path` built from the file whose hash is

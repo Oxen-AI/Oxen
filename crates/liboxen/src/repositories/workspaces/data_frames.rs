@@ -696,9 +696,10 @@ mod tests {
     use crate::config::UserConfig;
     use crate::constants::{
         DEFAULT_BRANCH_NAME, DIFF_STATUS_COL, INDEX_META_TABLE, INDEX_SOURCE_TABLE, OXEN_ID_COL,
+        STAGED_DIR,
     };
     use crate::core::df::tabular::{read_version_df, write_df_arrow};
-    use crate::core::staged::get_staged_db_manager;
+    use crate::core::staged::{get_staged_db_manager, remove_from_cache_with_children};
     use crate::core::v_latest::workspaces::data_frames::is_queryable_data_frame_indexed_by_hash;
     use crate::error::OxenError;
     use crate::model::diff::DiffResult;
@@ -2102,6 +2103,36 @@ mod tests {
                 assert!(is_queryable_data_frame_indexed(&repo, &path, &commit)?);
                 let found = get_queryable_data_frame_workspace(&repo, &path, &commit)?;
                 assert_eq!(found.id, queryable.id);
+
+                // A staged db the workspace holding the index cannot open is an error, not a frame
+                // with no index for the caller to rebuild. A directory listing still loads, with
+                // the frame not queryable.
+                let staged_dir =
+                    util::fs::oxen_hidden_dir(&queryable.workspace_repo.path).join(STAGED_DIR);
+                let set_aside = staged_dir.with_extension("set-aside");
+                remove_from_cache_with_children(&queryable.workspace_repo.path)?;
+                if staged_dir.exists() {
+                    util::fs::rename(&staged_dir, &set_aside)?;
+                }
+                util::fs::create_dir_all(&staged_dir)?;
+                util::fs::write(staged_dir.join("CURRENT"), "MANIFEST-999999\n")?;
+                let lookup = is_queryable_data_frame_indexed(&repo, &path, &commit);
+                assert!(
+                    lookup
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("Failed to open staged db")),
+                    "an unopenable staged db, got {lookup:?}"
+                );
+                assert_eq!(
+                    entries::get_meta_entry(&repo, &commit, &path)?.is_queryable,
+                    Some(false)
+                );
+                remove_from_cache_with_children(&queryable.workspace_repo.path)?;
+                util::fs::remove_dir_all(&staged_dir)?;
+                if set_aside.exists() {
+                    util::fs::rename(&set_aside, &staged_dir)?;
+                }
+                assert!(is_queryable_data_frame_indexed(&repo, &path, &commit)?);
 
                 // A query on the indexed frame answers with its own error rather than every row.
                 let csv = committed_resource(&path, &commit);
