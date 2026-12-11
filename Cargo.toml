@@ -51,6 +51,7 @@ chrono = "0.4.30"
 clap = { version = "4.4.2", features = ["cargo", "derive"] }
 colored = "3.1"
 comfy-table = "8.0"
+console = "0.16"
 criterion = { version = "5.0.1", package = "codspeed-criterion-compat", features = ["async_tokio"] }
 deadqueue = "0.2.4"
 derive_more = { version = "2.1", features = ["full"] }
@@ -93,6 +94,7 @@ lru = "0.18"
 metrics = "0.24"
 metrics-exporter-prometheus = "0.18"
 mime = "0.3.17"
+mime_guess = "2"
 minus = { version = "5.4.0", features = ["static_output", "search"] }
 mockito = "1.1.0"
 mp4 = "0.14.0"

@@ -5638,17 +5638,23 @@ dependencies = [
 name = "oxen-py"
 version = "0.70.2"
 dependencies = [
+ "chrono",
+ "console",
  "liboxen",
  "log",
+ "mime_guess",
  "polars",
  "polars-arrow",
  "pyo3",
  "pyo3-async-runtimes",
+ "regex",
+ "reqwest 0.13.5",
  "serde_json",
  "time",
  "tokio",
  "tokio-stream",
  "tracing",
+ "url",
  "uuid",
 ]
 
