@@ -4,7 +4,7 @@ use crate::errors::OxenHttpError;
 use crate::helpers::get_repo_async;
 use crate::params::{app_data, path_param};
 
-use actix_web::{HttpRequest, HttpResponse};
+use actix_web::{HttpRequest, HttpResponse, web};
 use liboxen::core::repo_locks;
 use liboxen::error::StringError;
 use liboxen::model::Schema;
@@ -19,7 +19,9 @@ use liboxen::view::json_data_frame_view::JsonDataFrameColumnResponse;
 use liboxen::view::{
     JsonDataFrameView, JsonDataFrameViews, StatusMessage, StatusMessageDescription,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
+use utoipa::IntoParams;
 
 pub async fn create(req: HttpRequest, body: String) -> Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
@@ -85,7 +87,44 @@ pub async fn create(req: HttpRequest, body: String) -> Result<HttpResponse, Oxen
     Ok(HttpResponse::Ok().json(response))
 }
 
+/// The column a request changes
+#[derive(Deserialize, Debug, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ColumnQuery {
+    /// Name of the column
+    #[param(example = "label")]
+    column: String,
+}
+
 pub async fn delete(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
+    let column = path_param(&req, "column_name")
+        .map_err(|_| OxenHttpError::BadRequest("Column name missing in path parameters".into()))?
+        .to_string();
+    delete_column(req, web::Query(ColumnQuery { column })).await
+}
+
+#[utoipa::path(
+    delete,
+    path = "/api/repos/{namespace}/{repo_name}/workspaces/{workspace_id}/data_frames/columns/resource/{path}",
+    description = "Delete a column from an indexed data frame in a workspace. Staged into the workspace, so no commit is required.",
+    tag = "Workspace Data Frames",
+    params(
+        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
+        ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
+        ("workspace_id" = String, Path, description = "ID or name of the workspace", example = "b3f27f05-0955-4076-805f-39575853b27b"),
+        ("path" = String, Path, description = "Path to the data frame within the repository", example = "annotations/train.csv"),
+        ColumnQuery,
+    ),
+    responses(
+        (status = 200, description = "Column deleted, with the data frame's new schema", body = JsonDataFrameColumnResponse),
+        (status = 400, description = "The data frame is not indexed in the workspace, or the column could not be deleted"),
+        (status = 404, description = "Repository or workspace not found")
+    )
+)]
+pub async fn delete_column(
+    req: HttpRequest,
+    query: web::Query<ColumnQuery>,
+) -> Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
 
     let namespace = path_param(&req, "namespace")?.to_string();
@@ -94,11 +133,9 @@ pub async fn delete(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
     let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
     let _write = repo_locks::begin_write(&repo)?;
     let file_path = PathBuf::from(path_param(&req, "path")?);
-    let column_name = path_param(&req, "column_name")
-        .map_err(|_| OxenHttpError::BadRequest("Column name missing in path parameters".into()))?;
 
     let column_to_delete = ColumnToDelete {
-        name: column_name.to_string(),
+        name: query.into_inner().column,
     };
 
     log::info!(
@@ -147,6 +184,44 @@ pub async fn delete(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
 }
 
 pub async fn update(req: HttpRequest, body: String) -> Result<HttpResponse, OxenHttpError> {
+    let column = path_param(&req, "column_name")
+        .map_err(|_| OxenHttpError::BadRequest("Column name missing in path parameters".into()))?
+        .to_string();
+    update_column(req, web::Query(ColumnQuery { column }), body).await
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/repos/{namespace}/{repo_name}/workspaces/{workspace_id}/data_frames/columns/resource/{path}",
+    description = "Rename a column of an indexed data frame in a workspace, change its data type, or replace its metadata. Staged into the workspace, so no commit is required.",
+    tag = "Workspace Data Frames",
+    params(
+        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
+        ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
+        ("workspace_id" = String, Path, description = "ID or name of the workspace", example = "b3f27f05-0955-4076-805f-39575853b27b"),
+        ("path" = String, Path, description = "Path to the data frame within the repository", example = "annotations/train.csv"),
+        ColumnQuery,
+    ),
+    request_body(
+        content = String,
+        description = "The column's new name (`new_name`, or `name`), its new data type (`new_data_type`, or `dtype`), and the metadata to store on it, each optional.",
+        example = json!({
+            "new_name": "category",
+            "new_data_type": "str",
+            "metadata": { "_oxen": { "render": { "func": "image" } } }
+        })
+    ),
+    responses(
+        (status = 200, description = "Column updated, with the data frame's new schema", body = JsonDataFrameColumnResponse),
+        (status = 400, description = "Invalid request body, or the data frame is not indexed in the workspace"),
+        (status = 404, description = "Repository or workspace not found")
+    )
+)]
+pub async fn update_column(
+    req: HttpRequest,
+    query: web::Query<ColumnQuery>,
+    body: String,
+) -> Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
 
     let namespace = path_param(&req, "namespace")?.to_string();
@@ -155,9 +230,7 @@ pub async fn update(req: HttpRequest, body: String) -> Result<HttpResponse, Oxen
     let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
     let _write = repo_locks::begin_write(&repo)?;
     let file_path = PathBuf::from(path_param(&req, "path")?);
-    let column_name = path_param(&req, "column_name")
-        .map_err(|_| OxenHttpError::BadRequest("Column name missing in path parameters".into()))?
-        .to_string();
+    let column_name = query.into_inner().column;
 
     let mut body_json: Value = serde_json::from_str(&body).map_err(|_err| {
         OxenHttpError::BadRequest("Failed to parse request body into JSON".into())

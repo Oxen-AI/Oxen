@@ -4,6 +4,9 @@ use actix_web::web;
 use crate::controllers;
 
 pub fn compare() -> Scope {
+    // Replaced by `/dir_entries`, and removed in 0.72.0 (docs/deprecations.md)
+    #[allow(deprecated)]
+    let dir_entries = web::get().to(controllers::diff::dir_entries);
     web::scope("/compare")
         .route(
             "/commits/{base_head:.*}",
@@ -13,9 +16,10 @@ pub fn compare() -> Scope {
             "/dir_tree/{base_head:.*}",
             web::get().to(controllers::diff::dir_tree),
         )
+        .route("/entries/{base_head:.*}/dir/{dir:.*}", dir_entries)
         .route(
-            "/entries/{base_head:.*}/dir/{dir:.*}",
-            web::get().to(controllers::diff::dir_entries),
+            "/dir_entries/{base_head:.*}",
+            web::get().to(controllers::diff::list_dir_entries),
         )
         .route(
             "/entries/{base_head:.*}",

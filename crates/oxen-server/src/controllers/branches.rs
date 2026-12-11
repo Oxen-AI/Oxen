@@ -5,6 +5,8 @@ use crate::helpers::get_repo_async;
 use crate::params::{PageNumQuery, app_data, path_param};
 
 use actix_web::{HttpRequest, HttpResponse, web};
+use serde::Deserialize;
+use utoipa::IntoParams;
 
 use liboxen::core::repo_locks;
 use liboxen::error::OxenError;
@@ -326,12 +328,21 @@ pub async fn update(
     }
 }
 
+/// The branch a file's versions are listed on
+#[derive(Deserialize, Debug, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct BranchQuery {
+    /// Name of the branch
+    #[param(example = "release/v2")]
+    branch: String,
+}
+
 /// Get all versions of a file on a branch
 #[utoipa::path(
     get,
     path = "/api/repos/{namespace}/{repo_name}/branches/{branch_name}/versions/{path}",
     tag = "Branches",
-    description = "List paginated historical versions of a file across commits on a branch, including schema hash for tabular files.",
+    description = "List paginated historical versions of a file across commits on a branch, including schema hash for tabular files. Deprecated: a file under a directory named `versions` reaches the wrong branch and path, so use `GET /api/repos/{namespace}/{repo_name}/file_versions/{path}?branch=<name>`.",
     params(
         ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
@@ -344,27 +355,57 @@ pub async fn update(
         (status = 404, description = "Repository, branch or path not found")
     )
 )]
+#[deprecated(
+    note = "Replaced by GET /file_versions/{path}?branch=<name>, see docs/deprecations.md"
+)]
 pub async fn list_entry_versions(
     req: HttpRequest,
-    query: web::Query<PageNumQuery>,
+    page: web::Query<PageNumQuery>,
+) -> Result<HttpResponse, OxenHttpError> {
+    let branch = path_param(&req, "branch_name")?.to_string();
+    list_file_versions(req, page, web::Query(BranchQuery { branch })).await
+}
+
+/// Get all versions of a file on a branch
+#[utoipa::path(
+    get,
+    path = "/api/repos/{namespace}/{repo_name}/file_versions/{path}",
+    tag = "Branches",
+    description = "List paginated historical versions of a file across commits on a branch, including schema hash for tabular files.",
+    params(
+        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
+        ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
+        ("path" = String, Path, description = "Path to the file or dir", example = "images/train.jpg"),
+        BranchQuery,
+        PageNumQuery
+    ),
+    responses(
+        (status = 200, description = "List of entry versions found", body = PaginatedEntryVersionsResponse),
+        (status = 400, description = "No `branch` query parameter"),
+        (status = 404, description = "Repository, branch or path not found")
+    )
+)]
+pub async fn list_file_versions(
+    req: HttpRequest,
+    page: web::Query<PageNumQuery>,
+    branch: web::Query<BranchQuery>,
 ) -> Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
     let namespace = path_param(&req, "namespace")?;
     let repo_name = path_param(&req, "repo_name")?;
-    let branch_name = path_param(&req, "branch_name")?;
 
     let repo = get_repo_async(app_data, namespace, repo_name).await?;
 
     let path = PathBuf::from(path_param(&req, "path")?);
 
-    let page = query.page.unwrap_or(constants::DEFAULT_PAGE_NUM);
-    let page_size = query.page_size.unwrap_or(constants::DEFAULT_PAGE_SIZE);
+    let page_num = page.page.unwrap_or(constants::DEFAULT_PAGE_NUM);
+    let page_size = page.page_size.unwrap_or(constants::DEFAULT_PAGE_SIZE);
 
     let (branch, versions) = repositories::branches::list_entry_versions_page_async(
         &repo,
-        branch_name,
+        &branch.branch,
         &path,
-        page,
+        page_num,
         page_size,
     )
     .await?;

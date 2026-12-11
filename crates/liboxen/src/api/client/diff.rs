@@ -4,32 +4,7 @@ use crate::api;
 use crate::api::client;
 use crate::error::OxenError;
 use crate::model::{DiffEntry, RemoteRepository};
-use crate::view::CompareEntriesResponse;
-use crate::view::compare::{CompareEntries, CompareEntryResponse};
-
-pub async fn list_diff_entries(
-    remote_repo: &RemoteRepository,
-    base: impl AsRef<str>,
-    head: impl AsRef<str>,
-    page: usize,
-    page_size: usize,
-) -> Result<CompareEntries, OxenError> {
-    let base = base.as_ref();
-    let head = head.as_ref();
-    let uri = format!("/compare/entries/{base}..{head}?page={page}&page_size={page_size}");
-    let url = api::endpoint::url_from_repo(remote_repo, &uri)?;
-
-    let client = client::new_for_url(&url)?;
-    let res = client.get(&url).send().await?;
-    let body = client::parse_json_body(&url, res).await?;
-    let response: Result<CompareEntriesResponse, serde_json::Error> = serde_json::from_str(&body);
-    match response {
-        Ok(val) => Ok(val.compare),
-        Err(err) => Err(OxenError::basic_str(format!(
-            "api::client::diff::list_diff_entries error parsing response from {url}\n\nErr {err:?} \n\n{body}"
-        ))),
-    }
-}
+use crate::view::compare::CompareEntryResponse;
 
 pub async fn diff_entries(
     remote_repo: &RemoteRepository,
@@ -61,9 +36,10 @@ mod tests {
     use std::path::Path;
     use std::path::PathBuf;
 
-    use super::{diff_entries, list_diff_entries};
+    use super::diff_entries;
     use crate::constants;
     use crate::error::OxenError;
+    use crate::model::Commit;
     use crate::model::DiffEntry;
     use crate::model::EntryDataType;
     use crate::model::diff::generic_diff::GenericDiff;
@@ -267,10 +243,24 @@ who won the game?,The packers beat up on the bears,packers
             };
             repositories::push::push_remote_branch(&repo, &opts, None).await?;
 
+            // Every change between two commits, as the server's compare routes list them
+            let list_diff_entries = async |base: &Commit, head: &Commit| {
+                repositories::diffs::list_diff_entries(
+                    &repo,
+                    base,
+                    head,
+                    PathBuf::new(),
+                    PathBuf::new(),
+                    1,
+                    100,
+                )
+                .await
+            };
+            let og_commit = repositories::revisions::get(&repo, &og_branch.name)?
+                .expect("the original branch resolves to its head commit");
+
             // test.csv gained a row and train.csv gained three columns
-            let compare =
-                list_diff_entries(&remote_repo, &og_branch.name, &cifar.id, 0, 100)
-                    .await?;
+            let compare = list_diff_entries(&og_commit, &cifar).await?;
             assert_eq!(compare.entries.len(), 2);
 
             let test_csv = compare.entries.first().unwrap();
@@ -302,17 +292,13 @@ who won the game?,The packers beat up on the bears,packers
             }
 
             // Added 4 dogs beside the cats
-            let compare =
-                list_diff_entries(&remote_repo, &cifar.id, &added_to_dir.id, 0, 100)
-                    .await?;
+            let compare = list_diff_entries(&cifar, &added_to_dir).await?;
             assert_eq!(compare.entries.len(), 5, "4 dogs and their dir");
             let counts = dir_file_counts(&compare.entries[0], Path::new("add_to_dir"), "modified");
             assert_eq!(counts, (4, 0, 0));
 
             // Added 4 dogs, modified 1 cat, removed 1 cat
-            let compare =
-                list_diff_entries(&remote_repo, &added_to_dir.id, &mixed.id, 0, 100)
-                    .await?;
+            let compare = list_diff_entries(&added_to_dir, &mixed).await?;
             assert_eq!(compare.entries.len(), 9, "6 files and three dirs");
             // TODO: Fix these, should be (4, 1, 1), (0, 1, 1), and (4, 0, 0)
             dir_file_counts(&compare.entries[0], Path::new("mixed_subdirs"), "modified");
@@ -328,9 +314,7 @@ who won the game?,The packers beat up on the bears,packers
             );
 
             // Removed 3 cats by removing the directory above theirs
-            let compare =
-                list_diff_entries(&remote_repo, &mixed.id, &rmed_parent.id, 0, 100)
-                    .await?;
+            let compare = list_diff_entries(&mixed, &rmed_parent).await?;
             assert_eq!(compare.entries.len(), 5, "3 cats and two parent dirs");
             let counts = dir_file_counts(&compare.entries[0], Path::new("rm_parent"), "removed");
             assert_eq!(counts, (0, 3, 0));
@@ -342,9 +326,7 @@ who won the game?,The packers beat up on the bears,packers
             assert_eq!(counts, (0, 3, 0));
 
             // Added 3 dogs two directories below an existing one
-            let compare =
-                list_diff_entries(&remote_repo, &rmed_parent.id, &two_levels.id, 0, 100)
-                    .await?;
+            let compare = list_diff_entries(&rmed_parent, &two_levels).await?;
             assert_eq!(compare.entries.len(), 6, "3 dogs and three parent dirs");
             let counts = dir_file_counts(&compare.entries[0], Path::new("two_levels"), "modified");
             assert_eq!(counts, (3, 0, 0));
@@ -354,14 +336,7 @@ who won the game?,The packers beat up on the bears,packers
             assert_eq!(dir_file_counts(&compare.entries[2], &puppers, "added"), (3, 0, 0));
 
             // Added 3 dogs in a new subdir and 1 file in an existing one
-            let compare = list_diff_entries(
-                &remote_repo,
-                &two_levels.id,
-                &added_to_subdirs.id,
-                0,
-                100,
-            )
-            .await?;
+            let compare = list_diff_entries(&two_levels, &added_to_subdirs).await?;
             assert_eq!(compare.entries.len(), 7, "4 files and three parent dirs");
             let parent = Path::new("add_to_subdirs");
             assert_eq!(dir_file_counts(&compare.entries[0], parent, "modified"), (4, 0, 0));
@@ -371,17 +346,13 @@ who won the game?,The packers beat up on the bears,packers
             assert_eq!(dir_file_counts(&compare.entries[2], &dogs, "added"), (3, 0, 0));
 
             // Removed 3 cats by removing their dir
-            let compare =
-                list_diff_entries(&remote_repo, &added_to_subdirs.id, &rmed_dir.id, 0, 100)
-                    .await?;
+            let compare = list_diff_entries(&added_to_subdirs, &rmed_dir).await?;
             assert_eq!(compare.entries.len(), 4, "3 cats and their dir");
             let counts = dir_file_counts(&compare.entries[0], Path::new("rm_dir"), "removed");
             assert_eq!(counts, (0, 3, 0));
 
             // Removed 1 dog, added 1 file, modified 3 cats
-            let compare =
-                list_diff_entries(&remote_repo, &rmed_dir.id, &changed_dir.id, 0, 100)
-                    .await?;
+            let compare = list_diff_entries(&rmed_dir, &changed_dir).await?;
             assert_eq!(compare.entries.len(), 6, "5 files and their dir");
             let parent = Path::new("change_dir");
             let (added, _, _) = dir_file_counts(&compare.entries[0], parent, "modified");

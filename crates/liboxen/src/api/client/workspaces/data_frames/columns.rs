@@ -67,14 +67,16 @@ pub async fn delete(
         )));
     };
 
-    let uri = format!(
-        "/workspaces/{workspace_id}/data_frames/columns/{column_name}/resource/{file_path_str}"
-    );
-
+    let uri = format!("/workspaces/{workspace_id}/data_frames/columns/resource/{file_path_str}");
     let url = api::endpoint::url_from_repo(remote_repo, &uri)?;
 
     let client = client::new_for_url(&url)?;
-    match client.delete(&url).send().await {
+    match client
+        .delete(&url)
+        .query(&[("column", column_name)])
+        .send()
+        .await
+    {
         Ok(res) => {
             let body: String = client::parse_json_body(&url, res).await?;
             log::debug!("rm_df_mod got body: {body}");
@@ -110,15 +112,14 @@ pub async fn update(
         )));
     };
 
-    let uri = format!(
-        "/workspaces/{workspace_id}/data_frames/columns/{column_name}/resource/{file_path_str}"
-    );
+    let uri = format!("/workspaces/{workspace_id}/data_frames/columns/resource/{file_path_str}");
     let url = api::endpoint::url_from_repo(remote_repo, &uri)?;
     log::debug!("update_column {url}\n{data}");
 
     let client = client::new_for_url(&url)?;
     match client
         .put(&url)
+        .query(&[("column", column_name)])
         .header("Content-Type", "application/json")
         .body(data)
         .send()
@@ -194,7 +195,7 @@ mod tests {
     use crate::error::OxenError;
     use crate::model::{NewCommitBody, RemoteRepository, Schema};
     use crate::opts::DFOpts;
-    use crate::test;
+    use crate::{repositories, test, util};
 
     use std::path::{Path, PathBuf};
 
@@ -209,20 +210,23 @@ mod tests {
     async fn workspace_schema(
         remote_repo: &RemoteRepository,
         workspace_id: &str,
+        path: &Path,
     ) -> Result<Schema, OxenError> {
-        let df = data_frames::get(remote_repo, workspace_id, bbox_path(), &DFOpts::empty()).await?;
+        let df = data_frames::get(remote_repo, workspace_id, path, &DFOpts::empty()).await?;
         Ok(df.data_frame.expect("an indexed data frame").view.schema)
     }
 
-    /// Opens a workspace on `branch_name`, indexes the bounding box csv, and returns its schema.
+    /// Opens a workspace on `branch_name`, indexes the data frame at `path`, and returns its
+    /// schema.
     async fn indexed_workspace(
         remote_repo: &RemoteRepository,
         branch_name: &str,
         workspace_id: &str,
+        path: &Path,
     ) -> Result<Schema, OxenError> {
         workspaces::create(remote_repo, branch_name, workspace_id).await?;
-        data_frames::index(remote_repo, workspace_id, bbox_path()).await?;
-        workspace_schema(remote_repo, workspace_id).await
+        data_frames::index(remote_repo, workspace_id, path).await?;
+        workspace_schema(remote_repo, workspace_id, path).await
     }
 
     fn render_image_metadata(column_name: &str) -> Value {
@@ -243,7 +247,7 @@ mod tests {
     #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
     #[tokio::test]
     async fn test_edit_columns_and_their_metadata_in_workspaces() -> Result<(), OxenError> {
-        test::run_remote_repo_test_bounding_box_csv_pushed(|_local_repo, remote_repo| async move {
+        test::run_remote_repo_test_bounding_box_csv_pushed(|local_repo, remote_repo| async move {
             let branch_name = "add-images";
             create_from_branch(&remote_repo, branch_name, DEFAULT_BRANCH_NAME).await?;
             let path = bbox_path();
@@ -251,25 +255,25 @@ mod tests {
             let renamed = r#"{"new_name":"renamed_column"}"#;
 
             // Create a column
-            indexed_workspace(&remote_repo, branch_name, "create").await?;
+            indexed_workspace(&remote_repo, branch_name, "create", &path).await?;
             create(&remote_repo, "create", &path, new_column.to_string()).await?;
             field_metadata(
-                &workspace_schema(&remote_repo, "create").await?,
+                &workspace_schema(&remote_repo, "create", &path).await?,
                 "new_column",
             );
 
             // Delete a column outright, with no tombstone left in the schema
-            let schema = indexed_workspace(&remote_repo, branch_name, "delete").await?;
+            let schema = indexed_workspace(&remote_repo, branch_name, "delete", &path).await?;
             let column = schema.fields[4].name.clone();
             delete(&remote_repo, "delete", &path, &column).await?;
-            let schema = workspace_schema(&remote_repo, "delete").await?;
+            let schema = workspace_schema(&remote_repo, "delete", &path).await?;
             assert!(
                 !schema.fields.iter().any(|field| field.name == column),
                 "{column} is gone"
             );
 
             // Rename a column
-            let schema = indexed_workspace(&remote_repo, branch_name, "rename").await?;
+            let schema = indexed_workspace(&remote_repo, branch_name, "rename", &path).await?;
             update(
                 &remote_repo,
                 "rename",
@@ -279,12 +283,13 @@ mod tests {
             )
             .await?;
             field_metadata(
-                &workspace_schema(&remote_repo, "rename").await?,
+                &workspace_schema(&remote_repo, "rename", &path).await?,
                 "renamed_column",
             );
 
             // Metadata added after a rename lands on the new name
-            let schema = indexed_workspace(&remote_repo, branch_name, "rename-then-tag").await?;
+            let schema =
+                indexed_workspace(&remote_repo, branch_name, "rename-then-tag", &path).await?;
             update(
                 &remote_repo,
                 "rename-then-tag",
@@ -302,11 +307,11 @@ mod tests {
                 metadata.clone(),
             )
             .await?;
-            let schema = workspace_schema(&remote_repo, "rename-then-tag").await?;
+            let schema = workspace_schema(&remote_repo, "rename-then-tag", &path).await?;
             assert_eq!(field_metadata(&schema, "renamed_column"), Some(metadata));
 
             // Metadata can tag a column created in the same workspace
-            indexed_workspace(&remote_repo, branch_name, "create-then-tag").await?;
+            indexed_workspace(&remote_repo, branch_name, "create-then-tag", &path).await?;
             create(
                 &remote_repo,
                 "create-then-tag",
@@ -323,11 +328,12 @@ mod tests {
                 metadata.clone(),
             )
             .await?;
-            let schema = workspace_schema(&remote_repo, "create-then-tag").await?;
+            let schema = workspace_schema(&remote_repo, "create-then-tag", &path).await?;
             assert_eq!(field_metadata(&schema, "new_column"), Some(metadata));
 
             // Metadata follows its column through a rename, staged or committed in between
-            let schema = indexed_workspace(&remote_repo, branch_name, "tag-then-rename").await?;
+            let schema =
+                indexed_workspace(&remote_repo, branch_name, "tag-then-rename", &path).await?;
             let column = schema.fields[4].name.clone();
             let metadata = render_image_metadata(&column);
             add_column_metadata(
@@ -346,7 +352,7 @@ mod tests {
                 renamed.to_string(),
             )
             .await?;
-            let schema = workspace_schema(&remote_repo, "tag-then-rename").await?;
+            let schema = workspace_schema(&remote_repo, "tag-then-rename", &path).await?;
             assert_eq!(
                 field_metadata(&schema, "renamed_column"),
                 Some(metadata.clone())
@@ -354,7 +360,7 @@ mod tests {
 
             let commit_branch = "commit-metadata";
             create_from_branch(&remote_repo, commit_branch, DEFAULT_BRANCH_NAME).await?;
-            indexed_workspace(&remote_repo, commit_branch, "tag-commit-rename").await?;
+            indexed_workspace(&remote_repo, commit_branch, "tag-commit-rename", &path).await?;
             add_column_metadata(
                 &remote_repo,
                 "tag-commit-rename",
@@ -375,7 +381,7 @@ mod tests {
                 &commit_body,
             )
             .await?;
-            indexed_workspace(&remote_repo, commit_branch, "tag-commit-rename").await?;
+            indexed_workspace(&remote_repo, commit_branch, "tag-commit-rename", &path).await?;
             update(
                 &remote_repo,
                 "tag-commit-rename",
@@ -384,8 +390,59 @@ mod tests {
                 renamed.to_string(),
             )
             .await?;
-            let schema = workspace_schema(&remote_repo, "tag-commit-rename").await?;
+            let schema = workspace_schema(&remote_repo, "tag-commit-rename", &path).await?;
             assert_eq!(field_metadata(&schema, "renamed_column"), Some(metadata));
+
+            // Columns whose names hold `/resource/`, renamed and then deleted
+            let suffixed_body = r#"{"name":"a/resource/b", "data_type": "str"}"#;
+            create(&remote_repo, "create", &path, suffixed_body.to_string()).await?;
+            let suffixed_rename = r#"{"new_name":"c/resource/d"}"#;
+            update(
+                &remote_repo,
+                "create",
+                &path,
+                "a/resource/b",
+                suffixed_rename.to_string(),
+            )
+            .await?;
+            field_metadata(
+                &workspace_schema(&remote_repo, "create", &path).await?,
+                "c/resource/d",
+            );
+            delete(&remote_repo, "create", &path, "c/resource/d").await?;
+            let schema = workspace_schema(&remote_repo, "create", &path).await?;
+            assert!(
+                !schema.fields.iter().any(|f| f.name.contains("/resource/")),
+                "a/resource/b was renamed to c/resource/d, then deleted: {schema:?}"
+            );
+
+            // A data frame under a directory named `resource`, with a column renamed and another
+            // deleted
+            let nested_path = Path::new("annotations").join("resource").join("labels.csv");
+            util::fs::write_to_path(local_repo.path.join(&nested_path), "keep,drop,old\n1,2,3\n")?;
+            repositories::add(&local_repo, local_repo.path.join(&nested_path)).await?;
+            repositories::commit(&local_repo, "Add a data frame under a resource directory")?;
+            repositories::push(&local_repo).await?;
+            indexed_workspace(&remote_repo, DEFAULT_BRANCH_NAME, "nested", &nested_path).await?;
+            let rename = r#"{"new_name":"new"}"#;
+            update(
+                &remote_repo,
+                "nested",
+                &nested_path,
+                "old",
+                rename.to_string(),
+            )
+            .await?;
+            delete(&remote_repo, "nested", &nested_path, "drop").await?;
+            let schema = workspace_schema(&remote_repo, "nested", &nested_path).await?;
+            let names: Vec<&str> = schema.fields.iter().map(|f| f.name.as_str()).collect();
+            assert!(
+                names.contains(&"keep")
+                    && names.contains(&"new")
+                    && !names.contains(&"old")
+                    && !names.contains(&"drop"),
+                "old renamed to new and drop deleted in {nested_path:?}: {names:?}"
+            );
 
             Ok(remote_repo)
         })
