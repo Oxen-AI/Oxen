@@ -335,8 +335,8 @@ impl error::ResponseError for OxenHttpError {
                         HttpResponse::BadRequest()
                             .json(StatusMessageDescription::bad_request(error.to_string()))
                     }
-                    OxenError::MalformedArrowFile(reason) => {
-                        tracing::warn!(exception.message = %reason, "Refused a malformed Arrow file");
+                    OxenError::MalformedArrowFile(_) | OxenError::MalformedParquetFile(_) => {
+                        tracing::warn!(exception.message = %error, "Refused a malformed data frame file");
                         HttpResponse::BadRequest()
                             .json(StatusMessageDescription::bad_request(error.to_string()))
                     }

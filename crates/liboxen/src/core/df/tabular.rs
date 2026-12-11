@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 use super::filter::{DFFilterExp, DFFilterOp, DFFilterVal};
 use super::ipc_layout;
 use super::json_cells;
+use super::parquet_footer;
 
 const READ_ERROR: &str = "Could not read tabular data";
 
@@ -291,10 +292,12 @@ fn scan_df_jsonl(source: &ByteSource, n_rows: Option<usize>) -> Result<LazyFrame
 }
 
 fn scan_df_parquet(source: &ByteSource, n_rows: Option<usize>) -> Result<LazyFrame, OxenError> {
+    parquet_footer::rows(source.open()?)?;
     let args = ScanArgsParquet {
         n_rows,
         hive_options: source.hive_options(),
         cloud_options: source.cloud_options(),
+        glob: false,
         ..Default::default()
     };
     LazyFrame::scan_parquet_sources(source.scan_sources()?, args).map_err(|_| {
@@ -1298,6 +1301,7 @@ fn ipc_scan_args(n_rows: Option<usize>, cloud_options: Option<CloudOptions>) -> 
         cloud_options,
         cache: true,
         pre_slice: n_rows.map(|len| Slice::Positive { offset: 0, len }),
+        glob: false,
         ..Default::default()
     }
 }
@@ -1383,7 +1387,7 @@ pub(crate) fn get_size_and_schema_with_extension(
     let (lazy_df, schema) = scan_schema(source, extension)?;
     let height = match (header_lines(extension), extension) {
         (Some(header), _) => height_from_lines(&line_counts(source.open()?, false)?, header),
-        (None, Some("parquet")) => ParquetReader::new(source.open()?).num_rows()?,
+        (None, Some("parquet")) => parquet_footer::rows(source.open()?)?,
         (None, Some("arrow")) => ipc_layout::rows(source.open()?)?,
         (None, Some("json")) => {
             let df = lazy_df
@@ -2411,6 +2415,46 @@ mod tests {
             page.map(|_| ())
         );
         Ok(())
+    }
+
+    #[test]
+    fn test_parquet_reads_check_the_footer() {
+        let footer = parquet_footer::tests::schema_of_len(i32::MAX as u32);
+        let source = ByteSource::Memory(Bytes::from(parquet_footer::tests::parquet(&footer)));
+        let page = scan_df_with_extension(&source, Some("parquet"), &DFOpts::empty(), Some(100));
+        assert!(
+            matches!(page, Err(OxenError::MalformedParquetFile(_))),
+            "a page read refuses a schema list longer than its footer, got {:?}",
+            page.map(|_| ())
+        );
+        let size = get_size_and_schema_with_extension(&source, Some("parquet"));
+        assert!(
+            matches!(size, Err(OxenError::MalformedParquetFile(_))),
+            "staging's metadata read refuses it too, got {:?}",
+            size.map(|_| ())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reads_a_path_as_the_file_it_names() -> Result<(), OxenError> {
+        test::run_empty_dir_test_async(|dir| async move {
+            for extension in ["parquet", "arrow"] {
+                let named = dir.join(format!("cache[1].{extension}"));
+                tabular::write_df(&mut df!("a" => [1i64])?, &named)?;
+                tabular::write_df(
+                    &mut df!("a" => [1i64, 2])?,
+                    dir.join(format!("cache1.{extension}")),
+                )?;
+                let df = tabular::read_df(&named, DFOpts::empty()).await?;
+                assert_eq!(
+                    df.height(),
+                    1,
+                    "{named:?} reads as itself, not as a glob pattern"
+                );
+            }
+            Ok(())
+        })
+        .await
     }
 
     #[tokio::test]

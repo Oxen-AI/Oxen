@@ -2748,25 +2748,17 @@ pub(crate) mod tests {
             assert_eq!(metadata.tabular.height, 10_050, "wide.csv counts every row");
 
             // A read that fails partway through a file fails its inspection with the store's error,
-            // rather than inspecting it as a file with no metadata. Polars reads the Parquet file's
-            // footer past the first fetch of its start, reporting the server's refusal, and the
-            // video extractor reads the MP4 file's `moov` there through the store.
+            // rather than inspecting it as a file with no metadata. The Parquet file's footer check
+            // and the video extractor read the footer and the MP4 file's `moov` past the first fetch
+            // of each file's start, through the store.
             refuse_partway.store(true, Ordering::Relaxed);
             let parquet = fs::read(test::test_30k_parquet()).unwrap();
-            let cases = [
-                (
-                    "wiki_30k.parquet",
-                    parquet,
-                    "refused partway through the object",
-                ),
-                ("late_moov.mp4", late_moov, "S3 get_object failed"),
-            ];
-            for (path, bytes, store_error) in cases {
+            for (path, bytes) in [("wiki_30k.parquet", parquet), ("late_moov.mp4", late_moov)] {
                 let Err(err) = inspect_uploaded(&store, Path::new(path), bytes).await else {
                     panic!("a read partway through {path} fails its inspection");
                 };
                 assert!(
-                    err.to_string().contains(store_error),
+                    err.to_string().contains("S3 get_object failed"),
                     "{path}'s inspection fails with the store's error, not {err}"
                 );
             }
