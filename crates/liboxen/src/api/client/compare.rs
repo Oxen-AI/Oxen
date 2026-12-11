@@ -202,8 +202,9 @@ pub async fn entries(
 #[cfg(test)]
 mod tests {
     use super::{
-        commits, create_compare, dir_tree, entries, get_derived_compare_df, update_compare,
+        client, commits, create_compare, dir_tree, entries, get_derived_compare_df, update_compare,
     };
+    use crate::api::endpoint;
     use crate::constants::DEFAULT_BRANCH_NAME;
     use crate::error::OxenError;
     use crate::model::diff::AddRemoveModifyCounts;
@@ -372,6 +373,17 @@ mod tests {
                 vec![],
             )
             .await?;
+
+            let url = endpoint::url_from_repo(
+                &remote_repo,
+                &format!("/compare/data_frames/{compare_id}"),
+            )?;
+            let res = client::new_for_url(&url)?.post(&url).send().await?;
+            assert_eq!(
+                res.status(),
+                reqwest::StatusCode::NOT_FOUND,
+                "no route serves a POST to a compare's id"
+            );
 
             let df = get_derived_compare_df(&remote_repo, compare_id)
                 .await?

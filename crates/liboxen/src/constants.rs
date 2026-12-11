@@ -56,10 +56,6 @@ pub const NODES_DIR: &str = "nodes";
 pub const NODES_LMDB_DIR: &str = "nodes_lmdb";
 /// prefix for cached compare dfs
 pub const COMPARES_DIR: &str = "compares";
-/// prefix for the left commit pointer in cached compares
-pub const LEFT_COMPARE_COMMIT: &str = "LEFT";
-/// prefix for the right commit pointer in cached compares
-pub const RIGHT_COMPARE_COMMIT: &str = "RIGHT";
 /// prefix for the stats dir
 pub const STATS_DIR: &str = "stats";
 /// prefix for the staged dirs
