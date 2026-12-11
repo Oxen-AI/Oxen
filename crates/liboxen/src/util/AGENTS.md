@@ -16,10 +16,11 @@ Every production filesystem write in this crate goes through `AtomicFile` in `fs
 AtomicFile::new(target).<builders>.<terminal>()
 ```
 
-The builders are `.with_hash(expected)` and `.with_mtime(t)`. Both default to `None`. Add each one whenever its condition below holds:
+The builders are `.with_hash(expected)`, `.with_mtime(t)`, and `.with_private_mode()`, each off by default. Add each one whenever its condition below holds:
 
 - **`.with_hash(expected)`** when the bytes are content-addressed (the canonical filename embeds the hash) or arrive from an untrusted / network source. On mismatch the publish aborts without touching the canonical path. `write` hashes the in-memory bytes before opening any temp file (verify-before-publish); the streaming and copy variants hash in-passing and drop the temp on mismatch. `move_from` compares the expected hash with the one its caller computed while writing the temp file.
 - **`.with_mtime(t)`** when publishing into the working tree so the `oxen status` size+mtime fast path stays effective on the next pass. The mtime is stamped on the temp file atomically with the rename, so a kill can never leave a complete-but-wrong-mtime file behind.
+- **`.with_private_mode()`** when the file holds credentials (`AuthConfig`'s tokens). On Unix it publishes a file only its owner can read or write (0600). Without it a published file gets the mode `File::create` gives a new one (0666 narrowed by the umask), so files in a working tree or a download stay readable as they would be written any other way.
 
 Terminal methods are `.write(bytes)` (in-memory) / `.write_with(|w| ...)` (an encoder that takes ownership of a `Write` — Polars' `ParquetWriter`/`CsvWriter`/`IpcWriter`/`JsonWriter`, `tar`, `zip`) / `.stream(reader)` (sync `Read`) / `.stream_async(reader).await` (async `AsyncRead`, via the Channel hand-off pattern) / `.copy_from(src)` (file → file) / `.move_from(tmp, hash)` (a `NamedTempFile` renamed into place, copied when it is on another filesystem) / `.stream_from_paths(&[path])` (many files → file). Pick by the source-kind you have in hand.
 
