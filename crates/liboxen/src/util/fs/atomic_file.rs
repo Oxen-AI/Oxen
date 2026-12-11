@@ -442,7 +442,10 @@ impl AtomicFile {
     /// is slow.
     ///
     /// Used for files whose size is unknown ahead of time or known to be large (e.g.
-    /// version-store blobs streamed from S3 or a push request body).
+    /// version-store blobs streamed from S3 or a push request body). The writer holds a blocking
+    /// thread while it waits on `reader`, so a reader that needs the blocking pool itself, such as
+    /// a `tokio::fs::File`, needs two at once and stalls when only one is free. Publish a local file with
+    /// [`Self::copy_from`] instead.
     pub async fn stream_async<R>(self, reader: &mut R) -> Result<(), OxenError>
     where
         R: tokio::io::AsyncRead + Unpin + ?Sized,

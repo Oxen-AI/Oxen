@@ -910,21 +910,12 @@ mod tests {
                     let path = PathBuf::from("waiting.txt");
                     let file = workspace.dir().join(&path);
                     util::fs::write_to_path(&file, "edited")?;
-                    // An add's blocking write waits on its `tokio::fs` read of the file, which
-                    // takes a second blocking thread, so it stages the path on a runtime of its own.
-                    std::thread::scope(|scope| {
-                        scope
-                            .spawn(|| -> Result<_, OxenError> {
-                                tokio::runtime::Builder::new_current_thread()
-                                    .enable_all()
-                                    .build()?
-                                    .block_on(repositories::workspaces::files::add(
-                                        &workspace, &file,
-                                    ))
-                            })
-                            .join()
-                            .expect("staging the path should not panic")
-                    })?;
+                    tokio::time::timeout(
+                        StdDuration::from_secs(10),
+                        repositories::workspaces::files::add(&workspace, &file),
+                    )
+                    .await
+                    .expect("an add should store its file on one blocking thread")?;
                     let lock = repo_locks::lock_workspace(&workspace).await?;
                     let waiting_unstage = {
                         let (workspace, path) = (workspace.clone(), path.clone());

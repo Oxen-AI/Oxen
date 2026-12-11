@@ -1,5 +1,6 @@
 use crate::error::OxenError;
 use crate::model::{LocalRepository, PartialNode};
+use crate::storage::version_store::store_all_versions_from_paths;
 use crate::{api, repositories};
 
 use colored::Colorize;
@@ -50,19 +51,12 @@ pub async fn create_checkout(
     )?
     .unwrap();
 
-    let version_store = repo.version_store();
-    for (path, node) in partial_nodes {
-        let full_path = repo.path.join(&path);
-
-        if full_path.exists() {
-            let file = tokio::fs::File::open(&full_path).await?;
-            let size = file.metadata().await?.len();
-            let reader = tokio::io::BufReader::new(file);
-            version_store
-                .store_version_from_reader(&node.hash.to_string(), Box::new(reader), size)
-                .await?;
-        }
-    }
+    let files = partial_nodes
+        .into_iter()
+        .map(|(path, node)| (node.hash, repo.path.join(path)))
+        .filter(|(_, full_path)| full_path.exists())
+        .collect();
+    store_all_versions_from_paths(&*repo.version_store(), files).await?;
 
     // Create the new branch
     let workspace_name = create_checkout_branch(repo, branch_name).await?;
@@ -252,7 +246,7 @@ mod tests {
                 // Regression test: checkout in remote mode should not fail when a file exists in
                 // the source branch's tree but is not materialized on disk. Previously,
                 // r_remove_if_not_in_target would push non-existent paths into files_to_store,
-                // causing store_version_from_reader to fail with NotFound.
+                // failing the version store's write with NotFound.
                 util::fs::remove_file(&world_file)?;
                 remote_mode::checkout(&mut files_repo, &main_branch.name).await?;
                 assert_eq!(util::fs::read_from_path(&hello_file)?, "Hello");

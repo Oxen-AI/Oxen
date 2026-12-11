@@ -273,6 +273,29 @@ pub(crate) fn is_listable_version_hash(entry: &str) -> bool {
     false
 }
 
+/// Store every file in `files` as [`VersionStore::store_versions_from_paths`] does, failing with
+/// the error of one file that could not be stored, when any could not, and logging the others.
+pub(crate) async fn store_all_versions_from_paths<S: VersionStore + ?Sized>(
+    store: &S,
+    files: HashMap<MerkleHash, PathBuf>,
+) -> Result<(), OxenError> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let mut failed = store.store_versions_from_paths(files).await?;
+    let Some((_, err)) = failed.pop() else {
+        return Ok(());
+    };
+    for (hash, other) in failed {
+        tracing::warn!(
+            oxen.file_hash = %hash,
+            exception.message = %other,
+            "Could not store a version file from its path"
+        );
+    }
+    Err(err)
+}
+
 /// Trait defining operations for version file storage backends
 ///
 /// Every method taking a `hash: &str` answers [`OxenError::InvalidVersionHash`] for a string
@@ -285,6 +308,9 @@ pub trait VersionStore: Debug + Send + Sync + 'static {
     /// Store a version file from an async reader.
     ///
     /// The streamed bytes must hash to `hash`; on mismatch the call rejects and stores nothing.
+    /// The local store writes from a blocking thread that waits on `reader`, so a reader that needs
+    /// the blocking pool itself, such as a `tokio::fs::File`, needs two of its threads at once and
+    /// stalls when only one is free. Store a local file with [`Self::store_version_from_path`].
     ///
     /// # Arguments
     /// * `hash` - The content hash that identifies this version
@@ -296,6 +322,16 @@ pub trait VersionStore: Debug + Send + Sync + 'static {
         reader: Box<dyn AsyncRead + Send + Unpin>,
         size: u64,
     ) -> Result<(), OxenError>;
+
+    /// Store the file at `path` as the version file for `hash`, as
+    /// [`Self::store_versions_from_paths`] stores each of its files.
+    async fn store_version_from_path(
+        &self,
+        hash: MerkleHash,
+        path: &Path,
+    ) -> Result<(), OxenError> {
+        store_all_versions_from_paths(self, HashMap::from([(hash, path.to_path_buf())])).await
+    }
 
     /// Store `file`, whose `size` bytes hash to `hash`, as a version file, and return a local file
     /// holding those bytes. The local store moves `file` into place and returns the version file,
@@ -319,7 +355,8 @@ pub trait VersionStore: Debug + Send + Sync + 'static {
     /// match, with its error, and an `Err` only when the version files read cannot be published. On
     /// macOS and Linux the local store makes every version file durable before returning.
     ///
-    /// The default implementation stores each file with `store_version_from_reader` in parallel.
+    /// The default implementation stores each file with `store_version_from_reader` in parallel,
+    /// which suits only a store that reads on the calling task, as the S3 store does.
     async fn store_versions_from_paths(
         &self,
         files: HashMap<MerkleHash, PathBuf>,
