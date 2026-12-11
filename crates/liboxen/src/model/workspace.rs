@@ -1,15 +1,19 @@
 use serde::{Deserialize, Serialize};
+use serde_with::serde_as;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use time::OffsetDateTime;
 
 use crate::constants::{
     OXEN_HIDDEN_DIR, WORKSPACE_CONFIG, WORKSPACE_CONFIG_LEGACY, WORKSPACES_DIR,
 };
-use crate::model::{Commit, LocalRepository};
+use crate::model::merkle_tree::merkle_hash::MerkleHashAsString;
+use crate::model::{Commit, LocalRepository, MerkleHash};
 
 use utoipa::ToSchema;
 
 // Define a struct for the workspace config to make it easier to serialize
+#[serde_as]
 #[derive(Serialize, Deserialize)]
 pub struct WorkspaceConfig {
     pub workspace_commit_id: String,
@@ -19,6 +23,13 @@ pub struct WorkspaceConfig {
     /// `None` for a workspace whose config predates the server recording creation time.
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub created_at: Option<OffsetDateTime>,
+    /// For a read-only workspace, each data frame it holds a complete index of, by path, with the
+    /// hash of the file the index holds the rows of, so finding an index opens none. `None` for an
+    /// editable workspace, and for a read-only one created before its indexes were recorded here,
+    /// whose indexes are read from DuckDB.
+    #[serde_as(as = "Option<BTreeMap<_, MerkleHashAsString>>")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) indexed_files: Option<BTreeMap<String, MerkleHash>>,
 }
 
 /// In-process model for workspace state. Not part of any API wire shape — use `WorkspaceView` to
