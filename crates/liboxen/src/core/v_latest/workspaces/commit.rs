@@ -1,8 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::fs::File;
-use tokio::io::BufReader;
 
 use crate::constants::STAGED_DIR;
 use crate::core;
@@ -664,12 +662,10 @@ async fn compute_staged_merkle_tree_node(
 
     // Copy file to the version store
     log::debug!("compute_staged_merkle_tree_node writing file to version store");
-    let file_size = tokio::fs::metadata(path).await?.len();
-    let file = File::open(path).await?;
-    let reader = BufReader::new(file);
-    let version_store = workspace.base_repo.version_store();
-    version_store
-        .store_version_from_reader(&hash.to_string(), Box::new(reader), file_size)
+    workspace
+        .base_repo
+        .version_store()
+        .store_version_from_path(hash, path)
         .await?;
 
     let file_extension = path.extension().unwrap_or_default().to_string_lossy();

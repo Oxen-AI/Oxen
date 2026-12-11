@@ -1286,15 +1286,12 @@ async fn p_add_file(workspace: &Workspace, path: &Path) -> Result<(), OxenError>
     // Store the file in the version store using the hash as the key. A file the commit has at this
     // path is stored only when the store has lost the commit's copy.
     let version_store = workspace.base_repo.version_store();
-    let hash_str = file_status.hash.to_string();
+    let hash = file_status.hash;
     if file_status.status != StagedEntryStatus::Unmodified
-        || !version_store.version_exists(&hash_str).await?
+        || !version_store.version_exists(&hash.to_string()).await?
     {
-        let file = tokio::fs::File::open(&file_status.data_path).await?;
-        let size = file.metadata().await?.len();
-        let reader = tokio::io::BufReader::new(file);
         version_store
-            .store_version_from_reader(&hash_str, Box::new(reader), size)
+            .store_version_from_path(hash, &file_status.data_path)
             .await?;
     }
 
