@@ -791,19 +791,25 @@ pub enum OxenError {
     /// Bulk download (`/versions` QUERY endpoint) failed across all retry attempts. The
     /// `(hash, path)` pairs in the failing batch and the last underlying error are preserved
     /// so end users see which file paths failed and operators can map them back to specific
-    /// content blobs. Common cause: a content blob referenced by a commit's tree is absent
-    /// from the server's version store, and the bulk endpoint fail-fasts on the first
-    /// missing hash.
+    /// content blobs.
     #[error(
-        "Failed to download {num_files} files after {num_retries} retries: {last_error}\n{}",
+        "Failed to download {num_files} files after {attempts} attempts: {last_error}\nFailing batch ({num_files} files):{}",
         format_download_entries(entries)
     )]
     DownloadBatchExhausted {
         num_files: usize,
-        num_retries: u64,
+        attempts: u64,
         entries: Vec<(String, PathBuf)>,
         last_error: String,
     },
+
+    /// A bulk download's server has no version file for each of `files`, as `(hash, path)` pairs.
+    #[error(
+        "The server has no version file for {} of the files asked for:{}",
+        files.len(),
+        format_missing_files(files)
+    )]
+    VersionFilesMissingOnServer { files: Vec<(String, PathBuf)> },
 
     /// The version store could not produce a stream for a specific content hash — usually
     /// because the file is missing on disk (or in object storage) despite the merkle tree
@@ -888,13 +894,27 @@ pub enum OxenError {
     LockTimeout(StringError),
 }
 
-/// Multi-line render for [`OxenError::DownloadBatchExhausted`]. Lists the file path first
-/// (most useful to end users) and the content hash second (most useful to operators chasing
+/// One line for each of a bulk download's files, each starting with a newline. Lists the file path
+/// first (most useful to end users) and the content hash second (most useful to operators chasing
 /// the failure server-side).
 fn format_download_entries(entries: &[(String, PathBuf)]) -> String {
-    let mut out = format!("Failing batch ({} files):", entries.len());
+    let mut out = String::new();
     for (hash, path) in entries {
         let _ = write!(out, "\n  {} (hash: {hash})", path.display());
+    }
+    out
+}
+
+/// How many of [`OxenError::VersionFilesMissingOnServer`]'s files its message lists: 20.
+const MISSING_FILES_LISTED: usize = 20;
+
+/// The first [`MISSING_FILES_LISTED`] of `files`, one line each as [`format_download_entries`]
+/// gives them, and how many more there are.
+fn format_missing_files(files: &[(String, PathBuf)]) -> String {
+    let listed = files.len().min(MISSING_FILES_LISTED);
+    let mut out = format_download_entries(&files[..listed]);
+    if files.len() > listed {
+        let _ = write!(out, "\n  and {} more", files.len() - listed);
     }
     out
 }
@@ -1062,7 +1082,9 @@ impl OxenError {
             WorkspaceStagedDbCorrupted { .. } => {
                 "Recreate the workspace: `oxen workspace delete <id>` then re-create it."
             }
-            DownloadBatchExhausted { .. } | ReachableObjectsMissing { .. } => {
+            DownloadBatchExhausted { .. }
+            | VersionFilesMissingOnServer { .. }
+            | ReachableObjectsMissing { .. } => {
                 "If a content blob is missing on the server, run `oxen push --missing-files` from a clone with the full local history to repair it."
             }
             DirHashIndexMissing { .. } => {
@@ -1182,6 +1204,7 @@ impl OxenError {
             OxenError::RmWouldLoseChanges(_) => true,
             OxenError::RmWouldLoseStagedContent(_) => true,
             OxenError::ReachableObjectsMissing { .. } => true,
+            OxenError::VersionFilesMissingOnServer { .. } => true,
             OxenError::DirHashIndexMissing { .. } => true,
             OxenError::VersionStoreDataMissing { .. } => true,
             OxenError::VersionStoreBlobMissing { .. } => true,
@@ -1588,7 +1611,7 @@ mod tests {
     fn download_batch_exhausted_display_lists_paths_hashes_and_last_error() {
         let err = OxenError::DownloadBatchExhausted {
             num_files: 7,
-            num_retries: 5,
+            attempts: 5,
             entries: vec![
                 (
                     "b30cefc4eb9ad1c6f3f61047cec5c828".to_string(),
@@ -1603,7 +1626,7 @@ mod tests {
         };
         let msg = format!("{err}");
         assert!(msg.contains("7 files"), "missing num_files: {msg}");
-        assert!(msg.contains("5 retries"), "missing num_retries: {msg}");
+        assert!(msg.contains("5 attempts"), "missing attempts: {msg}");
         assert!(
             msg.contains("parquet/arize-ax-alex_sessions.parquet"),
             "missing first path: {msg}"
@@ -1630,7 +1653,7 @@ mod tests {
     fn download_batch_exhausted_hint_mentions_missing_files_recovery() {
         let err = OxenError::DownloadBatchExhausted {
             num_files: 1,
-            num_retries: 5,
+            attempts: 5,
             entries: vec![("abc".to_string(), PathBuf::from("foo.txt"))],
             last_error: "io error".to_string(),
         };

@@ -22,14 +22,16 @@ use liboxen::model::metadata::metadata_image::ImgResize;
 use liboxen::repositories;
 use liboxen::storage::{VersionStore, VersionStream};
 use liboxen::util;
-use liboxen::view::versions::{CleanCorruptedVersionsResponse, VersionFile, VersionFileResponse};
+use liboxen::view::versions::{
+    CleanCorruptedVersionsResponse, MISSING_VERSION_FILE_SUFFIX, VersionFile, VersionFileResponse,
+};
 use liboxen::view::{ErrorFileInfo, ErrorFilesResponse, FileWithHash, StatusMessage};
 use std::io;
 use std::io::Cursor;
 use std::io::Read as StdRead;
 use std::io::Write as _;
 use std::sync::{Arc, Mutex, PoisonError};
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWriteExt, DuplexStream};
 use tokio::sync::oneshot;
 use tokio::task::{JoinError, JoinSet, yield_now};
 use tokio_tar::Builder;
@@ -211,7 +213,7 @@ pub async fn download(
     post,
     path = "/api/repos/{namespace}/{repo_name}/versions/batch-download",
     tag = "Version Files",
-    description = "Download multiple files as a gzipped tarball by providing their hashes.",
+    description = "Download multiple files as a gzipped tarball by providing their hashes. Each file's entry is named by its hash, in the order asked, and a file the repository has no version file for gets an empty entry named `<hash>.missing` in its place.",
     summary = "Batch download files (Tarball)",
     params(
         ("namespace" = String, Path, description = "The namespace of the repository", example = "ox"),
@@ -300,33 +302,38 @@ impl FetchedVersion {
     }
 }
 
-/// Open the version file `file_hash`, reading it into memory when it is small enough to hold.
+/// Open the version file `file_hash`, reading it into memory when it is small enough to hold, or
+/// `None` when the version store does not have it.
 async fn fetch_version(
     version_store: Arc<dyn VersionStore>,
     file_hash: String,
-) -> Result<FetchedVersion, OxenError> {
-    let mut stream = version_store.get_version_stream(&file_hash).await?;
+) -> Result<Option<FetchedVersion>, OxenError> {
+    let mut stream = match version_store.get_version_stream(&file_hash).await {
+        Err(OxenError::VersionStoreBlobMissing { .. }) => return Ok(None),
+        stream => stream?,
+    };
     if stream.size() > ARCHIVE_MAX_READ_AHEAD_BYTES {
-        return Ok(FetchedVersion::Unread(stream));
+        return Ok(Some(FetchedVersion::Unread(stream)));
     }
     let mut bytes = BytesMut::with_capacity(stream.size() as usize);
     while let Some(chunk) = stream.next().await {
         bytes.extend_from_slice(&chunk?);
     }
-    Ok(FetchedVersion::Read(bytes.freeze()))
+    Ok(Some(FetchedVersion::Read(bytes.freeze())))
 }
 
 /// Fetch the version file of each of `items`, whose hash `hash` gives, yielding each item with its
 /// file in order, up to [`ARCHIVE_FETCHES_IN_FLIGHT`] ahead of the one the caller is writing. Each
 /// fetch runs in a task of its own, so the files after the one being written keep arriving while
-/// it is written, and dropping the stream aborts the fetches still running. A failed fetch's error
-/// is an [`OxenError::VersionFetchFailed`] naming its hash for the server's log, since by then the
-/// archive's 200 has gone out and the client sees only a body cut short.
+/// it is written, and dropping the stream aborts the fetches still running. A file the version
+/// store does not have is `None`. A failed fetch's error is an [`OxenError::VersionFetchFailed`]
+/// naming its hash for the server's log, since by then the archive's 200 has gone out and the
+/// client sees only a body cut short.
 fn fetch_versions_ahead<T: Send + 'static>(
     version_store: Arc<dyn VersionStore>,
     items: Vec<T>,
     hash: fn(&T) -> String,
-) -> impl Stream<Item = (T, Result<FetchedVersion, OxenError>)> {
+) -> impl Stream<Item = (T, Result<Option<FetchedVersion>, OxenError>)> {
     stream::iter(items)
         .map(move |item| {
             let file_hash = hash(&item);
@@ -371,12 +378,40 @@ trait ArchiveWriter: Send + Sized + 'static {
         fetched: FetchedVersion,
     ) -> impl Future<Output = Result<(), OxenError>> + Send;
 
+    /// Write what stands in for `item`'s version file, which the version store does not have. An
+    /// archive with no stand-in for a missing file fails.
+    fn append_missing(
+        &mut self,
+        item: &Self::Item,
+    ) -> impl Future<Output = Result<(), OxenError>> + Send {
+        let hash = Self::file_hash(item);
+        async { Err(OxenError::VersionStoreBlobMissing { hash }) }
+    }
+
     /// Write the archive's trailing bytes.
     fn finish(self) -> impl Future<Output = Result<(), OxenError>> + Send;
 }
 
 /// A batch download's gzipped tarball, with each file's entry named by its hash.
 struct TarGzArchive(Builder<GzipEncoder<DuplexStream>>);
+
+impl TarGzArchive {
+    /// Append an entry named `path` holding `size` bytes from `data`.
+    async fn append_entry(
+        &mut self,
+        path: &str,
+        size: u64,
+        data: impl AsyncRead + Unpin + Send,
+    ) -> Result<(), OxenError> {
+        let mut header = tokio_tar::Header::new_gnu();
+        header.set_size(size);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        self.0.append_data(&mut header, path, data).await?;
+        Ok(())
+    }
+}
 
 impl ArchiveWriter for TarGzArchive {
     type Item = String;
@@ -396,15 +431,14 @@ impl ArchiveWriter for TarGzArchive {
         file_hash: &String,
         fetched: FetchedVersion,
     ) -> Result<(), OxenError> {
-        let mut header = tokio_tar::Header::new_gnu();
-        header.set_size(fetched.size());
-        header.set_path(file_hash)?;
-        header.set_mode(0o644);
-        header.set_uid(0);
-        header.set_gid(0);
-        header.set_cksum();
-        self.0.append(&header, fetched.into_reader()).await?;
-        Ok(())
+        self.append_entry(file_hash, fetched.size(), fetched.into_reader())
+            .await
+    }
+
+    /// An empty entry named for the hash, with [`MISSING_VERSION_FILE_SUFFIX`] after it.
+    async fn append_missing(&mut self, file_hash: &String) -> Result<(), OxenError> {
+        let path = format!("{file_hash}{MISSING_VERSION_FILE_SUFFIX}");
+        self.append_entry(&path, 0, tokio::io::empty()).await
     }
 
     async fn finish(self) -> Result<(), OxenError> {
@@ -514,9 +548,10 @@ impl io::Write for ZipOutput {
     }
 }
 
-/// Write the version file of each of `items` into `archive` in order, and send how it ended on
-/// `written`. A result the response body is no longer there to receive means its client stopped
-/// reading, so the archive ends with nothing reported.
+/// Write the version file of each of `items` into `archive` in order, with what the archive puts
+/// in place of each the version store does not have, and send how it ended on `written`. A result
+/// the response body is no longer there to receive means its client stopped reading, so the
+/// archive ends with nothing reported.
 async fn write_archive<W: ArchiveWriter>(
     version_store: Arc<dyn VersionStore>,
     items: Vec<W::Item>,
@@ -524,15 +559,29 @@ async fn write_archive<W: ArchiveWriter>(
     written: oneshot::Sender<Result<(), OxenError>>,
 ) {
     let mut file_hash = None;
+    let mut missing = Vec::new();
     let appended = async {
         let mut fetches = fetch_versions_ahead(version_store, items, W::file_hash);
         while let Some((item, fetched)) = fetches.next().await {
             file_hash = Some(W::file_hash(&item));
-            archive.append(&item, fetched?).await?;
+            match fetched? {
+                Some(fetched) => archive.append(&item, fetched).await?,
+                None => {
+                    archive.append_missing(&item).await?;
+                    missing.extend(file_hash.clone());
+                }
+            }
         }
         Ok(())
     }
     .await;
+    if let Some(first_missing) = missing.first() {
+        tracing::error!(
+            oxen.missing_version_count = missing.len(),
+            oxen.file_hash = %first_missing,
+            "An archive stood in for version files the version store does not have"
+        );
+    }
     let result = match appended {
         Ok(()) => {
             file_hash = None;
@@ -555,7 +604,8 @@ async fn write_archive<W: ArchiveWriter>(
 }
 
 /// A 200 whose body is a `W` archive holding the version file of each of `items`. A file that
-/// cannot be fetched fails the body partway through.
+/// cannot be fetched fails the body partway through, as does a missing file in an archive with no
+/// stand-in for one.
 fn stream_archive<W: ArchiveWriter>(repo: &LocalRepository, items: Vec<W::Item>) -> HttpResponse {
     let (writer, reader) = tokio::io::duplex(DOWNLOAD_BUFFER_SIZE);
     let (written_tx, written_rx) = oneshot::channel();
@@ -1235,16 +1285,20 @@ mod tests {
             .to_request();
         let resp = actix_web::test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        let read_tarball = |body: &[u8]| -> std::io::Result<Vec<(String, Vec<u8>)>> {
+            let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(body));
+            let mut downloaded = Vec::new();
+            for entry in archive.entries()? {
+                let mut entry = entry?;
+                let path = entry.path()?.to_string_lossy().into_owned();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes)?;
+                downloaded.push((path, bytes));
+            }
+            Ok(downloaded)
+        };
         let body = actix_http::body::to_bytes(resp.into_body()).await.unwrap();
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&body[..]));
-        let mut downloaded = Vec::new();
-        for entry in archive.entries()? {
-            let mut entry = entry?;
-            let path = entry.path()?.to_string_lossy().into_owned();
-            let mut bytes = Vec::new();
-            entry.read_to_end(&mut bytes)?;
-            downloaded.push((path, bytes));
-        }
+        let downloaded = read_tarball(&body)?;
         let expected: Vec<(String, Vec<u8>)> = batch_hashes
             .iter()
             .cloned()
@@ -1284,7 +1338,7 @@ mod tests {
         }
         let expected: Vec<(String, Vec<u8>)> = (0..files.len())
             .map(|i| format!("dir/file{i}.bin"))
-            .zip(files)
+            .zip(files.iter().cloned())
             .collect();
         assert!(
             exported == expected,
@@ -1292,7 +1346,8 @@ mod tests {
             exported.iter().map(|(path, _)| path).collect::<Vec<_>>()
         );
 
-        // A file missing from the store fails the archive's body partway through.
+        // A batch download puts an empty marker in place of a file missing from the store and
+        // finishes the archive.
         let missing = "deadbeefdeadbeefdeadbeefdeadbeef";
         let req = actix_web::test::TestRequest::post()
             .uri(&format!(
@@ -1300,15 +1355,34 @@ mod tests {
             ))
             .app_data(OxenAppData::new(sync_dir.to_path_buf()))
             .set_payload(test::gzip(
-                format!("{}\n{missing}", batch_hashes[0]).as_bytes(),
+                format!("{missing}\n{}", batch_hashes[0]).as_bytes(),
                 Compression::default(),
             )?)
             .to_request();
         let resp = actix_web::test::call_service(&app, req).await;
         assert_eq!(resp.status(), StatusCode::OK);
+        let body = actix_http::body::to_bytes(resp.into_body())
+            .await
+            .expect("a batch download with a missing file ends its body cleanly");
+        assert_eq!(
+            read_tarball(&body)?,
+            [
+                (format!("{missing}.missing"), Vec::new()),
+                (batch_hashes[0].clone(), files[0].clone()),
+            ],
+            "the marker takes the missing file's place, and the file after it follows"
+        );
+
+        // A directory export has no marker, so a missing file fails its body partway through.
+        let export = vec![FileWithHash {
+            path: PathBuf::from("dir/missing.bin"),
+            hash: missing.to_string(),
+        }];
+        let resp = controllers::versions::stream_versions_zip(&repo, export);
+        assert_eq!(resp.status(), StatusCode::OK);
         assert!(
             actix_http::body::to_bytes(resp.into_body()).await.is_err(),
-            "a batch download with a missing file must not end its body cleanly"
+            "a directory export with a missing file must not end its body cleanly"
         );
 
         test::cleanup_repo_and_sync_dir(repo, &sync_dir)?;

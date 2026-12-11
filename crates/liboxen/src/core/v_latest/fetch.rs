@@ -2,7 +2,9 @@ use futures::future;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::task::JoinHandle;
 
+use crate::api::client::versions::{self, BatchDestination};
 use crate::constants::{OXEN_HIDDEN_DIR, stream_segment_size};
 use crate::core::refs::with_ref_manager;
 use crate::core::v_latest::commits;
@@ -831,36 +833,20 @@ async fn pull_small_entries(
     for worker in 0..worker_count {
         let queue = queue.clone();
         let progress_bar = Arc::clone(progress_bar);
-        let handle: tokio::task::JoinHandle<Result<(), OxenError>> = tasks::spawn(async move {
-            loop {
-                let Some((remote_repo, chunk, local_repo)) = queue.try_pop() else {
-                    // reached end of queue
-                    break;
-                };
+        handles.push(tasks::spawn(async move {
+            let mut missing = Vec::new();
+            while let Some((remote_repo, chunk, local_repo)) = queue.try_pop() {
                 log::debug!("worker[{worker}] processing task...");
-
-                let download_size = api::client::versions::download_data_from_version_paths(
-                    &remote_repo,
-                    &chunk,
-                    &local_repo,
-                )
-                .await?;
-
-                progress_bar.add_bytes(download_size);
-                progress_bar.add_files(chunk.len() as u64);
+                let destination = BatchDestination::VersionStore(local_repo.version_store());
+                missing.extend(
+                    download_batch_or_missing(&remote_repo, &chunk, &destination, &progress_bar)
+                        .await?,
+                );
             }
-            Ok(())
-        });
-        handles.push(handle);
+            Ok(missing)
+        }));
     }
-    let join_results = future::join_all(handles).await;
-    for res in join_results {
-        match res {
-            Err(e) => return Err(OxenError::basic_str(format!("worker task panicked: {e}"))),
-            Ok(Err(e)) => return Err(e),
-            Ok(Ok(())) => {}
-        }
-    }
+    join_batch_workers(handles).await?;
 
     log::debug!("All tasks done. :-)");
 
@@ -1071,36 +1057,59 @@ async fn download_small_entries(
     for worker in 0..worker_count {
         let queue = queue.clone();
         let progress_bar = Arc::clone(progress_bar);
-        let handle: tokio::task::JoinHandle<Result<(), OxenError>> = tasks::spawn(async move {
+        handles.push(tasks::spawn(async move {
+            let mut missing = Vec::new();
             while let Some((remote_repo, chunk, path)) = queue.try_pop() {
                 log::debug!("worker[{worker}] processing task...");
-
-                let download_size = api::client::entries::download_data_from_version_paths(
-                    &remote_repo,
-                    &chunk,
-                    &path,
-                )
-                .await?;
-
-                progress_bar.add_bytes(download_size);
-                progress_bar.add_files(chunk.len() as u64);
+                let destination = BatchDestination::Directory(&path);
+                missing.extend(
+                    download_batch_or_missing(&remote_repo, &chunk, &destination, &progress_bar)
+                        .await?,
+                );
             }
-            Ok(())
-        });
-        handles.push(handle);
+            Ok(missing)
+        }));
     }
-
-    let join_results = future::join_all(handles).await;
-    for res in join_results {
-        match res {
-            Err(e) => return Err(OxenError::basic_str(format!("worker task panicked: {e}"))),
-            Ok(Err(e)) => return Err(e),
-            Ok(Ok(())) => {}
-        }
-    }
+    join_batch_workers(handles).await?;
     log::debug!("All tasks done. :-)");
 
     Ok(())
+}
+
+/// Download one batch into `destination`, adding what it stored to `progress_bar`, and return the
+/// files the server has no version file for, so a worker can go on to its next batch.
+async fn download_batch_or_missing(
+    remote_repo: &RemoteRepository,
+    batch: &[(String, PathBuf)],
+    destination: &BatchDestination<'_>,
+    progress_bar: &PullProgress,
+) -> Result<Vec<(String, PathBuf)>, OxenError> {
+    let downloaded = versions::download_batch(remote_repo, batch, destination).await?;
+    progress_bar.add_bytes(downloaded.size);
+    progress_bar.add_files((batch.len() - downloaded.missing.len()) as u64);
+    Ok(downloaded.missing)
+}
+
+/// A batch download worker, which ends with the `(hash, path)` pairs of the files it found the
+/// server has no version file for.
+type BatchWorker = JoinHandle<Result<Vec<(String, PathBuf)>, OxenError>>;
+
+/// Wait for every batch download worker, and fail with the first worker's error, or else with
+/// every file the workers found the server has no version file for.
+async fn join_batch_workers(workers: Vec<BatchWorker>) -> Result<(), OxenError> {
+    let mut missing = Vec::new();
+    for joined in future::join_all(workers).await {
+        match joined {
+            Err(e) => return Err(OxenError::basic_str(format!("worker task panicked: {e}"))),
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(files)) => missing.extend(files),
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(OxenError::VersionFilesMissingOnServer { files: missing })
+    }
 }
 
 fn get_missing_entries_for_download(entries: &[CommitEntry], dst: &Path) -> Vec<CommitEntry> {
@@ -1136,4 +1145,36 @@ fn working_dir_paths_from_large_entries(entries: &[CommitEntry], dst: &Path) -> 
         paths.push(working_path);
     }
     paths
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::ready;
+    use std::path::PathBuf;
+
+    use super::join_batch_workers;
+    use crate::error::OxenError;
+    use crate::tasks;
+
+    #[tokio::test]
+    async fn test_join_batch_workers_lists_every_workers_missing_files() {
+        let first = vec![("aa".to_string(), PathBuf::from("a.txt"))];
+        let second = vec![("bb".to_string(), PathBuf::from("b.txt"))];
+        let workers = vec![
+            tasks::spawn(ready(Ok(first.clone()))),
+            tasks::spawn(ready(Ok(Vec::new()))),
+            tasks::spawn(ready(Ok(second.clone()))),
+        ];
+        let err = join_batch_workers(workers)
+            .await
+            .expect_err("workers that found missing files fail the download");
+        let OxenError::VersionFilesMissingOnServer { files } = err else {
+            panic!("workers that found missing files fail with the files they found: {err:?}");
+        };
+        assert_eq!(
+            files,
+            [first, second].concat(),
+            "one error lists every worker's missing files"
+        );
+    }
 }

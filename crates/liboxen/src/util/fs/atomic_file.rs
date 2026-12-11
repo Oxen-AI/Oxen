@@ -263,12 +263,18 @@ impl AtomicFile {
     /// config, refs files). For streaming sources use [`stream`][Self::stream] /
     /// [`stream_async`][Self::stream_async]; for a file source use [`copy_from`][Self::copy_from].
     pub fn write(self, contents: &[u8]) -> Result<(), OxenError> {
-        // Verify-before-publish: hash in-memory bytes before any filesystem side effect.
+        self.fill_from_bytes(contents)?.commit()
+    }
+
+    /// Write in-memory `contents` to a new temp file beside the target, hash-checked before any
+    /// filesystem side effect and stamped as this publish's options ask, ready to rename into
+    /// place.
+    fn fill_from_bytes(&self, contents: &[u8]) -> Result<AtomicTempFile, OxenError> {
         if let Some(expected) = self.expected_hash {
             let actual = MerkleHash::new(xxh3_128(contents));
             if actual != expected {
                 return Err(OxenError::HashMismatch {
-                    path: self.target,
+                    path: self.target.clone(),
                     expected,
                     actual,
                 });
@@ -279,7 +285,7 @@ impl AtomicFile {
         if let Some(mtime) = self.mtime {
             tmp.set_mtime(mtime)?;
         }
-        tmp.commit()
+        Ok(tmp)
     }
 
     /// Hash-check when a digest was set, stamp the mtime, and rename the scratch over the target.
@@ -636,7 +642,19 @@ impl AtomicFileBatch {
     /// [`with_hash`][AtomicFile::with_hash] and [`with_mtime`][AtomicFile::with_mtime], to publish
     /// with the rest of the batch. Safe to call from many threads at once.
     pub(crate) fn copy_from(&self, file: AtomicFile, src: &Path) -> Result<(), OxenError> {
-        let tmp = file.fill_from_file(src)?;
+        self.add(file.fill_from_file(src)?)
+    }
+
+    /// Write `contents` to a temp file beside `file`'s target, honoring its
+    /// [`with_hash`][AtomicFile::with_hash] and [`with_mtime`][AtomicFile::with_mtime], to publish
+    /// with the rest of the batch. Safe to call from many threads at once.
+    pub(crate) fn write(&self, file: AtomicFile, contents: &[u8]) -> Result<(), OxenError> {
+        self.add(file.fill_from_bytes(contents)?)
+    }
+
+    /// Hand `tmp`'s bytes toward the device, and keep it to rename over its target at
+    /// [`publish`][Self::publish].
+    fn add(&self, tmp: AtomicTempFile) -> Result<(), OxenError> {
         sync_for_batch(tmp.tmp.as_file())?;
         let AtomicTempFile { tmp, target } = tmp;
         self.pending.lock().push(PendingRename {
