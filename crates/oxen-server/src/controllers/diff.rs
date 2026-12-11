@@ -1026,34 +1026,37 @@ mod tests {
 
     use actix_web::http::StatusCode;
     use actix_web::test::{TestRequest, call_service, init_service, read_body};
-    use actix_web::{App, ResponseError, web};
+    use actix_web::{App, web};
     use flate2::read::GzDecoder;
     use liboxen::repositories::branches;
     use liboxen::test::write_txt_file_to_path;
+    use liboxen::view::PathHistoryPage;
+    use liboxen::view::compare::CompareEntryResponse;
     use liboxen::{error::OxenError, repositories};
     use tar::Archive;
 
     use crate::app_data::OxenAppData;
-    use crate::params::DFOptsQuery;
-    use crate::{controllers, routes, test};
+    use crate::{routes, test};
 
     #[actix_web::test]
     async fn test_controllers_compare_create() -> Result<(), OxenError> {
         let sync_dir = test::get_sync_dir()?;
 
-        let namepsace = "testing-namespace";
+        let namespace = "testing-namespace";
         let repo_name = "testing-repo";
 
-        let repo = test::create_local_repo(&sync_dir, namepsace, repo_name)?;
+        let repo = test::create_local_repo(&sync_dir, namespace, repo_name)?;
 
         let csv1 = "a,b,c,d\n1,2,3,4\n4,5,6,7\n9,0,1,2";
         let csv2 = "a,b,c,d\n1,2,3,4\n4,5,6,8\n0,1,9,2";
 
-        let path1 = repo.path.join("file1.csv");
-        let path2 = repo.path.join("file2.csv");
-
-        liboxen::test::write_txt_file_to_path(path1, csv1)?;
-        liboxen::test::write_txt_file_to_path(path2, csv2)?;
+        // Range separators in a file's own name, which a file compare must keep in the path.
+        let dotted_files = ["a...b.txt", "a..b.txt"];
+        liboxen::test::write_txt_file_to_path(repo.path.join("file1.csv"), csv1)?;
+        liboxen::test::write_txt_file_to_path(repo.path.join("file2.csv"), csv2)?;
+        for file in dotted_files {
+            liboxen::test::write_txt_file_to_path(repo.path.join(file), csv1)?;
+        }
 
         repositories::add(&repo, &repo.path).await?;
 
@@ -1061,47 +1064,62 @@ mod tests {
 
         let commit = repositories::commit(&repo, "commit 1")?;
 
-        // A file compare takes the longest revision in head, and the path after it is the file.
-        let compare_file = |base_head: &'static str| {
-            let req = test::repo_request_with_param(
-                &sync_dir,
-                "/",
-                namepsace,
-                repo_name,
-                "base_head",
-                base_head,
-            );
-            let query = web::Query::<DFOptsQuery>::from_query("")
-                .expect("every DFOptsQuery field is optional");
-            controllers::diff::file(req, query)
-        };
-        let resp = compare_file("main..main/file1.csv")
-            .await
-            .expect("main..main/file1.csv names a file at a revision");
-        assert_eq!(resp.status(), StatusCode::OK);
-        // When the whole of head is a revision there is no file to compare.
-        let err = compare_file("main..main")
-            .await
-            .expect_err("main..main names no file");
-        assert_eq!(err.error_response().status(), StatusCode::NOT_FOUND);
+        repositories::branches::create_checkout(&repo, "feature")?;
+        for file in dotted_files {
+            liboxen::test::write_txt_file_to_path(repo.path.join(file), csv2)?;
+        }
+        repositories::add(&repo, &repo.path).await?;
+        repositories::commit(&repo, "change the dotted files on feature")?;
 
-        // Through the routes the server registers, a commit's entries database and dir hashes are
-        // found by commit id alone, so a branch name is never resolved there, even one that looks
-        // like a commit id, and no route answers for a commit's parents. A branch under `history/`
-        // reaches the commit history route.
-        let routed = init_service(
+        let app = init_service(
             App::new()
                 .app_data(OxenAppData::new(sync_dir.clone()))
                 .service(web::scope("/api/repos").configure(routes::config)),
         )
         .await;
+        let app = &app;
         let get = |path: &str| {
-            TestRequest::get()
-                .uri(&format!(
-                    "/api/repos/{namepsace}/{repo_name}/commits/{path}"
-                ))
-                .to_request()
+            let uri = format!("/api/repos/{namespace}/{repo_name}/{path}");
+            async move {
+                let resp = call_service(app, TestRequest::get().uri(&uri).to_request()).await;
+                let status = resp.status();
+                let body = String::from_utf8_lossy(&read_body(resp).await).into_owned();
+                (status, body, uri)
+            }
         };
+
+        // A file compare takes the longest revision in head, and the path after it is the file.
+        let (status, _, uri) = get("compare/file/main..main/file1.csv").await;
+        assert_eq!(status, StatusCode::OK, "{uri} names a file at a revision");
+        // When the whole of head is a revision there is no file to compare.
+        let (status, _, uri) = get("compare/file/main..main").await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri} names no file");
+
+        // The range ends right after base, so dots in the file's name stay in its path, in either
+        // range syntax.
+        for file in dotted_files {
+            for range in ["main..feature", "main...feature"] {
+                let (status, body, uri) = get(&format!("compare/file/{range}/{file}")).await;
+                assert_eq!(status, StatusCode::OK, "{uri} answered {body}");
+                let compare: CompareEntryResponse = serde_json::from_str(&body)?;
+                assert_eq!(compare.compare.filename, file, "{uri}");
+                assert_eq!(compare.compare.status, "modified", "{uri}");
+            }
+            // A file's history reads the dots in its name as part of its path too.
+            let (status, body, uri) = get(&format!("commits/history/feature/{file}")).await;
+            assert_eq!(status, StatusCode::OK, "{uri} answered {body}");
+            let history: PathHistoryPage = serde_json::from_str(&body)?;
+            assert_eq!(
+                history.commits.len(),
+                2,
+                "{uri}: added on main, changed on feature"
+            );
+        }
+
+        // Through the routes the server registers, a commit's entries database and dir hashes are
+        // found by commit id alone, so a branch name is never resolved there, even one that looks
+        // like a commit id, and no route answers for a commit's parents. A branch under `history/`
+        // reaches the commit history route.
         let hex_branch = "beef";
         for branch in ["history/feature", "feature/x", hex_branch] {
             repositories::branches::create(&repo, branch, &commit.id)?;
@@ -1112,8 +1130,8 @@ mod tests {
             format!("{id}/download_dir_hashes_db"),
             format!("{id}..{id}/download_dir_hashes_db"),
         ] {
-            let resp = call_service(&routed, get(&path)).await;
-            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let (status, _, uri) = get(&format!("commits/{path}")).await;
+            assert_eq!(status, StatusCode::OK, "{uri}");
         }
         for path in [
             "history/feature/commit_db".to_string(),
@@ -1125,8 +1143,8 @@ mod tests {
             "main/download_dir_hashes_db".to_string(),
             format!("main..{id}/download_dir_hashes_db"),
         ] {
-            let resp = call_service(&routed, get(&path)).await;
-            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+            let (status, _, uri) = get(&format!("commits/{path}")).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
         }
 
         // A branch named like a commit's id selects no other history: the dir hashes and the
@@ -1137,7 +1155,7 @@ mod tests {
         let later = repositories::commit(&repo, "commit 2")?;
         branches::create(&repo, id, &later.id)?;
         let archive_hashes = async |uri: String, hash_components: Range<usize>| {
-            let resp = call_service(&routed, TestRequest::get().uri(&uri).to_request()).await;
+            let resp = call_service(app, TestRequest::get().uri(&uri).to_request()).await;
             assert_eq!(resp.status(), StatusCode::OK, "{uri}");
             let body = read_body(resp).await;
             let mut archive = Archive::new(GzDecoder::new(&body[..]));
@@ -1157,7 +1175,7 @@ mod tests {
                 })
                 .collect::<BTreeSet<String>>()
         };
-        let repo_uri = format!("/api/repos/{namepsace}/{repo_name}");
+        let repo_uri = format!("/api/repos/{namespace}/{repo_name}");
         let dir_hashes = archive_hashes(
             format!("{repo_uri}/commits/{id}/download_dir_hashes_db"),
             1..2,
@@ -1169,6 +1187,6 @@ mod tests {
         assert!(nodes.contains(id), "{nodes:?}");
         assert!(!nodes.contains(&later.id), "{nodes:?}");
 
-        Ok(())
+        test::cleanup_repo_and_sync_dir(repo, &sync_dir)
     }
 }
