@@ -191,24 +191,24 @@ pub async fn parse_resource_async(
         .ok_or_else(|| OxenError::path_does_not_exist(resource).into())
 }
 
-/// Split a `base..head` or `base...head` string into base, head, and whether it
-/// used three-dot syntax. Three dots select the merge base of base and head
-/// (git's `base...head`); two dots compare the two revisions directly.
+/// Split a `base..head` or `base...head` string into base, head, and whether it used three-dot
+/// syntax. Three dots select the merge base of base and head (git's `base...head`), and two dots
+/// compare the two revisions directly. Head may carry a path after its revision, and dots in that
+/// path stay in head.
 pub fn parse_base_head(base_head: &str) -> Result<(String, String, bool), OxenError> {
-    // Check for the three-dot separator first, since it contains the two-dot one.
-    let (separator, three_dot) = if base_head.contains("...") {
-        ("...", true)
-    } else {
-        ("..", false)
-    };
-    let mut split = base_head.splitn(2, separator);
-    if let (Some(base), Some(head)) = (split.next(), split.next()) {
-        Ok((base.to_string(), head.to_string(), three_dot))
-    } else {
-        Err(OxenError::basic_str(
+    // A revision never contains `..` or ends in `.` (`RefManager::is_invalid_branch_name` refuses
+    // both in a branch name, and a commit id is hex), so the first `..` ends base, and a dot right
+    // after it makes the range three-dot.
+    let Some((base, rest)) = base_head.split_once("..") else {
+        return Err(OxenError::basic_str(
             "Could not parse commits. Format should be base..head or base...head",
-        ))
-    }
+        ));
+    };
+    let (head, three_dot) = match rest.strip_prefix('.') {
+        Some(head) => (head, true),
+        None => (rest, false),
+    };
+    Ok((base.to_string(), head.to_string(), three_dot))
 }
 
 /// Split a `base..head` string into base and head, rejecting `base...head`. For callers that
@@ -355,19 +355,36 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_base_head_two_dots() {
-        let (base, head, three_dot) = parse_base_head("main..feature").unwrap();
-        assert_eq!(base, "main");
-        assert_eq!(head, "feature");
-        assert!(!three_dot);
-    }
-
-    #[test]
-    fn test_parse_base_head_three_dots() {
-        let (base, head, three_dot) = parse_base_head("main...feature").unwrap();
-        assert_eq!(base, "main");
-        assert_eq!(head, "feature");
-        assert!(three_dot);
+    fn test_parse_base_head() {
+        // The third dot never bleeds into head, and dots in a path after head's revision stay in
+        // head.
+        for (base_head, expected) in [
+            ("main..feature", ("main", "feature", false)),
+            ("main...feature", ("main", "feature", true)),
+            (
+                "main..feature/a...b.csv",
+                ("main", "feature/a...b.csv", false),
+            ),
+            (
+                "main..feature/a..b.csv",
+                ("main", "feature/a..b.csv", false),
+            ),
+            (
+                "main..feature/dir.../a.csv",
+                ("main", "feature/dir.../a.csv", false),
+            ),
+            (
+                "main...feature/a...b.csv",
+                ("main", "feature/a...b.csv", true),
+            ),
+        ] {
+            let (base, head, three_dot) = parse_base_head(base_head).unwrap();
+            assert_eq!(
+                (base.as_str(), head.as_str(), three_dot),
+                expected,
+                "{base_head}"
+            );
+        }
     }
 
     /// Builds `base` -> `main_tip` on main and `base` -> `feature_tip` on a branch, so the merge
@@ -439,13 +456,5 @@ mod tests {
             matches!(err, OxenHttpError::BadRequest(_)),
             "expected a bad request, got {err:?}"
         );
-    }
-
-    #[test]
-    fn test_parse_base_head_does_not_leak_dot_into_head() {
-        // The three-dot separator must be matched before the two-dot one, or the
-        // extra dot bleeds into head as ".feature".
-        let (_, head, _) = parse_base_head("main...feature").unwrap();
-        assert_eq!(head, "feature");
     }
 }

@@ -25,7 +25,7 @@ use crate::errors::OxenHttpError;
 use crate::helpers::get_repo_async;
 use crate::params::PageNumQuery;
 use crate::params::parse_resource_async;
-use crate::params::{app_data, maybe_parse_two_dot, path_param};
+use crate::params::{app_data, maybe_parse_two_dot, parse_base_head, path_param};
 use crate::tasks;
 
 use actix_web::{HttpRequest, HttpResponse, web};
@@ -124,12 +124,14 @@ pub async fn history(
     log::debug!("commit_history resource_param: {resource_param:?}");
 
     let _perf_resource = perf_guard!("commits::history_parse_resource");
-    // This checks if the parameter received from the client is two commits split by "..", in this case we don't parse the resource
-    let (resource, revision, commit) = if resource_param.contains("..") {
+    // A range is two commit ids split by "..", which no `/` precedes, while a revision's path
+    // follows a `/` and may itself hold "..", so only the range skips parsing the resource.
+    let is_range = parse_base_head(&resource_param).is_ok_and(|(base, _, _)| !base.contains('/'));
+    let (resource, revision, commit) = if is_range {
         (None, Some(resource_param), None)
     } else {
         let resource = parse_resource_async(&req, &repo).await?;
-        let commit = resource.clone().commit.ok_or(OxenHttpError::NotFound)?;
+        let commit = resource.commit.clone().ok_or(OxenHttpError::NotFound)?;
         (Some(resource), None, Some(commit))
     };
     drop(_perf_resource);
