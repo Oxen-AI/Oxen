@@ -28,7 +28,7 @@ pub mod upload;
 pub use df::df;
 pub use upload::upload;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
 use tokio::sync::Mutex as TokioMutex;
@@ -279,6 +279,7 @@ fn create_on_disk(
         workspace_name: workspace_name.clone(),
         workspace_id: Some(workspace_id.to_string()),
         created_at: Some(created_at),
+        indexed_files: (!is_editable).then(BTreeMap::new),
     };
 
     write_config(&workspace_dir, &workspace_config)?;
