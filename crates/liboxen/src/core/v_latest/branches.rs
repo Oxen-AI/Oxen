@@ -6,6 +6,7 @@ use crate::error::OxenError;
 use crate::model::merkle_tree::node::{EMerkleTreeNode, MerkleTreeNode};
 use crate::model::{Commit, CommitEntry, LocalRepository, MerkleHash, PartialNode};
 use crate::repositories;
+use crate::storage::version_store::store_all_versions_from_paths;
 use crate::util;
 
 use filetime::FileTime;
@@ -443,16 +444,7 @@ async fn cleanup_removed_files(
 
     // If in remote mode, need to store committed paths before removal
     if repo.is_remote_mode() {
-        let version_store = repo.version_store();
-        for (hash, full_path) in candidates.files_to_store {
-            log::debug!("Storing hash {hash:?} and path {full_path:?}");
-            let file = tokio::fs::File::open(&full_path).await?;
-            let size = file.metadata().await?.len();
-            let reader = tokio::io::BufReader::new(file);
-            version_store
-                .store_version_from_reader(&hash.to_string(), Box::new(reader), size)
-                .await?;
-        }
+        store_all_versions_from_paths(&*repo.version_store(), candidates.files_to_store).await?;
     }
 
     for full_path in candidates.paths_to_remove {
@@ -479,7 +471,7 @@ struct CleanupCandidates {
     paths_to_remove: Vec<PathBuf>,
     /// (hash, full_path) pairs to store in the version store before removal — only
     /// populated in remote-mode repos.
-    files_to_store: Vec<(MerkleHash, PathBuf)>,
+    files_to_store: HashMap<MerkleHash, PathBuf>,
     /// Files in HEAD that don't appear in the target tree but have local modifications;
     /// `OnConflict::Abort` upgrades these to a `cannot_overwrite_files` error.
     cannot_overwrite_entries: Vec<PathBuf>,
@@ -538,7 +530,7 @@ async fn walk_from_tree<'a>(
                                 if repo.is_remote_mode() && !modified_locally {
                                     candidates
                                         .files_to_store
-                                        .push((node.hash, full_path.clone()));
+                                        .insert(node.hash, full_path.clone());
                                 }
                                 candidates.paths_to_remove.push(full_path);
                             }
@@ -549,7 +541,7 @@ async fn walk_from_tree<'a>(
                         // they match `node.hash`. If the user modified the file locally, those
                         // bytes would pollute the content-addressable store under the wrong hash.
                         if !repo.is_modified_from_node(&full_path, file_node).await? {
-                            candidates.files_to_store.push((node.hash, full_path));
+                            candidates.files_to_store.insert(node.hash, full_path);
                         }
                     }
                 }
@@ -604,25 +596,18 @@ async fn apply_dir_replacements(
     if replacements.is_empty() {
         return Ok(());
     }
-    let version_store = if repo.is_remote_mode() {
-        Some(repo.version_store())
-    } else {
-        None
-    };
-    for replacement in replacements {
-        if !replacement.full_path.exists() {
-            continue;
-        }
-        if let (Some(version_store), Some(from_hash)) =
-            (version_store.as_ref(), replacement.from_hash)
-        {
-            let file = tokio::fs::File::open(&replacement.full_path).await?;
-            let size = file.metadata().await?.len();
-            let reader = tokio::io::BufReader::new(file);
-            version_store
-                .store_version_from_reader(&from_hash.to_string(), Box::new(reader), size)
-                .await?;
-        }
+    let present: Vec<_> = replacements
+        .iter()
+        .filter(|replacement| replacement.full_path.exists())
+        .collect();
+    if repo.is_remote_mode() {
+        let files = present
+            .iter()
+            .filter_map(|replacement| Some((replacement.from_hash?, replacement.full_path.clone())))
+            .collect();
+        store_all_versions_from_paths(&*repo.version_store(), files).await?;
+    }
+    for replacement in present {
         util::fs::remove_file(&replacement.full_path)?;
     }
     Ok(())
