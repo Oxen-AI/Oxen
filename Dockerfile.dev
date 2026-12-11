@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 FROM rust:1.94-bookworm AS base
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -26,7 +27,7 @@ RUN cargo install cargo-chef
 
 FROM base AS planner
 WORKDIR /usr/src/oxen-server
-COPY . .
+COPY --exclude=.git . .
 RUN cargo chef prepare --recipe-path recipe.json
 
 FROM base AS builder
@@ -38,8 +39,12 @@ ENV RUSTFLAGS="-C link-arg=-fuse-ld=lld"
 
 RUN cargo chef cook -p oxen-server --features liboxen/ffmpeg,liboxen/perf-logging --recipe-path recipe.json
 
-COPY . .
-RUN cargo build -p oxen-server --features liboxen/ffmpeg,liboxen/perf-logging
+# .git reaches only the build step, as in Dockerfile, so oxen-server records its commit.
+COPY --exclude=.git . .
+RUN --mount=type=bind,target=/tmp/context \
+    ln -sfn /tmp/context/.git .git \
+    && cargo build -p oxen-server --features liboxen/ffmpeg,liboxen/perf-logging \
+    && rm .git
 
 FROM debian:bookworm-slim AS runtime
 

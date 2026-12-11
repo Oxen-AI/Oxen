@@ -22,6 +22,10 @@ cd "$(dirname "$0")/.."
 # shellcheck disable=SC1091
 . tool-versions.env
 
+# oxen-server's build script reads the commit it is built from through git, which refuses a
+# repository another user owns, as the mounted checkout is wherever its owner is not root.
+git config --global --add safe.directory "$PWD"
+
 # clang-devel carries the libclang that librocksdb-sys's bindgen loads at runtime. perl and
 # pkgconfig back the cmake builds of aws-lc-sys and libz-sys.
 dnf install -y clang-devel perl pkgconfig
