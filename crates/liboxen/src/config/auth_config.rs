@@ -99,7 +99,10 @@ impl AuthConfig {
 
     pub fn save(&self, path: &Path) -> Result<(), OxenError> {
         let toml = toml::to_string(&self)?;
-        AtomicFile::new(path).write(toml.as_bytes())?;
+        // It holds API tokens
+        AtomicFile::new(path)
+            .with_private_mode()
+            .write(toml.as_bytes())?;
         Ok(())
     }
 

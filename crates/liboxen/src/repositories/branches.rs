@@ -753,23 +753,6 @@ mod tests {
         .await
     }
 
-    /// Open the server-side repository for a pushed remote so a test can mutate its on-disk
-    /// version store. `bin/test` starts oxen-server against `$SYNC_DIR`, inherited by the
-    /// test process; repos live under `<SYNC_DIR>/<namespace>/<name>`.
-    fn server_repo(name: &str) -> Result<crate::model::LocalRepository, OxenError> {
-        let sync_dir = std::path::PathBuf::from(
-            std::env::var("SYNC_DIR")
-                .map_err(|_| OxenError::basic_str("SYNC_DIR not set; run tests via bin/test"))?,
-        );
-        repositories::get_by_namespace_and_name(
-            &sync_dir,
-            crate::constants::DEFAULT_NAMESPACE,
-            name,
-            None,
-        )?
-        .ok_or_else(|| OxenError::basic_str(format!("server repo not found for {name}")))
-    }
-
     // Every server ref-advance path (branch update, create at a commit, create from a branch)
     // refuses to point a ref at a commit the server can't serve: one whose newly-added blob is
     // missing, or one whose objects are all present but whose dir-hashes index is missing. The
@@ -844,7 +827,7 @@ mod tests {
                 .expect("c.txt in commit3")
                 .hash()
                 .to_string();
-            let server = server_repo(&repo.dirname())?;
+            let server = test::server_repo(&remote_repo)?;
             server.version_store().delete_version(&c_hash).await?;
 
             // Resetting main back to the complete commit1 is allowed (it adds nothing missing).

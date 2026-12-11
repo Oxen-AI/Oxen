@@ -1,5 +1,6 @@
 use crate::config::RepositoryConfig;
 use crate::core::progress::pull_progress::PullProgress;
+use crate::core::v_latest::fetch;
 use crate::error::OxenError;
 use crate::model::CommitEntry;
 use crate::model::LocalRepository;
@@ -8,10 +9,8 @@ use crate::model::RemoteRepository;
 use crate::model::merkle_tree::node::EMerkleTreeNode;
 use crate::model::merkle_tree::node::MerkleTreeNode;
 use crate::{api, repositories};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-
-use crate::core;
 
 pub async fn download_dir(
     remote_repo: &RemoteRepository,
@@ -41,7 +40,7 @@ pub async fn download_dir(
     let pull_progress = Arc::new(PullProgress::new());
 
     // Recursively pull entries
-    r_download_entries(
+    let missing = r_download_entries(
         remote_repo,
         &tmp_repo.path,
         &dir_node,
@@ -52,7 +51,7 @@ pub async fn download_dir(
 
     pull_progress.finish();
 
-    Ok(())
+    fetch::fail_on_missing_version_files(missing)
 }
 
 pub async fn download_dir_entries(
@@ -77,7 +76,7 @@ pub async fn download_dir_entries(
 
     // Recursively pull entries
     let pull_progress = Arc::new(PullProgress::new());
-    r_download_entries(
+    let missing = r_download_entries(
         remote_repo,
         &local_repo.path,
         &dir_node,
@@ -88,16 +87,19 @@ pub async fn download_dir_entries(
 
     pull_progress.finish();
 
-    Ok(())
+    fetch::fail_on_missing_version_files(missing)
 }
 
+/// Download the files under `node` into `local_repo_path`, and return those the server has no
+/// version file for.
 async fn r_download_entries(
     remote_repo: &RemoteRepository,
     local_repo_path: &Path,
     node: &MerkleTreeNode,
     directory: &Path,
     pull_progress: &Arc<PullProgress>,
-) -> Result<(), OxenError> {
+) -> Result<Vec<(String, PathBuf)>, OxenError> {
+    let mut missing = Vec::new();
     for child in &node.children {
         let mut new_directory = directory.to_path_buf();
         if let EMerkleTreeNode::Directory(dir_node) = &child.node {
@@ -106,14 +108,16 @@ async fn r_download_entries(
 
         let has_children = child.has_children();
         if has_children {
-            Box::pin(r_download_entries(
-                remote_repo,
-                local_repo_path,
-                child,
-                &new_directory,
-                pull_progress,
-            ))
-            .await?;
+            missing.extend(
+                Box::pin(r_download_entries(
+                    remote_repo,
+                    local_repo_path,
+                    child,
+                    &new_directory,
+                    pull_progress,
+                ))
+                .await?,
+            );
         }
     }
 
@@ -137,14 +141,16 @@ async fn r_download_entries(
             "r_download_entries downloading {} entries to working dir",
             entries.len()
         );
-        core::v_latest::fetch::download_entries_to_working_dir(
-            remote_repo,
-            &entries,
-            local_repo_path,
-            pull_progress,
-        )
-        .await?;
+        missing.extend(
+            fetch::download_entries_to_working_dir(
+                remote_repo,
+                &entries,
+                local_repo_path,
+                pull_progress,
+            )
+            .await?,
+        );
     }
 
-    Ok(())
+    Ok(missing)
 }

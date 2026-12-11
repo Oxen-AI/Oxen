@@ -46,7 +46,6 @@ mod tests {
     use crate::api;
     use crate::command;
 
-    use crate::constants;
     use crate::constants::{DEFAULT_BRANCH_NAME, DEFAULT_REMOTE_NAME, stream_segment_size};
     use crate::core::progress::observer::ProgressObserver;
     use crate::core::progress::push_progress::PushProgress;
@@ -317,15 +316,7 @@ mod tests {
                     "a history unrelated to the remote's cannot be pushed to it"
                 );
 
-                let sync_dir =
-                    PathBuf::from(std::env::var("SYNC_DIR").expect("SYNC_DIR set by bin/test"));
-                let server = repositories::get_by_namespace_and_name(
-                    &sync_dir,
-                    constants::DEFAULT_NAMESPACE,
-                    repo.dirname(),
-                    None,
-                )?
-                .expect("server repo exists");
+                let server = test::server_repo(&remote_repo)?;
                 let file_hash = |path: &str| -> Result<String, OxenError> {
                     Ok(repositories::tree::get_node_by_path(&repo, &commit, path)?
                         .expect("the file is in the commit")

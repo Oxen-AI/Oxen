@@ -1,17 +1,22 @@
 use crate::api;
 use crate::api::client;
-use crate::constants::max_retries;
+use crate::constants::{max_retries, stream_segment_size};
 use crate::error::OxenError;
 use crate::model::{CommitEntry, LocalRepository, MerkleHash, RemoteRepository};
+use crate::storage::VersionStore;
+use crate::tasks;
 use crate::util::concurrency;
+use crate::util::fs::{AtomicFile, AtomicFileBatch};
 use crate::view::versions::{
-    BeginVersionUploadRequest, CleanCorruptedVersionsResponse, VersionFile, VersionFileResponse,
-    VersionUploadPartResponse, VersionUploadResponse, VersionUploadStart, WorkspaceDestination,
+    BeginVersionUploadRequest, CleanCorruptedVersionsResponse, MISSING_VERSION_FILE_SUFFIX,
+    VersionFile, VersionFileResponse, VersionUploadPartResponse, VersionUploadResponse,
+    VersionUploadStart, WorkspaceDestination,
 };
 use crate::view::{ErrorFileInfo, ErrorFilesResponse};
 
 use crate::core::progress::push_progress::PushProgress;
 use async_compression::tokio::bufread::GzipDecoder;
+use bytes::Bytes;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use futures_util::StreamExt;
@@ -20,15 +25,16 @@ use http::header::{CONTENT_LENGTH, RETRY_AFTER};
 use http::{Method, StatusCode};
 use rand::{RngExt, rng};
 use tokio_tar::Archive;
-use tokio_util::io::ReaderStream;
+use tokio_util::io::{ReaderStream, StreamReader};
 
 use std::collections::HashSet;
 use std::io::{SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
-use tokio::sync::Semaphore;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeekExt, BufReader};
+use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 // Multipart upload strategy, based off of AWS S3 Multipart Upload and huggingface hf_transfer
@@ -292,144 +298,217 @@ where
     }
 }
 
-/// Batch download.
-///
-/// `entries` is a list of `(content_hash, source_path)` pairs — only the hash is sent over the wire
-/// (the bulk endpoint identifies blobs by hash); the path is preserved purely for diagnostic
-/// surfaces (errors, logs) so end users can identify which file(s) failed.
+/// What a batch download stored, and the files it found the server has no version file for.
+pub(crate) struct DownloadedBatch {
+    /// The total size of the files stored.
+    pub(crate) size: u64,
+    /// The `(hash, path)` pairs of the files the server has no version file for.
+    pub(crate) missing: Vec<(String, PathBuf)>,
+}
+
+/// Download the version files `entries` gives the hashes of into `destination`, making up to
+/// `max_retries` attempts (at least one) with a growing wait between them until one succeeds or
+/// fails in a way retrying cannot fix. `entries` pairs each hash with the path it is for, which a
+/// directory destination writes to and errors report. A file the server has no version file for is
+/// returned in [`DownloadedBatch::missing`], with the rest stored.
 #[tracing::instrument(skip_all)]
-pub async fn download_data_from_version_paths(
+pub(crate) async fn download_batch(
     remote_repo: &RemoteRepository,
     entries: &[(String, PathBuf)],
-    local_repo: &LocalRepository,
-) -> Result<u64, OxenError> {
-    let total_retries = max_retries().try_into().unwrap_or(max_retries() as u64);
-    let mut num_retries = 0;
-    let mut last_err: Option<OxenError> = None;
-
-    while num_retries < total_retries {
-        match try_download_data_from_version_paths(remote_repo, entries, local_repo).await {
-            Ok(val) => return Ok(val),
+    destination: &BatchDestination<'_>,
+) -> Result<DownloadedBatch, OxenError> {
+    let attempts = (max_retries() as u64).max(1);
+    let mut attempt = 1;
+    let last_err = loop {
+        match try_download_batch(remote_repo, entries, destination).await {
+            Ok(downloaded) => return Ok(downloaded),
             // Short-circuit on errors that won't change on retry (auth failures, 4xx responses).
             // Without this, a doomed pull pays the full exponential backoff before surfacing the
             // diagnostic.
             Err(err) if err.is_fatal_for_retry() => return Err(err),
+            Err(err) if attempt == attempts => break err,
             Err(err) => {
-                num_retries += 1;
-                // Exponentially back off
-                let sleep_time = num_retries * num_retries;
-                log::warn!("Could not download content {err:?} sleeping {sleep_time}");
-                last_err = Some(err);
-                tokio::time::sleep(std::time::Duration::from_secs(sleep_time)).await;
+                tracing::warn!(
+                    exception.message = %err,
+                    "Could not download a batch of version files, so it is retried"
+                );
+                sleep(Duration::from_secs(attempt * attempt)).await;
+                attempt += 1;
             }
         }
-    }
+    };
 
-    // Preserve the failing batch's entries (path + hash) and last underlying error so callers
-    // and server logs can identify which file(s) the server couldn't serve. Without this, the
-    // symptom surfaces as a bare "failed to download N files" with no way to map back to
-    // specific files.
-    let last_error = last_err
-        .as_ref()
-        .map(|e| format!("{e}"))
-        .unwrap_or_else(|| "(no attempts made)".to_string());
-    let formatted_entries = entries
-        .iter()
-        .map(|(h, p)| format!("{} (hash: {h})", p.display()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    log::error!(
-        "Bulk download exhausted {} retries for {} entries: [{}]. Last error: {}",
-        total_retries,
-        entries.len(),
-        formatted_entries,
-        last_error,
+    let last_error = last_err.to_string();
+    tracing::error!(
+        oxen.entry_count = entries.len(),
+        exception.message = %last_error,
+        "A batch download of version files failed on every attempt"
     );
     Err(OxenError::DownloadBatchExhausted {
         num_files: entries.len(),
-        num_retries: total_retries,
+        attempts,
         entries: entries.to_vec(),
         last_error,
     })
 }
 
-#[tracing::instrument(skip_all)]
-pub async fn try_download_data_from_version_paths(
+/// Ask the server for the version files `entries` gives the hashes of, and return the tarball its
+/// response streams, with an entry for each file in the order asked. The entry for a file the
+/// server has no version file for is empty, with [`MISSING_VERSION_FILE_SUFFIX`] after its hash.
+async fn request_batch(
     remote_repo: &RemoteRepository,
     entries: &[(String, PathBuf)],
-    local_repo: &LocalRepository,
-) -> Result<u64, OxenError> {
+) -> Result<Archive<impl AsyncRead + Unpin + Send + use<>>, OxenError> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    for (hash, _path) in entries.iter() {
-        let line = format!("{hash}\n");
-        // log::debug!("download_data_from_version_paths encoding line: {} path: {:?}", line, path);
-        encoder.write_all(line.as_bytes())?;
+    for (hash, _path) in entries {
+        encoder.write_all(format!("{hash}\n").as_bytes())?;
     }
     let body = encoder.finish()?;
-    log::debug!("download_data_from_version_paths body len: {}", body.len());
 
     let url = api::endpoint::url_from_repo(remote_repo, "/versions")?;
     let client = client::new_for_url(&url)?;
-    let query_method = Method::from_bytes(b"QUERY").unwrap();
-    if let Ok(res) = client.request(query_method, &url).body(body).send().await {
-        let res = client::handle_non_json_response(&url, res).await?;
+    let query_method = Method::from_bytes(b"QUERY")
+        .map_err(|err| OxenError::internal_error(format!("Not an HTTP method: {err}")))?;
+    let res = client.request(query_method, &url).body(body).send().await?;
+    let res = client::handle_non_json_response(&url, res).await?;
 
-        let stream = res.bytes_stream();
-        let reader = tokio_util::io::StreamReader::new(
-            stream.map(|result| result.map_err(std::io::Error::other)),
-        );
-        let buf_reader = tokio::io::BufReader::new(reader);
-        let decoder = GzipDecoder::new(buf_reader);
-        let mut archive = Archive::new(decoder);
+    let reader = StreamReader::new(
+        res.bytes_stream()
+            .map(|chunk| chunk.map_err(std::io::Error::other)),
+    );
+    Ok(Archive::new(GzipDecoder::new(BufReader::new(reader))))
+}
 
-        let version_store = local_repo.version_store();
-        let mut size: u64 = 0;
+/// Where a batch download puts each file it receives.
+pub(crate) enum BatchDestination<'a> {
+    /// A local version store, under each file's hash.
+    VersionStore(Arc<dyn VersionStore>),
+    /// A directory, at each file's path, checked against its hash, for files small enough to read
+    /// into memory one at a time. The batch's files are published together once it ends.
+    Directory(&'a Path),
+}
 
-        // Iterate over archive entries and stream them to version store
-        let mut entries = archive.entries()?;
-        while let Some(file) = entries.next().await {
-            let file = match file {
-                Ok(file) => file,
-                Err(err) => {
-                    let err = format!("Could not unwrap file -> {err:?}");
-                    return Err(OxenError::basic_str(err));
-                }
-            };
+/// How many files of a batch bound for a directory wait, read into memory, for the thread writing
+/// them: 2, each at most [`stream_segment_size`].
+const DIRECTORY_WRITES_IN_FLIGHT: usize = 2;
 
-            let file_hash = file
-                .path()
-                .map_err(|e| OxenError::basic_str(format!("Failed to get entry path: {e}")))?
-                .to_string_lossy()
-                .to_string();
+/// Writes the files of one attempt at a batch into a directory: each to a temp file on a blocking
+/// thread as it arrives, then all of them into place together. Dropped before
+/// [`publish`][Self::publish], it leaves the directory as it was.
+struct DirectoryWriter<'a> {
+    dst: &'a Path,
+    files: mpsc::Sender<(AtomicFile, Bytes)>,
+    writer: JoinHandle<Result<AtomicFileBatch, OxenError>>,
+}
 
-            // Get file size from tar entry header
-            let file_size = file.header().raw_file_size()?;
-            size += file_size;
-
-            // Stream the file content directly to version store without loading into memory
-            match version_store
-                .store_version_from_reader(&file_hash, Box::new(file), file_size)
-                .await
-            {
-                Ok(_) => {
-                    log::debug!(
-                        "Successfully stored file {file_hash} ({file_size} bytes) to version store"
-                    );
-                }
-                Err(err) => {
-                    let err =
-                        format!("Could not store file {file_hash} to version store -> {err:?}");
-                    return Err(OxenError::basic_str(err));
-                }
+impl<'a> DirectoryWriter<'a> {
+    /// Start writing files under `dst`.
+    fn start(dst: &'a Path) -> Self {
+        let (files, mut received) =
+            mpsc::channel::<(AtomicFile, Bytes)>(DIRECTORY_WRITES_IN_FLIGHT);
+        let writer = tasks::spawn_blocking(move || {
+            let batch = AtomicFileBatch::default();
+            while let Some((file, contents)) = received.blocking_recv() {
+                batch.write(file, &contents)?;
             }
+            Ok(batch)
+        });
+        Self { dst, files, writer }
+    }
+
+    /// Write `contents` to a temp file for `path`, checked against `hash`.
+    async fn write(&mut self, hash: &str, path: &Path, contents: Bytes) -> Result<(), OxenError> {
+        let file = AtomicFile::new(self.dst.join(path)).with_hash(hash.parse()?);
+        if self.files.send((file, contents)).await.is_err() {
+            // The writer stopped early, and its result says why
+            return Err(match (&mut self.writer).await? {
+                Err(err) => err,
+                Ok(_) => OxenError::internal_error("A batch download's writer stopped early"),
+            });
+        }
+        Ok(())
+    }
+
+    /// Move every file written into place.
+    async fn publish(self) -> Result<(), OxenError> {
+        drop(self.files);
+        let batch = self.writer.await??;
+        tasks::spawn_blocking(move || batch.publish()).await?
+    }
+}
+
+/// Where one attempt at a batch puts each file it receives.
+enum BatchWriter<'a> {
+    VersionStore(&'a Arc<dyn VersionStore>),
+    Directory(DirectoryWriter<'a>),
+}
+
+/// One attempt at [`download_batch`].
+async fn try_download_batch(
+    remote_repo: &RemoteRepository,
+    entries: &[(String, PathBuf)],
+    destination: &BatchDestination<'_>,
+) -> Result<DownloadedBatch, OxenError> {
+    let mut archive = request_batch(remote_repo, entries).await?;
+    let mut writer = match destination {
+        BatchDestination::VersionStore(version_store) => BatchWriter::VersionStore(version_store),
+        BatchDestination::Directory(dst) => BatchWriter::Directory(DirectoryWriter::start(dst)),
+    };
+    let mut downloaded = DownloadedBatch {
+        size: 0,
+        missing: Vec::new(),
+    };
+    let mut unreceived = entries.iter();
+
+    // Store each file of the archive, in the order the batch asked for them
+    let mut files = archive.entries()?;
+    while let Some(file) = files.next().await {
+        let Some(entry @ (hash, path)) = unreceived.next() else {
+            return Err(OxenError::internal_error(
+                "A batch download sent more files than it asked for",
+            ));
+        };
+        let mut file = file.map_err(|err| {
+            OxenError::internal_error(format!("Could not read {path:?} from a batch: {err}"))
+        })?;
+        let name = file.path()?.to_string_lossy().into_owned();
+        if name.strip_suffix(MISSING_VERSION_FILE_SUFFIX) == Some(hash) {
+            downloaded.missing.push(entry.clone());
+            continue;
+        }
+        if name != *hash {
+            return Err(OxenError::internal_error(format!(
+                "A batch download sent {name} where it asked for {hash}"
+            )));
         }
 
-        Ok(size)
-    } else {
-        let err =
-            format!("api::entries::download_data_from_version_paths Err request failed: {url}");
-        Err(OxenError::basic_str(err))
+        let file_size = file.header().raw_file_size()?;
+        match &mut writer {
+            BatchWriter::VersionStore(version_store) => {
+                version_store
+                    .store_version_from_reader(hash, Box::new(file), file_size)
+                    .await?
+            }
+            BatchWriter::Directory(directory) => {
+                // The size comes from the server, so it sizes the buffer only up to the largest
+                // file a batch is asked for
+                let capacity = file_size.min(stream_segment_size());
+                let mut contents = Vec::with_capacity(usize::try_from(capacity).unwrap_or(0));
+                file.read_to_end(&mut contents).await?;
+                directory.write(hash, path, contents.into()).await?;
+            }
+        }
+        downloaded.size += file_size;
     }
+    if unreceived.next().is_some() {
+        return Err(OxenError::internal_error(
+            "A batch download ended before all its files",
+        ));
+    }
+    if let BatchWriter::Directory(directory) = writer {
+        directory.publish().await?;
+    }
+    Ok(downloaded)
 }
 
 /// Multipart batch upload with retry
@@ -577,7 +656,9 @@ mod tests {
     use crate::test;
     use crate::util::hasher::u128_hash_file_contents;
 
-    use super::{PartSent, send_part};
+    use std::path::PathBuf;
+
+    use super::{BatchDestination, PartSent, download_batch, send_part};
 
     #[tokio::test]
     async fn test_send_part_waits_out_a_429_and_reports_a_gone_upload() -> Result<(), OxenError> {
@@ -646,8 +727,8 @@ mod tests {
 
     #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
     #[tokio::test]
-    async fn test_upload_in_parts() -> Result<(), OxenError> {
-        test::run_empty_remote_repo_test(|_local_repo, remote_repo| async move {
+    async fn test_upload_in_parts_then_batch_download() -> Result<(), OxenError> {
+        test::run_empty_remote_repo_test(|local_repo, remote_repo| async move {
             let path = test::test_30k_parquet();
             let hash = MerkleHash::new(u128_hash_file_contents(&path)?);
             api::client::versions::parallel_large_file_upload(
@@ -664,6 +745,51 @@ mod tests {
                 version.map(|version| version.size),
                 Some(path.metadata()?.len()),
                 "the server stores the whole file"
+            );
+
+            // The file the server lacks comes first, so the batch has to carry on past it.
+            let missing = MerkleHash::new(u128::MAX);
+            let batch = vec![
+                (missing.to_string(), PathBuf::from("data/missing.parquet")),
+                (hash.to_string(), PathBuf::from("data/whole.parquet")),
+            ];
+            let whole_len = path.metadata()?.len();
+            let destination = BatchDestination::VersionStore(local_repo.version_store());
+            let downloaded = download_batch(&remote_repo, &batch, &destination).await?;
+            assert_eq!(
+                downloaded.missing,
+                batch[..1],
+                "the missing file alone is returned"
+            );
+            assert_eq!(
+                downloaded.size, whole_len,
+                "the file after the missing one is counted"
+            );
+            assert!(
+                local_repo
+                    .version_store()
+                    .version_exists(&hash.to_string())
+                    .await?,
+                "the file after the missing one is stored"
+            );
+
+            let dst = local_repo.path.join("download");
+            let downloaded =
+                download_batch(&remote_repo, &batch, &BatchDestination::Directory(&dst)).await?;
+            assert_eq!(
+                downloaded.missing,
+                batch[..1],
+                "the missing file alone is returned"
+            );
+            let mut written = vec![];
+            for file in std::fs::read_dir(dst.join("data"))? {
+                let file = file?;
+                written.push((file.file_name(), file.metadata()?.len()));
+            }
+            assert_eq!(
+                written,
+                [("whole.parquet".into(), whole_len)],
+                "the file after the missing one is written whole, and the missing one not at all"
             );
 
             Ok(remote_repo)

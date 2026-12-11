@@ -57,8 +57,9 @@ impl AtomicTempFile {
     /// Open a new temp file as a sibling of `target`. Creates `target`'s parent directory if
     /// needed. The temp lives in that parent so the eventual rename stays on one filesystem (POSIX
     /// `rename` is only atomic when src and dst share a filesystem). Scratch filename:
-    /// `<target_basename>.oxentmp.<random>`.
-    fn create(target: &Path) -> Result<Self, OxenError> {
+    /// `<target_basename>.oxentmp.<random>`. With `private_mode`, only its owner can read or write
+    /// it, and otherwise it gets the mode `File::create` gives a new file.
+    fn create(target: &Path, private_mode: bool) -> Result<Self, OxenError> {
         // Validate the target shape before any on-disk side effects, so a malformed input (e.g.
         // a trailing-slash path with no filename component) doesn't leave behind a freshly-created
         // parent directory.
@@ -75,17 +76,23 @@ impl AtomicTempFile {
         // infix as part of the prefix yields `<target>.oxentmp.<random>`. The random part is
         // short alphanumeric (~6 chars), unique per directory.
         let temp_prefix = format!("{}{}", target_name.to_string_lossy(), ATOMIC_TEMP_INFIX);
-        let tmp = tempfile::Builder::new()
-            .prefix(&temp_prefix)
-            .suffix("")
-            .tempfile_in(temp_dir)
-            .map_err(|err| {
-                // `tempfile::Builder` generates the random suffix internally, so we don't
-                // know the exact path it tried to create. Report the pattern instead, with
-                // `<random>` standing in for the unknown alphanumeric tail — directionally
-                // honest about what failed (the tempfile, not `temp_dir` itself).
-                OxenError::file_create_error(temp_dir.join(format!("{temp_prefix}<random>")), err)
-            })?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&temp_prefix).suffix("");
+        // tempfile creates its files readable by their owner alone. A published file takes
+        // `File::create`'s 0666 instead, which the umask narrows the same way.
+        #[cfg(unix)]
+        if !private_mode {
+            builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+        }
+        #[cfg(not(unix))]
+        let _ = private_mode;
+        let tmp = builder.tempfile_in(temp_dir).map_err(|err| {
+            // `tempfile::Builder` generates the random suffix internally, so we don't
+            // know the exact path it tried to create. Report the pattern instead, with
+            // `<random>` standing in for the unknown alphanumeric tail — directionally
+            // honest about what failed (the tempfile, not `temp_dir` itself).
+            OxenError::file_create_error(temp_dir.join(format!("{temp_prefix}<random>")), err)
+        })?;
 
         Ok(Self {
             tmp,
@@ -223,6 +230,10 @@ fn create_parent_dir(target: &Path) -> Result<Option<&Path>, OxenError> {
 /// - `with_mtime(t)`: the terminal method stamps the published file with `t` atomically with the
 ///   bytes, so a crash leaves either the prior contents or the new (correctly-stamped) contents
 ///   at `target`, never a wrong-mtime file.
+/// - `with_private_mode()`: on Unix, the published file can be read and written by its owner
+///   alone (0600), for a file holding credentials. Without it, the file gets the mode
+///   `File::create` gives a new one (0666 narrowed by the umask, so usually 0644). `move_from`
+///   publishes the file it is given with that file's own mode either way.
 ///
 /// Sync on purpose where possible: per `docs/async_policy.md`, most leaf filesystem utilities use
 /// `std::fs` and run inside a `tasks::spawn_blocking` provided by the calling operation.
@@ -234,6 +245,7 @@ pub struct AtomicFile {
     target: PathBuf,
     expected_hash: Option<MerkleHash>,
     mtime: Option<SystemTime>,
+    private_mode: bool,
 }
 
 impl AtomicFile {
@@ -244,6 +256,7 @@ impl AtomicFile {
             target: target.as_ref().to_path_buf(),
             expected_hash: None,
             mtime: None,
+            private_mode: false,
         }
     }
 
@@ -259,27 +272,40 @@ impl AtomicFile {
         self
     }
 
+    /// On Unix, publish a file only its owner can read or write (0600), for one holding
+    /// credentials.
+    pub fn with_private_mode(mut self) -> Self {
+        self.private_mode = true;
+        self
+    }
+
     /// Publish in-memory `contents` to the target path. Use for small payloads (HEAD, TOML
     /// config, refs files). For streaming sources use [`stream`][Self::stream] /
     /// [`stream_async`][Self::stream_async]; for a file source use [`copy_from`][Self::copy_from].
     pub fn write(self, contents: &[u8]) -> Result<(), OxenError> {
-        // Verify-before-publish: hash in-memory bytes before any filesystem side effect.
+        self.fill_from_bytes(contents)?.commit()
+    }
+
+    /// Write in-memory `contents` to a new temp file beside the target, hash-checked before any
+    /// filesystem side effect and stamped as this publish's options ask, ready to rename into
+    /// place.
+    fn fill_from_bytes(&self, contents: &[u8]) -> Result<AtomicTempFile, OxenError> {
         if let Some(expected) = self.expected_hash {
             let actual = MerkleHash::new(xxh3_128(contents));
             if actual != expected {
                 return Err(OxenError::HashMismatch {
-                    path: self.target,
+                    path: self.target.clone(),
                     expected,
                     actual,
                 });
             }
         }
-        let mut tmp = AtomicTempFile::create(&self.target)?;
+        let mut tmp = AtomicTempFile::create(&self.target, self.private_mode)?;
         tmp.as_writer().write_all(contents)?;
         if let Some(mtime) = self.mtime {
             tmp.set_mtime(mtime)?;
         }
-        tmp.commit()
+        Ok(tmp)
     }
 
     /// Hash-check when a digest was set, stamp the mtime, and rename the scratch over the target.
@@ -331,7 +357,7 @@ impl AtomicFile {
     where
         F: FnOnce(&mut dyn Write) -> Result<(), OxenError>,
     {
-        let mut tmp = AtomicTempFile::create(&self.target)?;
+        let mut tmp = AtomicTempFile::create(&self.target, self.private_mode)?;
         let actual_hash = {
             let mut buf_writer =
                 std::io::BufWriter::with_capacity(constants::STREAMING_BUF_SIZE, tmp.as_writer());
@@ -384,7 +410,7 @@ impl AtomicFile {
     where
         R: std::io::Read + ?Sized,
     {
-        let mut tmp = AtomicTempFile::create(&self.target)?;
+        let mut tmp = AtomicTempFile::create(&self.target, self.private_mode)?;
         let actual_hash = {
             let mut buf_writer = std::io::BufWriter::with_capacity(buf_size, tmp.as_writer());
             let actual = if self.expected_hash.is_some() {
@@ -410,7 +436,7 @@ impl AtomicFile {
     /// are hash-verified — when a hash was set via [`with_hash`][Self::with_hash] — and atomically
     /// renamed into place; on any error the scratch file drops without touching the target.
     pub fn stream_from_paths(self, paths: &[PathBuf]) -> Result<(), OxenError> {
-        let mut tmp = AtomicTempFile::create(&self.target)?;
+        let mut tmp = AtomicTempFile::create(&self.target, self.private_mode)?;
         // Reuse one large buffer across every chunk and write each block straight to the temp
         // file. At most one chunk descriptor and one buffer are live at a time, and both reads and
         // writes move in ~10 MB blocks rather than the 8 KB `std::io::copy` default.
@@ -464,6 +490,7 @@ impl AtomicFile {
             target,
             expected_hash,
             mtime,
+            private_mode,
         } = self;
         let mut reader = tokio::io::BufReader::with_capacity(constants::STREAMING_BUF_SIZE, reader);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamMsg>(2);
@@ -480,7 +507,7 @@ impl AtomicFile {
         // When `mtime` is `Some`, stamp the target file with the correct mtime after writing and
         // before committing.
         let writer = tasks::spawn_blocking(move || -> Result<(), OxenError> {
-            let mut tmp = AtomicTempFile::create(&target)?;
+            let mut tmp = AtomicTempFile::create(&target, private_mode)?;
             let mut hasher = expected_hash.map(|_| Xxh3::new());
             let mut saw_eof = false;
             while let Some(msg) = rx.blocking_recv() {
@@ -590,7 +617,7 @@ impl AtomicFile {
     /// Open a scratch file of `len` bytes for writes at arbitrary offsets, published to the target
     /// by [`AtomicPartsFile::commit`]. Dropping it uncommitted discards everything written.
     pub(crate) fn open_for_parts(self, len: u64) -> Result<AtomicPartsFile, OxenError> {
-        let tmp = AtomicTempFile::create(&self.target)?;
+        let tmp = AtomicTempFile::create(&self.target, self.private_mode)?;
         tmp.tmp.as_file().set_len(len)?;
         Ok(AtomicPartsFile { file: self, tmp })
     }
@@ -636,7 +663,19 @@ impl AtomicFileBatch {
     /// [`with_hash`][AtomicFile::with_hash] and [`with_mtime`][AtomicFile::with_mtime], to publish
     /// with the rest of the batch. Safe to call from many threads at once.
     pub(crate) fn copy_from(&self, file: AtomicFile, src: &Path) -> Result<(), OxenError> {
-        let tmp = file.fill_from_file(src)?;
+        self.add(file.fill_from_file(src)?)
+    }
+
+    /// Write `contents` to a temp file beside `file`'s target, honoring its
+    /// [`with_hash`][AtomicFile::with_hash] and [`with_mtime`][AtomicFile::with_mtime], to publish
+    /// with the rest of the batch. Safe to call from many threads at once.
+    pub(crate) fn write(&self, file: AtomicFile, contents: &[u8]) -> Result<(), OxenError> {
+        self.add(file.fill_from_bytes(contents)?)
+    }
+
+    /// Hand `tmp`'s bytes toward the device, and keep it to rename over its target at
+    /// [`publish`][Self::publish].
+    fn add(&self, tmp: AtomicTempFile) -> Result<(), OxenError> {
         sync_for_batch(tmp.tmp.as_file())?;
         let AtomicTempFile { tmp, target } = tmp;
         self.pending.lock().push(PendingRename {
@@ -739,6 +778,31 @@ mod tests {
 
             let contents = tokio::fs::read(&target).await?;
             assert_eq!(contents, b"hello world");
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                use std::path::Path;
+                let mode = |path: &Path| -> Result<u32, OxenError> {
+                    Ok(std::fs::metadata(path)?.permissions().mode() & 0o777)
+                };
+                let created = dir.join("created.txt");
+                std::fs::File::create(&created)?;
+                assert_eq!(
+                    mode(&target)?,
+                    mode(&created)?,
+                    "a published file gets the mode File::create gives a new one"
+                );
+                let private = dir.join("private.txt");
+                AtomicFile::new(&private)
+                    .with_private_mode()
+                    .write(b"secret")?;
+                assert_eq!(
+                    mode(&private)?,
+                    0o600,
+                    "a private file is its owner's alone"
+                );
+            }
 
             let mut temp = tempfile::NamedTempFile::new_in(&dir)?;
             temp.write_all(b"moved bytes")?;
@@ -935,7 +999,7 @@ mod tests {
             let target = dir.join("blob.bin");
             let expected = MerkleHash::new(0xdead_beef_dead_beef_dead_beef_dead_beefu128);
 
-            let mut tmp = AtomicTempFile::create(&target)?;
+            let mut tmp = AtomicTempFile::create(&target, false)?;
             std::io::Write::write_all(tmp.as_writer(), b"unverified bytes")?;
 
             let result = AtomicFile::new(&target)
@@ -1125,7 +1189,7 @@ mod tests {
         // `AtomicTempFile` directly to observe the on-disk name.
         test::run_empty_dir_test_async(|dir| async move {
             let target = dir.join("HEAD");
-            let tmp = AtomicTempFile::create(&target)?;
+            let tmp = AtomicTempFile::create(&target, false)?;
             let temp_path = tmp.tmp.path().to_path_buf();
             let temp_name = temp_path
                 .file_name()
