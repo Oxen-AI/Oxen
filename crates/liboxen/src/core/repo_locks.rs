@@ -96,6 +96,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
@@ -448,48 +449,86 @@ where
     .await?
 }
 
+/// A lock per key, whose entry stays while a holder or a waiter has its mutex.
+type KeyedLocks<K> = LazyLock<Mutex<HashMap<K, Arc<AsyncMutex<()>>>>>;
+
 /// A branch, as its repository's path and its name.
 type BranchKey = (PathBuf, String);
 
-/// The branch locks. An entry stays while a holder or a waiter has its mutex.
-static BRANCH_LOCKS: LazyLock<Mutex<HashMap<BranchKey, Arc<AsyncMutex<()>>>>> =
-    LazyLock::new(Default::default);
+/// The branch locks.
+static BRANCH_LOCKS: KeyedLocks<BranchKey> = LazyLock::new(Default::default);
 
-/// Removes a branch's entry from [`BRANCH_LOCKS`] when it drops, if no holder or waiter has the
-/// entry's mutex by then.
-struct RemoveIfUnused(BranchKey);
+/// A commit, as its repository's path and its id.
+type CommitKey = (PathBuf, String);
 
-impl Drop for RemoveIfUnused {
+/// The locks on finding or creating each commit's read-only workspace.
+static READ_ONLY_WORKSPACE_LOCKS: KeyedLocks<CommitKey> = LazyLock::new(Default::default);
+
+/// Removes a key's entry from its registry when it drops, if no holder or waiter has the entry's
+/// mutex by then.
+struct RemoveIfUnused<K: Eq + Hash + 'static> {
+    locks: &'static KeyedLocks<K>,
+    key: K,
+}
+
+impl<K: Eq + Hash + 'static> Drop for RemoveIfUnused<K> {
     fn drop(&mut self) {
-        let mut locks = BRANCH_LOCKS.lock();
+        let mut locks = self.locks.lock();
         if locks
-            .get(&self.0)
+            .get(&self.key)
             .is_some_and(|lock| Arc::strong_count(lock) == 1)
         {
-            locks.remove(&self.0);
+            locks.remove(&self.key);
         }
     }
 }
 
-/// One branch's lock, which this keeps until it drops.
-#[must_use = "the branch lock is released the moment this drops"]
-pub(crate) struct BranchGuard {
+/// One key's lock, which this keeps until it drops.
+#[must_use = "the lock is released the moment this drops"]
+pub(crate) struct KeyedGuard<K: Eq + Hash + 'static> {
     // Dropped first, so the entry is checked once the lock is released.
     _lock: OwnedMutexGuard<()>,
-    _entry: RemoveIfUnused,
+    _entry: RemoveIfUnused<K>,
+}
+
+/// One branch's lock, which this keeps until it drops.
+pub(crate) type BranchGuard = KeyedGuard<BranchKey>;
+
+/// Wait for `key`'s lock in `locks` and take it, without holding a thread while it waits.
+/// Dropping the future before it resolves leaves the lock to the next waiter.
+async fn lock_key<K: Eq + Hash + Clone + 'static>(
+    locks: &'static KeyedLocks<K>,
+    key: K,
+) -> KeyedGuard<K> {
+    // Declared before the wait, so a canceled wait releases the mutex before the entry is checked.
+    let entry = RemoveIfUnused {
+        locks,
+        key: key.clone(),
+    };
+    let lock = Arc::clone(locks.lock().entry(key).or_default());
+    KeyedGuard {
+        _lock: lock.lock_owned().await,
+        _entry: entry,
+    }
 }
 
 /// Wait for `branch`'s lock in `repo` and take it, without holding a thread while it waits.
 /// Dropping the future before it resolves leaves the lock to the next waiter.
 pub(crate) async fn lock_branch(repo: &LocalRepository, branch: &str) -> BranchGuard {
-    let key = (repo.path.clone(), branch.to_string());
-    // Declared before the wait, so a canceled wait releases the mutex before the entry is checked.
-    let entry = RemoveIfUnused(key.clone());
-    let lock = Arc::clone(BRANCH_LOCKS.lock().entry(key).or_default());
-    BranchGuard {
-        _lock: lock.lock_owned().await,
-        _entry: entry,
-    }
+    lock_key(&BRANCH_LOCKS, (repo.path.clone(), branch.to_string())).await
+}
+
+/// Wait for the lock on finding or creating the read-only workspace of the commit `commit_id` in
+/// `repo`, and take it, so a commit gets one however many callers ask for it at once.
+pub(crate) async fn lock_read_only_workspace(
+    repo: &LocalRepository,
+    commit_id: &str,
+) -> KeyedGuard<CommitKey> {
+    lock_key(
+        &READ_ONLY_WORKSPACE_LOCKS,
+        (repo.path.clone(), commit_id.to_string()),
+    )
+    .await
 }
 
 /// Run `write` on a blocking thread, with `repo` and `branch`, while it has `branch`'s lock in
@@ -556,6 +595,29 @@ pub(crate) async fn wait_for_branch_lock_waiters(
     wait_until("writes should wait on the branch's lock", || {
         BRANCH_LOCKS.lock().get(&key).map_or(0, Arc::strong_count) >= 2 + waiters
     })
+    .await;
+}
+
+/// Resolve once `waiters` callers wait for the lock on the read-only workspace of the commit
+/// `commit_id` in `repo`, for tests that hold the lock. Panics when they do not within 10 seconds.
+#[cfg(test)]
+pub(crate) async fn wait_for_read_only_workspace_lock_waiters(
+    repo: &LocalRepository,
+    commit_id: &str,
+    waiters: usize,
+) {
+    let key = (repo.path.clone(), commit_id.to_string());
+    // The registry's handle, the holder's, and one per waiter.
+    wait_until(
+        "callers should wait on the commit's read-only workspace lock",
+        || {
+            READ_ONLY_WORKSPACE_LOCKS
+                .lock()
+                .get(&key)
+                .map_or(0, Arc::strong_count)
+                >= 2 + waiters
+        },
+    )
     .await;
 }
 
