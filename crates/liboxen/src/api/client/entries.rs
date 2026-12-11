@@ -92,10 +92,11 @@ pub async fn upload_entries(
 
     log::debug!("Uploading to {branch_name}");
 
-    // Create uniq workspace id. It is only a proposal: the response names the workspace's id.
-    let workspace_id = uuid::Uuid::new_v4().to_string();
+    // Create uniq workspace id. The server may ignore it and assign its own, so everything after
+    // this uses `workspace.id`.
+    let requested_id = uuid::Uuid::new_v4().to_string();
     let workspace =
-        api::client::workspaces::create(remote_repo, &branch_name, &workspace_id).await?;
+        api::client::workspaces::create(remote_repo, &branch_name, &requested_id).await?;
 
     api::client::workspaces::files::add(
         remote_repo,
@@ -1084,7 +1085,7 @@ mod tests {
     }
 
     /// `upload_entries` stages and commits in the workspace the server's response names, even when
-    /// its id is not the one the request proposed.
+    /// its id is not the one the request sent.
     #[tokio::test]
     async fn test_upload_entries_uses_the_workspace_id_the_server_returns() -> Result<(), OxenError>
     {
