@@ -92,15 +92,15 @@ pub async fn upload_entries(
 
     log::debug!("Uploading to {branch_name}");
 
-    // Create uniq workspace id
-    let workspace_id = uuid::Uuid::new_v4().to_string();
+    // Create uniq workspace id. The server may ignore it and assign its own, so everything after
+    // this uses `workspace.id`.
+    let requested_id = uuid::Uuid::new_v4().to_string();
     let workspace =
-        api::client::workspaces::create(remote_repo, &branch_name, &workspace_id).await?;
-    assert_eq!(workspace.id, workspace_id);
+        api::client::workspaces::create(remote_repo, &branch_name, &requested_id).await?;
 
     api::client::workspaces::files::add(
         remote_repo,
-        &workspace_id,
+        &workspace.id,
         &opts.dst.to_string_lossy(),
         file_paths,
         &None,
@@ -117,7 +117,7 @@ pub async fn upload_entries(
         email: user.email,
     };
     let commit =
-        api::client::workspaces::commit(remote_repo, &branch_name, &workspace_id, &commit).await?;
+        api::client::workspaces::commit(remote_repo, &branch_name, &workspace.id, &commit).await?;
 
     println!("Commit {} done.", commit.id);
 
@@ -911,10 +911,12 @@ pub async fn try_download_data_from_version_paths(
 #[cfg(test)]
 mod tests {
 
-    use super::{download_entry, download_small_entry, get_entry};
-    use crate::constants::DEFAULT_BRANCH_NAME;
+    use super::{download_entry, download_small_entry, get_entry, upload_entries};
+    use crate::constants::{DEFAULT_BRANCH_NAME, DEFAULT_REMOTE_NAME};
     use crate::error::OxenError;
-    use crate::model::{EntryDataType, MerkleHash};
+    use crate::model::{EntryDataType, MerkleHash, Remote, RemoteRepository};
+    use crate::opts::UploadOpts;
+    use crate::storage::StorageKind;
     use crate::{api, util};
     use crate::{repositories, test};
 
@@ -1079,6 +1081,84 @@ mod tests {
                 Ok(remote_repo)
             },
         )
+        .await
+    }
+
+    /// `upload_entries` stages and commits in the workspace the server's response names, even when
+    /// its id is not the one the request sent.
+    #[tokio::test]
+    async fn test_upload_entries_uses_the_workspace_id_the_server_returns() -> Result<(), OxenError>
+    {
+        test::run_empty_dir_test_async(|dir| async move {
+            let file = dir.join("hello.txt");
+            util::fs::write_to_path(&file, "hello")?;
+
+            let mut server = mockito::Server::new_async().await;
+            let commit = r#"{"id":"abc123","parent_ids":[],"message":"Add hello","author":"ox",
+                "email":"ox@example.com","timestamp":"2025-01-01T10:00:00Z"}"#;
+            let created = server
+                .mock("PUT", "/api/repos/ox/upload/workspaces")
+                .with_body(format!(
+                    r#"{{"status":"success","status_message":"resource_created",
+                        "workspace":{{"id":"assigned-by-server","commit":{commit}}}}}"#
+                ))
+                .create_async()
+                .await;
+            let workspace = "/api/repos/ox/upload/workspaces/assigned-by-server";
+            let success = r#"{"status":"success","status_message":"resource_found"}"#;
+            let validated = server
+                .mock("POST", format!("{workspace}/validate").as_str())
+                .with_body(success)
+                .create_async()
+                .await;
+            let staged = server
+                .mock("POST", format!("{workspace}/files/data").as_str())
+                .with_body(
+                    r#"{"status":"success","status_message":"resource_created",
+                        "paths":["data/hello.txt"]}"#,
+                )
+                .create_async()
+                .await;
+            let committed = server
+                .mock("POST", format!("{workspace}/commit/main").as_str())
+                .with_body(format!(
+                    r#"{{"status":"success","status_message":"resource_created","commit":{commit}}}"#
+                ))
+                .create_async()
+                .await;
+            let completed = server
+                .mock("POST", "/api/repos/ox/upload/commits/abc123/complete")
+                .with_body(success)
+                .create_async()
+                .await;
+
+            let remote_repo = RemoteRepository {
+                namespace: "ox".to_string(),
+                name: "upload".to_string(),
+                remote: Remote::new(
+                    DEFAULT_REMOTE_NAME,
+                    &format!("{}/ox/upload", server.url()),
+                ),
+                min_version: None,
+                is_empty: false,
+                storage_kind: StorageKind::Local,
+            };
+            let opts = UploadOpts {
+                paths: vec![file],
+                dst: "data".into(),
+                branch: None,
+                message: "Add hello".to_string(),
+                host: server.host_with_port(),
+                scheme: "http".to_string(),
+                remote: DEFAULT_REMOTE_NAME.to_string(),
+            };
+            upload_entries(&remote_repo, &opts).await?;
+
+            for mock in [created, validated, staged, committed, completed] {
+                mock.assert_async().await;
+            }
+            Ok(())
+        })
         .await
     }
 }

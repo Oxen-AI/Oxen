@@ -244,6 +244,13 @@ mod tests {
                     .expect("found by name");
                 assert_eq!(by_name.id, id);
             }
+            let found =
+                create_with_name(&remote_repo, DEFAULT_BRANCH_NAME, "unused_id", "named").await?;
+            assert_eq!(found.status, "resource_found");
+            assert_eq!(
+                found.id, "named_id",
+                "a workspace found by name comes back with its own id, not the requested one"
+            );
             assert_eq!(list(&remote_repo).await?.len(), 3);
             delete(&remote_repo, "unnamed_id").await?;
             assert!(get(&remote_repo, "unnamed_id").await?.is_none());

@@ -122,12 +122,7 @@ pub async fn get_or_create(
     {
         return Ok(HttpResponse::Ok().json(WorkspaceResponseView {
             status: StatusMessage::resource_found(),
-            workspace: WorkspaceResponse {
-                id: workspace_id,
-                name: workspace.name.clone(),
-                commit: workspace.commit,
-                created_at: workspace.created_at,
-            },
+            workspace: workspace.into(),
         }));
     }
 
