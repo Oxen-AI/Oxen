@@ -233,7 +233,8 @@ fn create_parent_dir(target: &Path) -> Result<Option<&Path>, OxenError> {
 /// - `with_private_mode()`: on Unix, the published file can be read and written by its owner
 ///   alone (0600), for a file holding credentials. Without it, the file gets the mode
 ///   `File::create` gives a new one (0666 narrowed by the umask, so usually 0644). `move_from`
-///   publishes the file it is given with that file's own mode either way.
+///   renames the file it is given with that file's own mode, and takes this mode only when it
+///   copies the file across filesystems.
 ///
 /// Sync on purpose where possible: per `docs/async_policy.md`, most leaf filesystem utilities use
 /// `std::fs` and run inside a `tasks::spawn_blocking` provided by the calling operation.
