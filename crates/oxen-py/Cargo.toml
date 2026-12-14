@@ -9,6 +9,10 @@ repository = { workspace = true }
 readme = { workspace = true }
 publish = false
 
+[package.metadata.cargo-machete]
+# Listed only for the features they turn on: see the comment on `chrono` below.
+ignored = ["chrono", "console", "mime_guess", "regex", "reqwest", "url"]
+
 [lib]
 name = "oxen_py" # The native extension module. Users still `import oxen` via the Python package wrapper.
 crate-type = ["cdylib"] # PyO3 needs this crate to be a cdylib so it can link against it.
@@ -23,6 +27,16 @@ otel = ["liboxen/otel"]
 production = ["metrics", "otel", "default"]
 
 [dependencies]
+# CI builds the workspace before maturin builds oxen-py, and maturin reuses that build's polars, AWS
+# SDK, duckdb, rocksdb, and liboxen only when it asks for the same features. So oxen-py turns on
+# features that build gets through oxen-cli and oxen-server, which oxen-py does not use itself: the
+# defaults of `chrono` and `console`, which oxen-cli turns on everywhere, and below, what
+# oxen-server turns on, which Windows CI leaves out of its workspace build. `regex` is a
+# build-dependency because a build script under oxen-server turns on its features, and bindgen,
+# which generates rocksdb's bindings, gets them too. Cargo's `resolver.feature-unification =
+# "workspace"` would make this list unnecessary once it is stable.
+chrono = { workspace = true }
+console = { workspace = true }
 liboxen = { workspace = true }
 log = { workspace = true }
 polars = { workspace = true }
@@ -35,6 +49,16 @@ tokio = { workspace = true }
 tokio-stream = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+
+[target.'cfg(not(windows))'.dependencies]
+mime_guess = { workspace = true }
+reqwest = { workspace = true, features = ["blocking"] }
+time = { workspace = true, features = ["macros"] }
+tracing = { workspace = true, features = ["log"] }
+url = { workspace = true, features = ["serde"] }
+
+[target.'cfg(not(windows))'.build-dependencies]
+regex = { workspace = true }
 
 [lints]
 workspace = true
