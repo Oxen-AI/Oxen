@@ -15,13 +15,7 @@ use crate::view::entries::{EMetadataEntry, PaginatedMetadataEntriesResponse};
 use crate::{api, constants};
 use crate::{current_function, util};
 
-use async_compression::futures::bufread::GzipDecoder;
-use async_tar::Archive;
-use flate2::Compression;
-use flate2::write::GzEncoder;
-use futures_util::{StreamExt, TryStreamExt};
-use http::Method;
-use std::io::prelude::*;
+use futures_util::StreamExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio_util::io::StreamReader;
@@ -780,131 +774,6 @@ async fn download_entry_chunk(
             let err = format!("Could not download entry status: {status}");
             Err(OxenError::basic_str(err))
         }
-    }
-}
-
-pub async fn download_data_from_version_paths(
-    remote_repo: &RemoteRepository,
-    content_ids: &[(String, PathBuf)], // tuple of content id and entry path
-    dst: &Path,
-) -> Result<u64, OxenError> {
-    let total_retries = constants::NUM_HTTP_RETRIES;
-    let mut num_retries = 0;
-    let mut last_err: Option<OxenError> = None;
-
-    while num_retries < total_retries {
-        match try_download_data_from_version_paths(remote_repo, content_ids, &dst).await {
-            Ok(val) => return Ok(val),
-            // Short-circuit on errors that won't change on retry (auth failures, 4xx responses).
-            // Without this, a doomed pull pays the full exponential backoff before surfacing the
-            // diagnostic.
-            Err(err) if err.is_fatal_for_retry() => return Err(err),
-            Err(err) => {
-                num_retries += 1;
-                // Exponentially back off
-                let sleep_time = num_retries * num_retries;
-                log::warn!("Could not download content {err:?} sleeping {sleep_time}");
-                last_err = Some(err);
-                tokio::time::sleep(std::time::Duration::from_secs(sleep_time)).await;
-            }
-        }
-    }
-
-    let last_error = last_err
-        .as_ref()
-        .map(|e| format!("{e}"))
-        .unwrap_or_else(|| "(no attempts made)".to_string());
-    let formatted_entries = content_ids
-        .iter()
-        .map(|(h, p)| format!("{} (hash: {h})", p.display()))
-        .collect::<Vec<_>>()
-        .join(", ");
-    log::error!(
-        "Bulk download exhausted {} retries for {} entries: [{}]. Last error: {}",
-        total_retries,
-        content_ids.len(),
-        formatted_entries,
-        last_error,
-    );
-    Err(OxenError::DownloadBatchExhausted {
-        num_files: content_ids.len(),
-        num_retries: total_retries,
-        entries: content_ids.to_vec(),
-        last_error,
-    })
-}
-
-pub async fn try_download_data_from_version_paths(
-    remote_repo: &RemoteRepository,
-    content_ids: &[(String, PathBuf)], // tuple of content id and entry path
-    dst: impl AsRef<Path>,
-) -> Result<u64, OxenError> {
-    let dst = dst.as_ref();
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    for (content_id, _path) in content_ids.iter() {
-        let line = format!("{content_id}\n");
-        // log::debug!("download_data_from_version_paths encoding line: {} path: {:?}", line, path);
-        encoder.write_all(line.as_bytes())?;
-    }
-    let body = encoder.finish()?;
-    log::debug!("download_data_from_version_paths body len: {}", body.len());
-    let url = api::endpoint::url_from_repo(remote_repo, "/versions")?;
-    let client = client::new_for_url(&url)?;
-    let query_method = Method::from_bytes(b"QUERY").unwrap();
-    if let Ok(res) = client.request(query_method, &url).body(body).send().await {
-        let res = client::handle_non_json_response(&url, res).await?;
-
-        let reader = res
-            .bytes_stream()
-            .map_err(futures::io::Error::other)
-            .into_async_read();
-        let decoder = GzipDecoder::new(futures::io::BufReader::new(reader));
-        let archive = Archive::new(decoder);
-
-        let mut size: u64 = 0;
-        let mut idx = 0;
-        // Iterate over archive entries and unpack them to their entry paths
-        let mut entries = archive.entries()?;
-        while let Some(file) = entries.next().await {
-            let entry_path = &content_ids[idx].1;
-            let full_path = dst.join(entry_path);
-
-            let mut file = match file {
-                Ok(file) => file,
-                Err(err) => {
-                    let err = format!("Could not unwrap file {entry_path:?} -> {err:?}");
-                    return Err(OxenError::basic_str(err));
-                }
-            };
-
-            log::debug!(
-                "download_data_from_version_paths Unpacking {:?} -> {entry_path:?}",
-                content_ids[idx].0
-            );
-
-            if let Some(parent) = full_path.parent() {
-                util::fs::create_dir_all(parent)?;
-            }
-            match file.unpack(&full_path).await {
-                Ok(_) => {
-                    log::debug!("Successfully unpacked {entry_path:?} into dst {dst:?}");
-                }
-                Err(err) => {
-                    let err = format!("Could not unpack file {entry_path:?} -> {err:?}");
-                    return Err(OxenError::basic_str(err));
-                }
-            }
-
-            let metadata = util::fs::metadata(&full_path)?;
-            size += metadata.len();
-            idx += 1;
-            log::debug!("Unpacked {} bytes {:?}", metadata.len(), entry_path);
-        }
-        Ok(size)
-    } else {
-        let err =
-            format!("api::entries::download_data_from_version_paths Err request failed: {url}");
-        Err(OxenError::basic_str(err))
     }
 }
 

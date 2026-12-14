@@ -103,8 +103,14 @@ mod tests {
                 large_file_data,
             )?;
 
+            // Two more directories, each a group of files of its own, for a download that finds a
+            // file missing from each
+            for dir in ["a", "b"] {
+                test::populate_dir_with_txt_files(repo.path.join("data").join(dir), dir, 3)?;
+            }
+
             repositories::add(&repo, &repo.path).await?;
-            repositories::commit(&repo, "adding text files and large file")?;
+            let commit = repositories::commit(&repo, "adding text files and large file")?;
 
             // Push it real good
             repositories::push(&repo).await?;
@@ -141,6 +147,46 @@ mod tests {
                 assert!(path.exists(), "{path:?} was downloaded");
             }
             util::fs::remove_dir_all(output_dir)?;
+
+            // A download goes on past a file the server lacks, through every group of files, and
+            // then fails listing each one it found missing
+            let server = test::server_repo(&remote_repo)?;
+            let mut deleted = Vec::new();
+            for path in ["data/a/a_1.txt", "data/b/b_2.txt"] {
+                let hash = repositories::tree::get_node_by_path(&repo, &commit, path)?
+                    .expect("the file is in the commit")
+                    .file()?
+                    .hash()
+                    .to_string();
+                server.version_store().delete_version(&hash).await?;
+                deleted.push((hash, PathBuf::from(path)));
+            }
+            let output_dir = repo.path.join("output");
+            let err = download(&remote_repo, Path::new("data"), &output_dir, &branch.name)
+                .await
+                .expect_err("a download with files missing on the server fails");
+            let OxenError::VersionFilesMissingOnServer { mut files } = err else {
+                panic!("the download fails with the files the server lacks: {err:?}");
+            };
+            files.sort();
+            deleted.sort();
+            assert_eq!(
+                files, deleted,
+                "the error lists the missing file of each directory"
+            );
+            for (dir, present) in [("a", [0, 2]), ("b", [0, 1])] {
+                for i in present {
+                    let path = output_dir
+                        .join("data")
+                        .join(dir)
+                        .join(format!("{dir}_{i}.txt"));
+                    assert_eq!(
+                        util::fs::read_from_path(&path)?,
+                        format!("{dir} {i}"),
+                        "every file the server has is downloaded, in both directories"
+                    );
+                }
+            }
 
             Ok(remote_repo)
         })

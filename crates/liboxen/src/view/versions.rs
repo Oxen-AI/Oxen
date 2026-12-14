@@ -17,6 +17,10 @@ pub struct VersionFileResponse {
     pub version: VersionFile,
 }
 
+/// The end of the name of the entry a batch download's tarball holds for a missing version file,
+/// after the file's hash.
+pub const MISSING_VERSION_FILE_SUFFIX: &str = ".missing";
+
 #[derive(Serialize, Deserialize, Debug)]
 pub struct CompletedFileUpload {
     pub hash: String,
