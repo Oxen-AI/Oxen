@@ -21,9 +21,9 @@ use super::merkle_node_store::MerkleNodeStore;
 
 /// One database in the env holds every node's blobs.
 const NODES_DB_NAME: &str = "nodes";
-/// Sparse upper bound on the env's mapped size — LMDB reserves this much address space but only
-/// occupies what is written, so it is sized generously to avoid `MDB_MAP_FULL` on large repos.
-const MERKLE_NODE_MAP_SIZE: ByteSize = ByteSize::gib(16);
+/// Upper bound on the env's size, 32 GiB. LMDB reserves this much address space but only occupies
+/// what is written, and a write past it fails with `MDB_MAP_FULL`, so it is sized for large repos.
+const MERKLE_NODE_MAP_SIZE: ByteSize = ByteSize::gib(32);
 
 /// Tag byte selecting a node's `node` blob within its composite key.
 const NODE_TAG: u8 = 0;
