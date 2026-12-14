@@ -175,14 +175,19 @@ pub async fn list_entry_versions(
     page_opts: &PaginateOpts,
 ) -> Result<PaginatedEntryVersions, OxenError> {
     let path_str = path.to_string_lossy();
-    let uri = format!(
-        "/branches/{branch_name}/versions/{path_str}?page={}&page_size={}",
-        page_opts.page_num, page_opts.page_size
-    );
+    let uri = format!("/file_versions/{path_str}");
     let url = api::endpoint::url_from_repo(repository, &uri)?;
-    log::debug!("Listing entry versions for branch: {url}");
+    tracing::debug!(oxen.branch_name = %branch_name, url.full = %url, "Listing entry versions");
     let client = client::new_for_url(&url)?;
-    let res = client.get(&url).send().await?;
+    let res = client
+        .get(&url)
+        .query(&[("branch", branch_name)])
+        .query(&[
+            ("page", page_opts.page_num),
+            ("page_size", page_opts.page_size),
+        ])
+        .send()
+        .await?;
     let body = client::parse_json_body(&url, res).await?;
     let response: PaginatedEntryVersionsResponse = serde_json::from_str(&body)?;
     Ok(response.versions)
@@ -207,8 +212,10 @@ mod tests {
     #[tokio::test]
     async fn test_remote_branches() -> Result<(), OxenError> {
         test::run_empty_remote_repo_test(|mut local_repo, remote_repo| async move {
-            let new_file = local_repo.path.join("new_file.csv");
-            util::fs::write(&new_file, "a,b\n1,2\n")?;
+            // A path holding a `versions` directory, the route's own suffix
+            let versioned_path = Path::new("data").join("versions").join("new_file.csv");
+            let new_file = local_repo.path.join(&versioned_path);
+            util::fs::write_to_path(&new_file, "a,b\n1,2\n")?;
             // A data frame stored as a JSON array, which only its content shows to be tabular
             util::fs::write(local_repo.path.join("labels.json"), r#"[{"a": 1}]"#)?;
             repositories::add(&local_repo, &local_repo.path).await?;
@@ -220,14 +227,21 @@ mod tests {
             test::attach_remote_repo(&mut local_repo, &remote_repo)?;
             repositories::push(&local_repo).await?;
 
+            // A branch whose name holds `versions/`, as the path does
+            let versioned_branch = "release/versions/v2";
+            create_from_branch(&remote_repo, versioned_branch, DEFAULT_BRANCH_NAME).await?;
             let result = list_entry_versions(
                 &remote_repo,
-                DEFAULT_BRANCH_NAME,
-                Path::new("new_file.csv"),
+                versioned_branch,
+                &versioned_path,
                 &PaginateOpts::default(),
             )
             .await?;
-            assert_eq!(result.versions.len(), 2);
+            assert_eq!(
+                result.versions.len(),
+                2,
+                "both versions of {versioned_path:?} on {versioned_branch}"
+            );
             assert_eq!(
                 result.versions[0].commit.id, commit_2.id,
                 "the newest version comes first"
@@ -268,9 +282,10 @@ mod tests {
                 .into_iter()
                 .map(|branch| branch.name)
                 .collect();
-            assert_eq!(names.len(), 4, "{names:?}");
+            assert_eq!(names.len(), 5, "{names:?}");
             for name in [
                 DEFAULT_BRANCH_NAME,
+                versioned_branch,
                 "my-branch",
                 "old-branch",
                 "from-old-branch",
@@ -305,7 +320,7 @@ mod tests {
 
             assert_eq!(
                 list(&remote_repo).await?.len(),
-                3,
+                4,
                 "the deleted branches are gone from the list"
             );
 

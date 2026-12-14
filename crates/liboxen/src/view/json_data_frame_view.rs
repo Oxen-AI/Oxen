@@ -84,7 +84,7 @@ pub struct BatchUpdateResponse {
     pub error: Option<String>,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, ToSchema)]
 pub struct JsonDataFrameColumnResponse {
     #[serde(flatten)]
     pub status: StatusMessage,

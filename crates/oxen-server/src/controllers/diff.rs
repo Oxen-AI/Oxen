@@ -30,6 +30,8 @@ use liboxen::view::{
     JsonDataFrameViews, Pagination, StatusMessage,
 };
 use liboxen::{constants, repositories, util};
+use serde::Deserialize;
+use utoipa::IntoParams;
 
 use crate::helpers::get_repo_async;
 use crate::params::{
@@ -40,7 +42,7 @@ use crate::params::{
 /// List commits between two revisions
 #[utoipa::path(
     get,
-    path = "/api/repos/{namespace}/{repo_name}/compare/{base_head}/commits",
+    path = "/api/repos/{namespace}/{repo_name}/compare/commits/{base_head}",
     description = "List commits between a 'base' and 'head' commit. Two dots list what head added; three dots list the commits on either side but not both, each tagged with the side it came from.",
     tags = ["Compare", "Commits"], // confusing that this endpoint isn't in the 'commits' namespace. People will look there, so listing it there as well.
     params(
@@ -126,7 +128,7 @@ pub async fn commits(
 /// List file and directory entries changed between base and head
 #[utoipa::path(
     get,
-    path = "/api/repos/{namespace}/{repo_name}/compare/{base_head}/entries",
+    path = "/api/repos/{namespace}/{repo_name}/compare/entries/{base_head}",
     tag = "Compare",
     description = "List paginated entries (files and directories) that changed between two revisions with change counts.",
     params(
@@ -144,74 +146,16 @@ pub async fn commits(
 // TODO: Depreciate
 pub async fn entries(
     req: HttpRequest,
-    query: web::Query<PageNumQuery>,
+    page: web::Query<PageNumQuery>,
 ) -> actix_web::Result<HttpResponse, OxenHttpError> {
-    let app_data = app_data(&req)?;
-    let namespace = path_param(&req, "namespace")?;
-    let name = path_param(&req, "repo_name")?;
-    let base_head = path_param(&req, "base_head")?;
-
-    // Get the repository or return error
-    let repository = get_repo_async(app_data, namespace, name).await?;
-
-    // Page size and number
-    let page = query.page.unwrap_or(constants::DEFAULT_PAGE_NUM);
-    let page_size = query.page_size.unwrap_or(constants::DEFAULT_PAGE_SIZE);
-
-    // Parse the base and head from the base..head or base...head string
-    let (base, head, three_dot) = parse_base_head(base_head)?;
-    let (base_commit, head_commit) = resolve_base_head(&repository, &base, &head).await?;
-
-    let base_commit = resolve_diff_base(&repository, base_commit, &head_commit, three_dot).await?;
-
-    let entries_diff = repositories::diffs::list_diff_entries(
-        &repository,
-        &base_commit,
-        &head_commit,
-        PathBuf::from(""),
-        PathBuf::from(""),
-        page,
-        page_size,
-    )
-    .await?;
-
-    let entries = entries_diff.entries;
-    let pagination = entries_diff.pagination;
-
-    let summary = GenericDiffSummary::DirDiffSummary(DirDiffSummary {
-        dir: DirDiffSummaryImpl {
-            file_counts: entries_diff.counts.clone(),
-        },
-    });
-
-    let self_entry = get_dir_diff_entry_with_summary(
-        &repository,
-        PathBuf::from(""),
-        &base_commit,
-        &head_commit,
-        summary,
-    )
-    .await?;
-
-    let compare = CompareEntries {
-        base_commit,
-        head_commit,
-        counts: entries_diff.counts,
-        entries,
-        self_diff: self_entry,
-    };
-    let view = CompareEntriesResponse {
-        status: StatusMessage::resource_found(),
-        compare,
-        pagination,
-    };
-    Ok(HttpResponse::Ok().json(view))
+    let dir = PathBuf::new();
+    list_dir_entries(req, page, web::Query(DirQuery { dir })).await
 }
 
 /// Get diff tree
 #[utoipa::path(
     get,
-    path = "/api/repos/{namespace}/{repo_name}/compare/{base_head}/tree",
+    path = "/api/repos/{namespace}/{repo_name}/compare/dir_tree/{base_head}",
     tag = "Compare",
     description = "Get a tree structure of directories that have changed between two revisions.",
     params(
@@ -256,8 +200,8 @@ pub async fn dir_tree(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenH
 /// List changed files
 #[utoipa::path(
     get,
-    path = "/api/repos/{namespace}/{repo_name}/compare/{base_head}/dir/{dir}/entries",
-    description = "List the files and sub-directories within a directory that have changed within a provided commit range.",
+    path = "/api/repos/{namespace}/{repo_name}/compare/entries/{base_head}/dir/{dir}",
+    description = "List the files and sub-directories within a directory that have changed within a provided commit range. Deprecated: a directory under one named `dir` reaches the wrong revision and directory, so use `GET /api/repos/{namespace}/{repo_name}/compare/dir_entries/{base_head}?dir=<dir>`.",
     tag = "Compare",
     params(
         ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
@@ -272,29 +216,68 @@ pub async fn dir_tree(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenH
         (status = 404, description = "Repository, revision, or directory not found")
     )
 )]
+#[deprecated(
+    note = "Replaced by GET /compare/dir_entries/{base_head}?dir=<dir>, see docs/deprecations.md"
+)]
 pub async fn dir_entries(
     req: HttpRequest,
-    query: web::Query<PageNumQuery>,
+    page: web::Query<PageNumQuery>,
+) -> actix_web::Result<HttpResponse, OxenHttpError> {
+    let dir = PathBuf::from(path_param(&req, "dir")?);
+    list_dir_entries(req, page, web::Query(DirQuery { dir })).await
+}
+
+/// The directory whose changed entries are listed
+#[derive(Deserialize, Debug, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DirQuery {
+    /// The directory path to list entries for, the repository's root when absent or empty
+    #[serde(default)]
+    #[param(value_type = Option<String>, example = "data/test")]
+    dir: PathBuf,
+}
+
+/// List changed files
+#[utoipa::path(
+    get,
+    path = "/api/repos/{namespace}/{repo_name}/compare/dir_entries/{base_head}",
+    description = "List the files and sub-directories within a directory that have changed within a provided commit range.",
+    tag = "Compare",
+    params(
+        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
+        ("repo_name" = String, Path, description = "Name of the repository", example = "satellite-images"),
+        ("base_head" = String, Path, description = "The base and head revisions separated by '..', or '...' to diff from the merge base", example = "main...feature/add-labels"),
+        DirQuery,
+        PageNumQuery
+    ),
+    responses(
+        (status = 200, description = "Entries found successfully", body = CompareEntriesResponse),
+        (status = 404, description = "Repository, revision, or directory not found")
+    )
+)]
+pub async fn list_dir_entries(
+    req: HttpRequest,
+    page: web::Query<PageNumQuery>,
+    dir: web::Query<DirQuery>,
 ) -> actix_web::Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
     let namespace = path_param(&req, "namespace")?;
     let name = path_param(&req, "repo_name")?;
     let base_head = path_param(&req, "base_head")?;
-    let dir = path_param(&req, "dir")?;
+    let dir = dir.into_inner().dir;
 
     // Get the repository or return error
     let repository = get_repo_async(app_data, namespace, name).await?;
 
     // Page size and number
-    let page = query.page.unwrap_or(constants::DEFAULT_PAGE_NUM);
-    let page_size = query.page_size.unwrap_or(constants::DEFAULT_PAGE_SIZE);
+    let page_num = page.page.unwrap_or(constants::DEFAULT_PAGE_NUM);
+    let page_size = page.page_size.unwrap_or(constants::DEFAULT_PAGE_SIZE);
 
     // Parse the base and head from the base..head or base...head string
     let (base, head, three_dot) = parse_base_head(base_head)?;
     let (base_commit, head_commit) = resolve_base_head(&repository, &base, &head).await?;
 
     let base_commit = resolve_diff_base(&repository, base_commit, &head_commit, three_dot).await?;
-    let dir = PathBuf::from(dir);
 
     let entries_diff = repositories::diffs::list_diff_entries(
         // let entries_diff = repositories::diffs::list_diff_entries_in_dir_top_level(
@@ -303,7 +286,7 @@ pub async fn dir_entries(
         &head_commit,
         dir.clone(),
         dir.clone(),
-        page,
+        page_num,
         page_size,
     )
     .await?;
@@ -341,14 +324,13 @@ pub async fn dir_entries(
 /// Get file diff
 #[utoipa::path(
     get,
-    path = "/api/repos/{namespace}/{repo_name}/compare/{base_head}/file/{resource}",
+    path = "/api/repos/{namespace}/{repo_name}/compare/file/{base_head}",
     tag = "Compare",
     description = "Get the detailed diff for a specific file between two revisions. A text file gets no line diff when either version is over 1 MiB or 20,000 lines.",
     params(
         ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "Name of the repository", example = "compare-datasets"),
-        ("base_head" = String, Path, description = "The base and head revisions separated by '..'", example = "main..feature/add-labels"),
-        ("resource" = String, Path, description = "Path to the file (including branch)", example = "data/test/file.txt"),
+        ("base_head" = String, Path, description = "The base and head revisions separated by '..', or '...' to diff from the merge base, then '/' and the file's path", example = "main..feature/add-labels/data/test/file.txt"),
         ("page" = Option<usize>, Query, description = "Page number for pagination (starts at 1)"),
         ("page_size" = Option<usize>, Query, description = "Page size for pagination")
     ),
@@ -637,13 +619,14 @@ pub async fn delete_df_diff(req: HttpRequest) -> Result<HttpResponse, OxenHttpEr
 /// Get Derived Data Frame
 #[utoipa::path(
     get,
-    path = "/api/repos/{namespace}/{repo_name}/compare/data_frames/{compare_id}/diff",
+    path = "/api/repos/{namespace}/{repo_name}/compare/data_frames/{compare_id}/diff/{base_head}",
     tag = "Compare",
     description = "Get the derived diff data frame rows with pagination and optional filtering.",
     params(
         ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "Name of the repository", example = "compare-datasets"),
         ("compare_id" = String, Path, description = "The unique ID of the comparison session", example = "uuid-1234"),
+        ("base_head" = String, Path, description = "The base and head revisions separated by '..'", example = "main..feature/add-labels"),
         ("page" = Option<usize>, Query, description = "Page number for pagination (starts at 1)"),
         ("page_size" = Option<usize>, Query, description = "Page size for pagination")
     ),
@@ -923,8 +906,9 @@ mod tests {
     use flate2::read::GzDecoder;
     use liboxen::repositories::branches;
     use liboxen::test::write_txt_file_to_path;
-    use liboxen::view::PathHistoryPage;
+    use liboxen::util::fs::write_to_path;
     use liboxen::view::compare::CompareEntryResponse;
+    use liboxen::view::{CompareEntriesResponse, PaginatedEntryVersionsResponse, PathHistoryPage};
     use liboxen::{error::OxenError, repositories};
     use tar::Archive;
 
@@ -957,13 +941,6 @@ mod tests {
 
         let commit = repositories::commit(&repo, "commit 1")?;
 
-        repositories::branches::create_checkout(&repo, "feature")?;
-        for file in dotted_files {
-            liboxen::test::write_txt_file_to_path(repo.path.join(file), csv2)?;
-        }
-        repositories::add(&repo, &repo.path).await?;
-        repositories::commit(&repo, "change the dotted files on feature")?;
-
         let app = init_service(
             App::new()
                 .app_data(OxenAppData::new(sync_dir.clone()))
@@ -980,6 +957,63 @@ mod tests {
                 (status, body, uri)
             }
         };
+
+        // The deprecated versions route, kept until 0.72.0
+        let (status, body, uri) = get("branches/main/versions/file1.csv").await;
+        assert_eq!(status, StatusCode::OK, "{uri} answered {body}");
+        let versions: PaginatedEntryVersionsResponse = serde_json::from_str(&body)?;
+        assert_eq!(
+            versions.versions.versions.len(),
+            1,
+            "file1.csv has one version"
+        );
+
+        // A directory under `dir` lists the changes below it, and the repository's root does with
+        // no `dir`, for a branch whose own name holds `/dir/`.
+        let dir_branch = "release/dir/v2";
+        branches::create_checkout(&repo, dir_branch)?;
+        write_to_path(repo.path.join("data/dir/sub/file3.csv"), csv1)?;
+        repositories::add(&repo, &repo.path).await?;
+        repositories::commit(&repo, "add a nested directory")?;
+        let compare_entries = async |path: String| {
+            let (status, body, uri) = get(&path).await;
+            assert_eq!(status, StatusCode::OK, "{uri} answered {body}");
+            let compare: CompareEntriesResponse =
+                serde_json::from_str(&body).expect("the compare entries response parses");
+            compare
+                .compare
+                .entries
+                .into_iter()
+                .map(|entry| entry.filename)
+                .collect::<Vec<String>>()
+        };
+        let range = format!("main..{dir_branch}");
+        assert_eq!(
+            compare_entries(format!("compare/dir_entries/{range}?dir=data%2Fdir%2Fsub")).await,
+            ["data/dir/sub/file3.csv"]
+        );
+        for path in [
+            format!("compare/dir_entries/{range}"),
+            format!("compare/dir_entries/{range}?dir="),
+        ] {
+            assert_eq!(
+                compare_entries(path).await,
+                ["data", "data/dir", "data/dir/sub", "data/dir/sub/file3.csv"]
+            );
+        }
+        // The deprecated route, kept until 0.72.0
+        assert_eq!(
+            compare_entries(format!("compare/entries/{range}/dir/data")).await,
+            ["data/dir", "data/dir/sub", "data/dir/sub/file3.csv"]
+        );
+        repositories::checkout(&repo, "main").await?;
+
+        repositories::branches::create_checkout(&repo, "feature")?;
+        for file in dotted_files {
+            liboxen::test::write_txt_file_to_path(repo.path.join(file), csv2)?;
+        }
+        repositories::add(&repo, &repo.path).await?;
+        repositories::commit(&repo, "change the dotted files on feature")?;
 
         // A file compare takes the longest revision in head, and the path after it is the file.
         let (status, _, uri) = get("compare/file/main..main/file1.csv").await;

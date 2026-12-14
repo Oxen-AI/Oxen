@@ -159,6 +159,8 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         // Workspace Data Frames
         crate::controllers::workspaces::data_frames::put_schema_metadata,
         crate::controllers::workspaces::data_frames::columns::add_column_metadata,
+        crate::controllers::workspaces::data_frames::columns::update_column,
+        crate::controllers::workspaces::data_frames::columns::delete_column,
         // Branches
         crate::controllers::branches::index,
         crate::controllers::branches::show,
@@ -166,6 +168,7 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::branches::delete,
         crate::controllers::branches::update,
         crate::controllers::branches::list_entry_versions,
+        crate::controllers::branches::list_file_versions,
         // Commits
         crate::controllers::commits::history,
         crate::controllers::commits::list_missing,
@@ -186,6 +189,7 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::diff::entries,
         crate::controllers::diff::dir_tree,
         crate::controllers::diff::dir_entries,
+        crate::controllers::diff::list_dir_entries,
         crate::controllers::diff::file,
         crate::controllers::diff::create_df_diff,
         crate::controllers::diff::update_df_diff,
