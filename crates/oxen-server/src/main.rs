@@ -189,7 +189,6 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::diff::file,
         crate::controllers::diff::create_df_diff,
         crate::controllers::diff::update_df_diff,
-        crate::controllers::diff::get_df_diff,
         crate::controllers::diff::delete_df_diff,
         crate::controllers::diff::get_derived_df,
         // Files (Repository)
