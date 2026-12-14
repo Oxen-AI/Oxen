@@ -203,7 +203,7 @@ pub async fn update(req: HttpRequest, body: String) -> Result<HttpResponse, Oxen
         ColumnQuery,
     ),
     request_body(
-        content = String,
+        content = Object,
         description = "The column's new name (`new_name`, or `name`), its new data type (`new_data_type`, or `dtype`), and the metadata to store on it, each optional.",
         example = json!({
             "new_name": "category",
@@ -316,7 +316,7 @@ pub async fn update_column(
         ("path" = String, Path, description = "Path to the data frame within the repository", example = "annotations/train.csv"),
     ),
     request_body(
-        content = String,
+        content = Object,
         description = "The column to annotate and the metadata to store on it. `_oxen.render.func` controls how oxen renders the column's values.",
         example = json!({
             "column_name": "file",

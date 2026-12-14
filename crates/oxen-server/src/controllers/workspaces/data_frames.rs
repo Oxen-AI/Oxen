@@ -249,7 +249,7 @@ pub async fn get_schema(req: HttpRequest) -> Result<HttpResponse, OxenHttpError>
         ("path" = String, Path, description = "Path to the data frame within the repository", example = "annotations/train.csv"),
     ),
     request_body(
-        content = String,
+        content = Object,
         description = "The metadata to store on the schema, under a `metadata` key. The `_oxen` key is reserved for metadata oxen itself interprets.",
         example = json!({
             "metadata": {
