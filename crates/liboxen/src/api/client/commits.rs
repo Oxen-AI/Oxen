@@ -2,20 +2,18 @@ use crate::api::client;
 use crate::constants::{DEFAULT_PAGE_NUM, DIR_HASHES_DIR, DIRS_DIR, HISTORY_DIR};
 
 use crate::error::OxenError;
-use crate::model::commit::CommitWithBranchName;
-use crate::model::entry::unsynced_commit_entry::UnsyncedCommitEntries;
 use crate::model::{Branch, Commit, CommitEntry, LocalRepository, MerkleHash, RemoteRepository};
 use crate::opts::PaginateOpts;
 use crate::util::hasher::hash_buffer;
 use crate::util::progress_bar::{ProgressBarType, oxify_bar};
 use crate::view::tree::merkle_hashes::MerkleHashes;
-use crate::{api, constants, repositories};
+use crate::{api, constants};
 use crate::{current_function, util};
 // use crate::util::ReadProgress;
 use crate::view::entries::ListCommitEntryResponse;
 use crate::view::{
-    CommitResponse, ListCommitResponse, MerkleHashesResponse, PaginatedCommits, PathHistoryPage,
-    RootCommitResponse, StatusMessage,
+    CommitResponse, MerkleHashesResponse, PaginatedCommits, PathHistoryPage, RootCommitResponse,
+    StatusMessage,
 };
 
 use std::collections::HashSet;
@@ -459,41 +457,6 @@ pub async fn post_push_complete(
     }
 }
 
-pub async fn post_commits_to_server(
-    local_repo: &LocalRepository,
-    remote_repo: &RemoteRepository,
-    commits: &Vec<UnsyncedCommitEntries>,
-    branch_name: String,
-) -> Result<(), OxenError> {
-    let mut commits_with_size: Vec<CommitWithBranchName> = Vec::new();
-    for commit_with_entries in commits {
-        let commit_history_dir = util::fs::oxen_hidden_dir(&local_repo.path)
-            .join(HISTORY_DIR)
-            .join(&commit_with_entries.commit.id);
-        let entries_size =
-            repositories::entries::compute_entries_size(&commit_with_entries.entries)?;
-
-        let size = match fs_extra::dir::get_size(&commit_history_dir) {
-            Ok(size) => size + entries_size,
-            Err(err) => {
-                log::warn!("Err {err}: {commit_history_dir:?}");
-                entries_size
-            }
-        };
-
-        let commit_with_size = CommitWithBranchName::from_commit(
-            &commit_with_entries.commit,
-            size,
-            branch_name.clone(),
-        );
-
-        commits_with_size.push(commit_with_size);
-    }
-
-    bulk_create_commit_obj_on_server(remote_repo, &commits_with_size).await?;
-    Ok(())
-}
-
 pub async fn post_commits_dir_hashes_to_server(
     local_repo: &LocalRepository,
     remote_repo: &RemoteRepository,
@@ -530,31 +493,6 @@ pub async fn post_commits_dir_hashes_to_server(
 
     let client = client::new_for_remote_repo(remote_repo)?;
     post_data_to_server_with_client(&client, remote_repo, buffer, quiet_bar).await
-}
-
-pub async fn bulk_create_commit_obj_on_server(
-    remote_repo: &RemoteRepository,
-    commits: &Vec<CommitWithBranchName>,
-) -> Result<ListCommitResponse, OxenError> {
-    let url = api::endpoint::url_from_repo(remote_repo, "/commits/bulk")?;
-    log::debug!("bulk_create_commit_obj_on_server {url}\n{commits:?}");
-
-    let client = client::new_for_url(&url)?;
-    if let Ok(res) = client.post(&url).json(commits).send().await {
-        let body = client::parse_json_body(&url, res).await?;
-        log::debug!("bulk_create_commit_obj_on_server got response {body}");
-        let response: Result<ListCommitResponse, serde_json::Error> = serde_json::from_str(&body);
-        match response {
-            Ok(response) => Ok(response),
-            Err(_) => Err(OxenError::basic_str(format!(
-                "bulk_create_commit_obj_on_server Err deserializing \n\n{body}"
-            ))),
-        }
-    } else {
-        Err(OxenError::basic_str(
-            "bulk_create_commit_obj_on_server error sending data from file",
-        ))
-    }
 }
 
 async fn post_data_to_server_with_client(

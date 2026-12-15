@@ -73,7 +73,6 @@ duckdb = { workspace = true, optional = true }
 dunce = { workspace = true }
 filetime = { workspace = true }
 flate2 = { workspace = true }
-fs_extra = { workspace = true }
 futures = { workspace = true }
 futures-util = { workspace = true }
 glob = { workspace = true }
