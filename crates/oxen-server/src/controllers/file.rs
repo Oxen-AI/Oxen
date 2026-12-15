@@ -710,8 +710,8 @@ mod tests {
     use crate::controllers;
     use crate::services;
 
-    /// Send `method` to `uri` with `headers` through the GET and HEAD routes `services::file`
-    /// registers, and return the status, headers and the whole body the handler produced.
+    /// Send `method` to `uri` with `headers` through the routes `services::file` registers, and
+    /// return the status, headers and the whole body the handler produced.
     async fn call_file_route(
         sync_dir: &Path,
         method: Method,
@@ -721,14 +721,7 @@ mod tests {
         let app = actix_web::test::init_service(
             App::new()
                 .app_data(OxenAppData::new(sync_dir.to_path_buf()))
-                .route(
-                    "/oxen/{namespace}/{repo_name}/file/{resource:.*}",
-                    web::get().to(controllers::file::get),
-                )
-                .route(
-                    "/oxen/{namespace}/{repo_name}/file/{resource:.*}",
-                    web::head().to(controllers::file::get),
-                ),
+                .service(web::scope("/oxen/{namespace}/{repo_name}").service(services::file())),
         )
         .await;
         let mut req = actix_web::test::TestRequest::default()
@@ -894,6 +887,18 @@ mod tests {
                 assert_eq!(get_body, "Hello");
                 assert!(head_body.is_empty(), "HEAD streamed {head_body:?}");
             }
+        }
+
+        // A revision that names no branch or commit is not found either.
+        let uri =
+            format!("/oxen/{namespace}/{repo_name}/file/nonexistent_commit_id/data/hello.txt");
+        for method in [Method::GET, Method::HEAD] {
+            let (status, _, _) = call_file_route(&sync_dir, method.clone(), &uri, &[]).await;
+            assert_eq!(
+                status,
+                StatusCode::NOT_FOUND,
+                "{method} at an unknown revision"
+            );
         }
 
         // A file's strong ETag is its content hash, and a single byte range gets 206 with just
@@ -1206,6 +1211,13 @@ mod tests {
                     !headers.contains_key(header::ACCEPT_RANGES),
                     "{path} {attempt}"
                 );
+                assert_eq!(
+                    headers
+                        .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
+                        .map(|v| v.as_bytes()),
+                    Some(header::CONTENT_LENGTH.as_str().as_bytes()),
+                    "{path} {attempt}"
+                );
                 let body_format = image::guess_format(&body)
                     .expect("a resized image should be in a known format");
                 assert_eq!(
@@ -1216,6 +1228,13 @@ mod tests {
                     "{path} {attempt}"
                 );
                 assert_eq!(body_format.to_mime_type(), content_type, "{path} {attempt}");
+                assert_eq!(
+                    headers
+                        .get(header::CONTENT_LENGTH)
+                        .expect("a resized image should send its length"),
+                    body.len().to_string().as_str(),
+                    "{path} {attempt}"
+                );
             }
 
             let cached = version_store.get_version_derived_size(&hash, derived).await;
@@ -1238,6 +1257,20 @@ mod tests {
                 "HEAD {path} once cached"
             );
             assert!(body.is_empty(), "HEAD {path} sent {body:?}");
+        }
+
+        // A size up to 2048 is accepted, and one of zero or over 2048 is refused, on HEAD too.
+        for (query, status) in [
+            ("height=2048", StatusCode::OK),
+            ("width=0", StatusCode::BAD_REQUEST),
+            ("height=2049", StatusCode::BAD_REQUEST),
+        ] {
+            let uri = file_uri(&format!("data/pixel.png?{query}"));
+            for method in [Method::HEAD, Method::GET] {
+                let (resp_status, _, _) =
+                    call_file_route(&sync_dir, method.clone(), &uri, &[]).await;
+                assert_eq!(resp_status, status, "{method} {query}");
+            }
         }
 
         let err = ensure_no_file_ancestors_in_tree(

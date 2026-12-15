@@ -4,7 +4,6 @@ use liboxen::api::requests::{RenameRepoRequest, RepoNew, TransferNamespaceReques
 use liboxen::constants::OXEN_VERSION;
 use liboxen::error::OxenError;
 use liboxen::model::User;
-use liboxen::model::metadata::metadata_image::ImgResize;
 
 use liboxen::util;
 use liboxen::util::telemetry;
@@ -215,7 +214,6 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::metadata::file,
         // Versions
         crate::controllers::versions::metadata,
-        crate::controllers::versions::download,
         crate::controllers::versions::batch_download,
         crate::controllers::versions::batch_upload,
         crate::controllers::versions::uploads::begin,
@@ -227,7 +225,6 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
             // Misc
             StatusMessage,
             ParseResourceResponse,
-            ImgResize,
             // Namespaces Schemas
             ListNamespacesResponse,
             NamespaceResponse,
