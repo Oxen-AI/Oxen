@@ -165,7 +165,8 @@ pub(crate) fn is_queryable_data_frame_indexed_by_hash(
 /// opens the index of `path` only in a non-editable workspace whose config doesn't record its
 /// indexes, and loads each workspace whose index may hold the file, until one matches. When none
 /// matches, a failure to read a workspace that might have is returned, since that workspace may
-/// hold the index.
+/// hold the index. An index DuckDB can't read, in a workspace that keeps no record, counts as
+/// missing: every lookup of `path` reads it, so failing would block lookups at every commit.
 fn find_queryable_workspace(
     repo: &LocalRepository,
     file_hash: MerkleHash,
@@ -218,7 +219,8 @@ fn find_queryable_workspace(
 /// Whether the read-only workspace in `workspace_dir`, whose config is `config`, may hold a
 /// complete index of `path` built from the file whose hash is `file_hash`: `Some(true)` for an
 /// index that records that file as its source, `Some(false)` for one built before indexes recorded
-/// their sources, and `None` when it holds no such index. `key` is `path` as the record keys it.
+/// their sources, and `None` when it holds no such index or DuckDB can't read the one it holds.
+/// `key` is `path` as the record keys it.
 fn index_of_file(
     workspace_dir: &Path,
     config: &WorkspaceConfig,
