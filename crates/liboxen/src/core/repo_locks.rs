@@ -304,6 +304,17 @@ fn reload(workspace: &Workspace) -> Result<Workspace, OxenError> {
         .ok_or_else(|| OxenError::WorkspaceNotFound(workspace.id.clone().into()))
 }
 
+/// Fails with `WorkspaceNotEditable` for a workspace that holds a read-only index of its commit,
+/// whose indexes answer queries on the files they were built from, so nothing may stage a change in
+/// it or move it to another commit.
+fn ensure_editable(workspace: &Workspace) -> Result<(), OxenError> {
+    if workspace.is_editable {
+        Ok(())
+    } else {
+        Err(OxenError::WorkspaceNotEditable(workspace.id.clone()))
+    }
+}
+
 /// Wait for `workspace`'s lock and take it, without holding a thread while it waits, and without
 /// loading the workspace again, for a delete that must not depend on its config. Dropping the
 /// future before it resolves leaves the lock to the next waiter.
@@ -384,11 +395,20 @@ pub(crate) async fn wait_for_lock_waiter(workspace: &Workspace) {
 
 /// Wait for `workspace`'s lock and take it, holding no thread while it waits, and load the
 /// workspace as it is once it has the lock, for the edit to work on. Fails with
-/// `WorkspaceNotFound` when the workspace is gone by then. Dropping the future before it resolves
+/// `WorkspaceNotFound` when the workspace is gone by then, and with `WorkspaceNotEditable` for a
+/// workspace that holds a read-only index of its commit. Dropping the future before it resolves
 /// leaves the lock to the next waiter.
 pub async fn lock_workspace(
     workspace: &Workspace,
 ) -> Result<(WorkspaceGuard, Workspace), OxenError> {
+    let (guard, current) = lock_and_reload(workspace).await?;
+    ensure_editable(&current)?;
+    Ok((guard, current))
+}
+
+/// [`lock_workspace`] for an edit to a data frame's index alone, which also takes a workspace that
+/// holds a read-only index of its commit.
+async fn lock_and_reload(workspace: &Workspace) -> Result<(WorkspaceGuard, Workspace), OxenError> {
     let guard = take_workspace_lock(workspace).await;
     let workspace = workspace.clone();
     let current = tasks::spawn_blocking(move || reload(&workspace)).await??;
@@ -398,7 +418,8 @@ pub async fn lock_workspace(
 /// Run `edit` while it has `workspace`'s lock. The edit runs as a task of its own, so it finishes, and
 /// keeps the lock until it does, even when the caller stops waiting for it.
 /// `edit` gets the workspace as loaded once the lock is taken, and the guard to pass to the
-/// `_locked` functions it calls.
+/// `_locked` functions it calls. Fails with `WorkspaceNotEditable`, running nothing, for a
+/// workspace that holds a read-only index of its commit.
 pub(crate) async fn with_workspace_lock<T, Fut>(
     workspace: &Workspace,
     edit: impl FnOnce(Workspace, Arc<WorkspaceGuard>) -> Fut + Send + 'static,
@@ -416,6 +437,25 @@ where
     .await?
 }
 
+/// [`with_workspace_lock`] for an edit to a data frame's index alone, which also runs on a
+/// workspace that holds a read-only index of its commit.
+pub(crate) async fn with_index_lock<T, Fut>(
+    workspace: &Workspace,
+    edit: impl FnOnce(Workspace, Arc<WorkspaceGuard>) -> Fut + Send + 'static,
+) -> Result<T, OxenError>
+where
+    Fut: Future<Output = Result<T, OxenError>> + Send + 'static,
+    T: Send + 'static,
+{
+    let workspace = workspace.clone();
+    tasks::spawn(async move {
+        let (guard, workspace) = lock_and_reload(&workspace).await?;
+        let guard = Arc::new(guard);
+        edit(workspace, Arc::clone(&guard)).await
+    })
+    .await?
+}
+
 /// What one of the keyed locks guards.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum LockKey {
@@ -423,6 +463,8 @@ enum LockKey {
     Branch(PathBuf, String),
     /// A repository's first commit, as the repository's path.
     FirstCommit(PathBuf),
+    /// Finding or creating a commit's read-only workspace, as its repository's path and its id.
+    ReadOnlyWorkspace(PathBuf, String),
 }
 
 /// The keyed locks. An entry stays while a holder or a waiter has its mutex.
@@ -476,6 +518,19 @@ pub(crate) async fn lock_first_commit(repo: &LocalRepository) -> KeyedLockGuard 
     lock_key(LockKey::FirstCommit(repo.path.clone())).await
 }
 
+/// Wait for the lock on finding or creating the read-only workspace of the commit `commit_id` in
+/// `repo`, and take it, so a commit gets one however many callers ask for it at once.
+pub(crate) async fn lock_read_only_workspace(
+    repo: &LocalRepository,
+    commit_id: &str,
+) -> KeyedLockGuard {
+    lock_key(LockKey::ReadOnlyWorkspace(
+        repo.path.clone(),
+        commit_id.to_string(),
+    ))
+    .await
+}
+
 /// `repo`'s first-commit lock while `repo` has no commit, or `None` once it has one. The caller
 /// makes the first commit while it holds the guard. The check waits for the lock even when `repo`
 /// has a commit, since a first upload publishes its commit before it creates the branch it
@@ -518,6 +573,21 @@ pub(crate) async fn with_workspace_lock_blocking<T>(
 where
     T: Send + 'static,
 {
+    with_index_lock_blocking(workspace, move |workspace, guard| {
+        ensure_editable(workspace)?;
+        edit(workspace, guard)
+    })
+    .await
+}
+
+/// [`with_index_lock`] for an edit that blocks, as [`with_workspace_lock_blocking`] runs one.
+pub(crate) async fn with_index_lock_blocking<T>(
+    workspace: &Workspace,
+    edit: impl FnOnce(&Workspace, &Arc<WorkspaceGuard>) -> Result<T, OxenError> + Send + 'static,
+) -> Result<T, OxenError>
+where
+    T: Send + 'static,
+{
     let workspace = workspace.clone();
     tasks::spawn(async move {
         let guard = Arc::new(take_workspace_lock(&workspace).await);
@@ -539,6 +609,23 @@ pub(crate) async fn wait_for_branch_lock_waiters(
     wait_until("writes should wait on the branch's lock", || {
         KEYED_LOCKS.lock().get(&key).map_or(0, Arc::strong_count) >= 2 + waiters
     })
+    .await;
+}
+
+/// Resolve once `waiters` callers wait for the lock on the read-only workspace of the commit
+/// `commit_id` in `repo`, for tests that hold the lock. Panics when they do not within 10 seconds.
+#[cfg(test)]
+pub(crate) async fn wait_for_read_only_workspace_lock_waiters(
+    repo: &LocalRepository,
+    commit_id: &str,
+    waiters: usize,
+) {
+    let key = LockKey::ReadOnlyWorkspace(repo.path.clone(), commit_id.to_string());
+    // The registry's handle, the holder's, and one per waiter.
+    wait_until(
+        "callers should wait on the commit's read-only workspace lock",
+        || KEYED_LOCKS.lock().get(&key).map_or(0, Arc::strong_count) >= 2 + waiters,
+    )
     .await;
 }
 

@@ -144,7 +144,7 @@ pub async fn index(
 
     let path = path.to_path_buf();
     let column = column.to_string();
-    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, guard| {
+    repo_locks::with_index_lock_blocking(workspace, move |workspace, guard| {
         let vector_length = get_embedding_length(workspace, &path, &column)?;
         if !use_background_thread {
             return Ok(perform_indexing(workspace, &path, &column, vector_length)?);

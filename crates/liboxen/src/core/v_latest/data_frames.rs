@@ -1,10 +1,12 @@
-use crate::core::db::data_frames::df_db::with_hardened_query_conn;
+use crate::constants::TABLE_NAME;
+use crate::core::db::data_frames::df_db::{self, with_hardened_query_conn};
 use crate::core::df::{sql, tabular};
+use crate::core::v_latest::workspaces::data_frames::get_queryable_data_frame_workspace_by_hash;
 use crate::error::OxenError;
 use crate::model::ParsedResource;
 use crate::model::data_frame::{DataFrameSchemaSize, DataFrameSlice, DataFrameSliceSchemas};
 use crate::model::metadata::generic_metadata::GenericMetadata;
-use crate::model::{Commit, DataFrameSize, EntryDataType, LocalRepository, Schema};
+use crate::model::{DataFrameSize, EntryDataType, LocalRepository, MerkleHash, Schema};
 use crate::opts::DFOpts;
 use crate::repositories;
 use crate::tasks;
@@ -20,17 +22,15 @@ pub async fn get_slice(
     path: &Path,
     opts: &DFOpts,
 ) -> Result<DataFrameSlice, OxenError> {
-    let commit = match &resource.workspace {
-        Some(ws) => ws.commit.clone(),
-        None => resource
-            .commit
-            .clone()
-            .ok_or_else(|| OxenError::basic_str("Commit not found"))?,
-    };
-
     let file_node = match &resource.workspace {
         Some(workspace) => repositories::workspaces::files::get_file(workspace, path).await?,
-        None => repositories::tree::get_file_by_path_async(repo, &commit, path).await?,
+        None => {
+            let commit = resource
+                .commit
+                .as_ref()
+                .ok_or_else(|| OxenError::basic_str("Commit not found"))?;
+            repositories::tree::get_file_by_path_async(repo, commit, path).await?
+        }
     }
     .ok_or_else(|| OxenError::path_does_not_exist(path))?;
 
@@ -65,17 +65,12 @@ pub async fn get_slice(
         height: metadata.height,
     };
 
-    // A query runs on the queryable index of `commit`, which is built from the commit's file, so it
-    // runs only when the file read is the commit's, not one a workspace replaced it with.
-    if let Some(sql) = &opts.sql
-        && (resource.workspace.is_none()
-            || repositories::tree::get_file_by_path_async(repo, &commit, path)
-                .await?
-                .is_some_and(|committed| committed.hash() == file_node.hash()))
-    {
+    if let Some(sql) = &opts.sql {
+        // A query runs on a DuckDB index of the file, which DuckDB cannot build for every format.
+        df_db::duckdb_reader(file_node.extension())?;
         match handle_sql_querying(
             repo,
-            &commit,
+            *file_node.hash(),
             path,
             sql.clone(),
             opts,
@@ -85,7 +80,7 @@ pub async fn get_slice(
         .await
         {
             Ok(slice) => return Ok(slice),
-            // A frame nobody has indexed yet has no table to query, so it is paged whole.
+            // A frame with no index of this file to query is paged whole.
             Err(OxenError::QueryableWorkspaceNotFound) => {}
             Err(err) => return Err(err),
         }
@@ -139,11 +134,12 @@ pub async fn get_slice(
     })
 }
 
-/// Runs `sql` on the indexed copy of the data frame at `path`, failing with
-/// `QueryableWorkspaceNotFound` when no workspace holds one.
+/// Runs `sql` on a queryable index of the data frame at `path` built from the file whose hash is
+/// `file_hash`, failing with `QueryableWorkspaceNotFound` when no workspace holds one, including
+/// when the index found is dropped or rebuilt before the query reads it.
 async fn handle_sql_querying(
     repo: &LocalRepository,
-    commit: &Commit,
+    file_hash: MerkleHash,
     path: &Path,
     sql: String,
     opts: &DFOpts,
@@ -153,20 +149,25 @@ async fn handle_sql_querying(
     // Finding the queryable workspace opens DuckDB to check the index, and the query reads it.
     // Both are sync DB/filesystem work, so run them as one blocking unit off the worker.
     let query_repo = repo.clone();
-    let query_commit = commit.clone();
     let query_path = path.to_path_buf();
     let df = tasks::spawn_blocking(move || -> Result<_, OxenError> {
         let workspace =
-            crate::core::v_latest::workspaces::data_frames::get_queryable_data_frame_workspace(
-                &query_repo,
-                &query_path,
-                &query_commit,
-            )?;
+            get_queryable_data_frame_workspace_by_hash(&query_repo, file_hash, &query_path)?;
         let db_path = repositories::workspaces::data_frames::duckdb_path(&workspace, &query_path);
-        // No opts: `collect_with_opts` below paginates this path in polars. Passing
-        // them here would apply the page twice, in SQL and then again on the page.
-        let df = with_hardened_query_conn(&db_path, |conn| sql::query_df(conn, sql, None))?;
-        Ok(df)
+        with_hardened_query_conn(&db_path, |conn| {
+            // The index may have been dropped or rebuilt since the lookup read it, as a rebuild of
+            // a read-only workspace that an older release let stage another file does, so it is
+            // checked again under the lock the query holds.
+            if !df_db::table_is_fully_indexed(conn, TABLE_NAME)?
+                || df_db::index_sources(conn)?.is_some_and(|sources| !sources.contains(&file_hash))
+            {
+                return Ok(None);
+            }
+            // No opts: `collect_with_opts` below paginates this path in polars. Passing
+            // them here would apply the page twice, in SQL and then again on the page.
+            sql::query_df(conn, sql, None).map(Some)
+        })?
+        .ok_or(OxenError::QueryableWorkspaceNotFound)
     })
     .await??;
     log::debug!("handle_sql_querying got df {df:?}");

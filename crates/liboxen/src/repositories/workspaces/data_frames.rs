@@ -13,6 +13,9 @@ use crate::core::db::data_frames::df_db::{with_df_db_manager, with_hardened_quer
 use crate::core::db::data_frames::{DataFrameError, df_db};
 use crate::core::df::sql;
 use crate::core::repo_locks;
+use crate::core::v_latest::workspaces::data_frames::{
+    index as build_index, read_only_index_is_current,
+};
 use crate::error::OxenError;
 use crate::model::{
     Branch, Commit, EntryDataType, LocalRepository, MerkleHash, NewCommitBody, Workspace,
@@ -25,6 +28,7 @@ use duckdb::arrow::array::RecordBatch;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use uuid::Uuid;
 
 pub mod columns;
 pub mod embeddings;
@@ -95,6 +99,11 @@ fn indexed_sources(
     with_generation: bool,
 ) -> Result<(IndexedSources, Option<String>), OxenError> {
     sources_at(&duckdb_path(workspace, path), with_generation)
+}
+
+/// The [`IndexedSources`] of the index at `db_path`.
+pub(crate) fn index_sources_at(db_path: &Path) -> Result<IndexedSources, OxenError> {
+    Ok(sources_at(db_path, false)?.0)
 }
 
 /// [`indexed_sources`] of the index at `db_path`.
@@ -172,8 +181,47 @@ pub async fn index(
     path: impl AsRef<Path>,
 ) -> Result<(), OxenError> {
     let path = path.as_ref().to_path_buf();
-    repo_locks::with_workspace_lock(workspace, move |workspace, _| async move {
+    repo_locks::with_index_lock(workspace, move |workspace, _| async move {
         core::v_latest::workspaces::data_frames::index(&workspace, &path).await
+    })
+    .await
+}
+
+/// Index the data frame at `path` in `commit`'s read-only workspace, which a commit has at most one
+/// of, creating it when the commit has none, and return the workspace. A complete index of the
+/// commit's file that the workspace already holds is kept, and any other index of `path` there is
+/// rebuilt from the commit's file.
+pub async fn index_in_read_only_workspace(
+    repo: &LocalRepository,
+    commit: &Commit,
+    path: &Path,
+) -> Result<Workspace, OxenError> {
+    let workspace = {
+        // Concurrent first callers at a commit share the one read-only workspace the first creates.
+        let guard = repo_locks::lock_read_only_workspace(repo, &commit.id).await;
+        let repo = repo.clone();
+        let commit = commit.clone();
+        tasks::spawn_blocking(move || {
+            let _guard = guard;
+            match super::get_non_editable_by_commit_id(&repo, &commit.id)? {
+                Some(workspace) => Ok(workspace),
+                None => super::create(&repo, &commit, Uuid::new_v4().to_string(), false),
+            }
+        })
+        .await??
+    };
+    // A caller that found no index while another built it waits for that build's lock, then uses
+    // the index instead of building it again.
+    let path = path.to_path_buf();
+    repo_locks::with_index_lock(&workspace, move |workspace, _| async move {
+        let current = {
+            let (workspace, path) = (workspace.clone(), path.clone());
+            tasks::spawn_blocking(move || read_only_index_is_current(&workspace, &path)).await??
+        };
+        if !current {
+            build_index(&workspace, &path).await?;
+        }
+        Ok(workspace)
     })
     .await
 }
@@ -191,23 +239,55 @@ pub async fn reindex_preserving_rows(workspace: &Workspace, path: &Path) -> Resu
 
 pub async fn unindex(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
     let path = path.to_path_buf();
-    repo_locks::with_workspace_lock_blocking(workspace, move |workspace, _| {
-        Ok(drop_staged_table(workspace, &path)?)
+    repo_locks::with_index_lock_blocking(workspace, move |workspace, _| {
+        drop_staged_table(workspace, &path)
     })
     .await
 }
 
-/// Drop the DuckDB table holding `workspace`'s staged edits to `path`, for a caller that holds
-/// the workspace's lock.
-pub(crate) fn drop_staged_table(workspace: &Workspace, path: &Path) -> Result<(), DataFrameError> {
-    let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
-
+/// Drop the DuckDB table holding `workspace`'s staged edits to `path`, and a read-only workspace's
+/// record of it, for a caller that holds the workspace's lock.
+pub(crate) fn drop_staged_table(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
+    record_read_only_index(workspace, path, None)?;
+    let db_path = duckdb_path(workspace, path);
     with_df_db_manager(&db_path, |manager| {
         manager.with_conn(|conn| {
             df_db::drop_table(conn, TABLE_NAME)?;
             Ok(())
         })
-    })
+    })?;
+    Ok(())
+}
+
+/// Record in a read-only `workspace`'s config that it holds a complete index of `path` built from
+/// the file whose hash is `file_hash`, or with `None`, that it holds none, for a caller that holds
+/// the workspace's index lock. Clear the record before a table is dropped and set it once a rebuilt
+/// one commits, so the record never names a table that isn't there. Does nothing for an editable
+/// workspace, or for a read-only one whose config predates the record.
+pub(crate) fn record_read_only_index(
+    workspace: &Workspace,
+    path: &Path,
+    file_hash: Option<MerkleHash>,
+) -> Result<(), OxenError> {
+    if workspace.is_editable {
+        return Ok(());
+    }
+    let workspace_dir = workspace.dir();
+    let Some(mut config) = super::read_config(&workspace_dir)? else {
+        return Ok(());
+    };
+    let Some(indexed_files) = config.indexed_files.as_mut() else {
+        return Ok(());
+    };
+    let key = util::fs::to_unix_str(path);
+    let changed = match file_hash {
+        Some(file_hash) => indexed_files.insert(key, file_hash) != Some(file_hash),
+        None => indexed_files.remove(&key).is_some(),
+    };
+    if changed {
+        super::write_config(&workspace_dir, &config)?;
+    }
+    Ok(())
 }
 
 /// The files that differ between `workspace`'s commit and the commit `to_commit_id`, for
@@ -677,6 +757,7 @@ fn add_exclude_to_sql(sql: &str) -> Result<String, DataFrameError> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::path::Path;
     use std::slice;
     use std::sync::Arc;
@@ -691,9 +772,11 @@ mod tests {
     use crate::config::UserConfig;
     use crate::constants::{
         DEFAULT_BRANCH_NAME, DIFF_STATUS_COL, INDEX_META_TABLE, INDEX_SOURCE_TABLE, OXEN_ID_COL,
+        STAGED_DIR,
     };
     use crate::core::df::tabular::{read_version_df, write_df_arrow};
-    use crate::core::staged::get_staged_db_manager;
+    use crate::core::staged::{get_staged_db_manager, remove_from_cache_with_children};
+    use crate::core::v_latest::workspaces::data_frames::is_queryable_data_frame_indexed_by_hash;
     use crate::error::OxenError;
     use crate::model::diff::DiffResult;
     use crate::model::metadata::generic_metadata::GenericMetadata;
@@ -2058,10 +2141,13 @@ mod tests {
                 // The queryable lookup, which skips editable and unloadable workspaces.
 
                 // Nothing here is queryable, so the lookup cannot return early and has to walk past
-                // every workspace: one pinned to a commit the merkle tree doesn't hold, one whose
-                // pinned id isn't a hash at all. Both must be skipped, not raised.
+                // every workspace: two read-only ones holding an index of the frame, one pinned to
+                // a commit the merkle tree doesn't hold and one whose pinned id isn't a hash at
+                // all. Neither can be loaded, and both must be skipped, not raised.
                 let dangling = workspaces::create(&repo, &commit, "dangling-df", true)?;
                 let unparseable = workspaces::create(&repo, &commit, "unparseable-df", true)?;
+                index(&repo, &dangling, &path).await?;
+                index(&repo, &unparseable, &path).await?;
                 repoint_workspace(&dangling, &"f".repeat(32))?;
                 repoint_workspace(&unparseable, "not-a-hash")?;
 
@@ -2086,6 +2172,48 @@ mod tests {
                 let found = get_queryable_data_frame_workspace(&repo, &path, &commit)?;
                 assert_eq!(found.id, queryable.id);
 
+                // The read-only workspace records its index in its config, and the lookup goes by
+                // the record without opening the index: a record of another file finds nothing,
+                // and a config from before the record falls back to reading the index.
+                let file_hash = *tree::get_file_by_path(&repo, &commit, &path)?
+                    .expect("the frame is committed")
+                    .hash();
+                let indexed_files = |workspace: &Workspace| -> Result<_, OxenError> {
+                    Ok(workspaces::read_config(&workspace.dir())?
+                        .expect("a workspace has a config")
+                        .indexed_files)
+                };
+                let set_indexed_files =
+                    |indexed_files: Option<BTreeMap<String, MerkleHash>>| -> Result<(), OxenError> {
+                        let mut config = workspaces::read_config(&queryable.dir())?
+                            .expect("a workspace has a config");
+                        config.indexed_files = indexed_files;
+                        workspaces::write_config(&queryable.dir(), &config)
+                    };
+                let recorded = indexed_files(&queryable)?;
+                let key = util::fs::to_unix_str(&path);
+                assert_eq!(recorded, Some(BTreeMap::from([(key.clone(), file_hash)])));
+                assert_eq!(indexed_files(&editable)?, None, "an editable workspace records none");
+                set_indexed_files(Some(BTreeMap::from([(key, MerkleHash::new(0))])))?;
+                assert!(!is_queryable_data_frame_indexed(&repo, &path, &commit)?);
+                set_indexed_files(None)?;
+                assert!(is_queryable_data_frame_indexed(&repo, &path, &commit)?);
+                set_indexed_files(recorded)?;
+                assert!(is_queryable_data_frame_indexed(&repo, &path, &commit)?);
+
+                // Indexing the commit's frame again, as a caller does that found no index while
+                // another built it, keeps the index rather than building it again.
+                let (status, built) = index_status_against(&queryable, &path, file_hash)?;
+                assert_eq!(status, IndexStatus::Current);
+                assert!(built.is_some(), "a build records its generation");
+                let reused = index_in_read_only_workspace(&repo, &commit, &path).await?;
+                assert_eq!(reused.id, queryable.id);
+                assert_eq!(
+                    index_status_against(&queryable, &path, file_hash)?,
+                    (IndexStatus::Current, built),
+                    "the index is not rebuilt"
+                );
+
                 // Point a sibling workspace at a commit the merkle tree doesn't hold, so nothing
                 // can load it. The lookup still answers from the workspace holding the index.
                 repoint_workspace(&editable, &"f".repeat(32))?;
@@ -2093,6 +2221,36 @@ mod tests {
                 assert!(is_queryable_data_frame_indexed(&repo, &path, &commit)?);
                 let found = get_queryable_data_frame_workspace(&repo, &path, &commit)?;
                 assert_eq!(found.id, queryable.id);
+
+                // A staged db the workspace holding the index cannot open is an error, not a frame
+                // with no index for the caller to rebuild. A directory listing still loads, with
+                // the frame not queryable.
+                let staged_dir =
+                    util::fs::oxen_hidden_dir(&queryable.workspace_repo.path).join(STAGED_DIR);
+                let set_aside = staged_dir.with_extension("set-aside");
+                remove_from_cache_with_children(&queryable.workspace_repo.path)?;
+                if staged_dir.exists() {
+                    util::fs::rename(&staged_dir, &set_aside)?;
+                }
+                util::fs::create_dir_all(&staged_dir)?;
+                util::fs::write(staged_dir.join("CURRENT"), "MANIFEST-999999\n")?;
+                let lookup = is_queryable_data_frame_indexed(&repo, &path, &commit);
+                assert!(
+                    lookup
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("Failed to open staged db")),
+                    "an unopenable staged db, got {lookup:?}"
+                );
+                assert_eq!(
+                    entries::get_meta_entry(&repo, &commit, &path)?.is_queryable,
+                    Some(false)
+                );
+                remove_from_cache_with_children(&queryable.workspace_repo.path)?;
+                util::fs::remove_dir_all(&staged_dir)?;
+                if set_aside.exists() {
+                    util::fs::rename(&set_aside, &staged_dir)?;
+                }
+                assert!(is_queryable_data_frame_indexed(&repo, &path, &commit)?);
 
                 // A query on the indexed frame answers with its own error rather than every row.
                 let csv = committed_resource(&path, &commit);
@@ -2150,6 +2308,137 @@ mod tests {
                 };
                 assert_eq!(extension, "arrow", "the refusal names the extension");
                 assert_eq!(workspaces::list(&repo).await?.len(), workspace_count);
+
+                // The lookup goes by the file an index was built from, so a later commit that
+                // leaves the frame as it was finds the same index, and another file at the path
+                // finds none.
+                let other_file = *tree::get_file_by_path(&repo, &arrow_commit, &arrow_path)?
+                    .expect("the .arrow frame is committed")
+                    .hash();
+                assert!(is_queryable_data_frame_indexed(&repo, &path, &arrow_commit)?);
+                assert!(!is_queryable_data_frame_indexed_by_hash(&repo, other_file, &path)?);
+
+                // An index built before indexes recorded their sources holds its commit's file.
+                with_df_db_manager(&duckdb_path(&queryable, &path), |manager| {
+                    manager.with_conn(|conn| {
+                        conn.execute_batch(&format!("DROP TABLE \"{INDEX_SOURCE_TABLE}\";"))?;
+                        Ok(())
+                    })
+                })?;
+                assert!(is_queryable_data_frame_indexed(&repo, &path, &arrow_commit)?);
+                assert!(!is_queryable_data_frame_indexed_by_hash(&repo, other_file, &path)?);
+
+                // A read-only workspace stages and commits nothing, and its index is still
+                // dropped.
+                let row = || json!({"file": "images/x.jpg", "label": "cat"});
+                assert!(
+                    matches!(
+                        files::add(&queryable, repo.path.join(&arrow_path)).await,
+                        Err(OxenError::WorkspaceNotEditable(_))
+                    ),
+                    "adding a file to a read-only workspace"
+                );
+                assert!(
+                    matches!(
+                        rows::add(&queryable, &path, row()).await,
+                        Err(OxenError::WorkspaceNotEditable(_))
+                    ),
+                    "adding a row in a read-only workspace"
+                );
+                let commit_body = NewCommitBody {
+                    author: "author".to_string(),
+                    email: "email".to_string(),
+                    message: "Commit a read-only workspace".to_string(),
+                };
+                assert!(
+                    matches!(
+                        workspaces::commit(&queryable, &commit_body, DEFAULT_BRANCH_NAME).await,
+                        Err(OxenError::WorkspaceNotEditable(_))
+                    ),
+                    "committing a read-only workspace"
+                );
+                unindex(&queryable, &path).await?;
+                assert!(!is_queryable_data_frame_indexed(&repo, &path, &commit)?);
+                assert_eq!(
+                    indexed_files(&queryable)?,
+                    Some(BTreeMap::new()),
+                    "unindexing clears the record"
+                );
+
+                // A read-only workspace that stages the frame, as an older release let one do,
+                // holds rows its index does not account for, so the lookup passes over it until
+                // indexing the frame again rebuilds it from the commit's file.
+                let staged = workspaces::create(&repo, &commit, "staged-read-only-df", true)?;
+                index(&repo, &staged, &path).await?;
+                let committed_rows = count(&staged, &path)?;
+                rows::add(&staged, &path, row()).await?;
+                repoint_workspace(&staged, &commit.id)?;
+                assert!(!is_queryable_data_frame_indexed(&repo, &path, &commit)?);
+                branches::create(&repo, "frame-removed", &commit.id)?;
+                let remover = workspaces::create(&repo, &commit, "frame-remover", true)?;
+                files::rm(&remover, slice::from_ref(&path)).await?;
+                let removed =
+                    workspaces::commit(&remover, &body("Remove the frame a read-only index holds"), "frame-removed")
+                        .await?;
+                repoint_workspace(&staged, &removed.id)?;
+                assert!(matches!(
+                    index(&repo, &staged, &path).await,
+                    Err(OxenError::PathDoesNotExist(_))
+                ));
+                repoint_workspace(&staged, &commit.id)?;
+                assert!(
+                    workspaces::files::exists(&staged, &path)?,
+                    "a rebuild that fails before it replaces the table keeps the staged entry"
+                );
+                assert!(!is_queryable_data_frame_indexed(&repo, &path, &commit)?);
+
+                // A query from the working tree at the commit that workspace is pinned to indexes
+                // the frame in it again, since a second read-only workspace can't be created there,
+                // and reaches the SQL. Malformed SQL fails there without reading rows into polars,
+                // which this test's single-threaded runtime can't do.
+                let head = commits::head_commit(&repo)?;
+                repoint_workspace(&staged, &head.id)?;
+                let sql = "SELECT * FROM df WHERE".to_string();
+                let err = sql::query_df_from_repo(sql, &repo, &path, &DFOpts::empty())
+                    .await
+                    .err();
+                assert!(
+                    matches!(
+                        err,
+                        Some(OxenError::DataFrameError(DataFrameError::SqlParse(_)))
+                    ),
+                    "a query past a read-only workspace that staged the frame, got {err:?}"
+                );
+                assert!(is_queryable_data_frame_indexed(&repo, &path, &commit)?);
+                assert_eq!(count(&staged, &path)?, committed_rows, "the rebuilt index");
+                assert!(
+                    !workspaces::files::exists(&staged, &path)?,
+                    "indexing discards what the read-only workspace staged"
+                );
+
+                // Concurrent first callers at a commit no read-only workspace is pinned to share the
+                // one the first creates, rather than each creating its own.
+                write_to_path(repo.path.join("fresh.txt"), "fresh")?;
+                repositories::add(&repo, repo.path.join("fresh.txt")).await?;
+                let fresh = repositories::commit(&repo, "Add a file no workspace has seen")?;
+                let held = repo_locks::lock_read_only_workspace(&repo, &fresh.id).await;
+                let index_at_fresh = || {
+                    let (repo, fresh, path) = (repo.clone(), fresh.clone(), path.clone());
+                    tasks::spawn(
+                        async move { index_in_read_only_workspace(&repo, &fresh, &path).await },
+                    )
+                };
+                let (first, second) = (index_at_fresh(), index_at_fresh());
+                repo_locks::wait_for_read_only_workspace_lock_waiters(&repo, &fresh.id, 2).await;
+                drop(held);
+                let (first, second) = (first.await??, second.await??);
+                assert_eq!(first.id, second.id);
+                let read_only_at_fresh = workspaces::list(&repo)
+                    .await?
+                    .into_iter()
+                    .filter(|workspace| !workspace.is_editable && workspace.commit.id == fresh.id)
+                    .count();
+                assert_eq!(read_only_at_fresh, 1, "one read-only workspace per commit");
             }
 
             {

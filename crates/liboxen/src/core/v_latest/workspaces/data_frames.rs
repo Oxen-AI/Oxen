@@ -9,8 +9,11 @@ use crate::core::db::data_frames::df_db;
 use crate::core::db::data_frames::df_db::{with_db_closed, with_df_db_manager};
 use crate::core::db::data_frames::workspace_df_db::schema_without_oxen_cols;
 use crate::core::staged::get_staged_db_manager;
+use crate::core::staged::staged_db_manager::existing_staged_db_manager;
 use crate::core::v_latest::workspaces::files::{self, current_committed_file};
-use crate::repositories::workspaces::data_frames::{IndexStatus, duckdb_path_in_dir, index_status};
+use crate::repositories::workspaces::data_frames::{
+    IndexStatus, duckdb_path_in_dir, index_sources_at, index_status, record_read_only_index,
+};
 use crate::repositories::workspaces::{
     list_dirs as list_workspace_dirs, read_config as read_workspace_config,
 };
@@ -20,12 +23,14 @@ use tempfile::{NamedTempFile, TempPath};
 
 use crate::model::merkle_tree::node::{FileNode, MerkleTreeNode, StagedMerkleTreeNode};
 use crate::model::metadata::generic_metadata::GenericMetadata;
+use crate::model::workspace::WorkspaceConfig;
 use crate::model::{
     Commit, EntryDataType, LocalRepository, MerkleHash, Schema, StagedEntryStatus, Workspace,
 };
 use crate::repositories;
 use crate::util::fs::AtomicFile;
 use crate::{error::OxenError, util};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -145,80 +150,169 @@ pub fn is_queryable_data_frame_indexed(
     }
 }
 
-// Annoying that we have to pass in the path and the file node here
-pub fn is_queryable_data_frame_indexed_from_file_node(
+/// Whether a non-editable workspace holds a queryable index of `path` built from the file whose
+/// hash is `file_hash`.
+pub(crate) fn is_queryable_data_frame_indexed_by_hash(
     repo: &LocalRepository,
-    file_node: &FileNode,
+    file_hash: MerkleHash,
     path: &Path,
 ) -> Result<bool, OxenError> {
-    let dir = find_queryable_workspace_dir(repo, file_node.last_commit_id(), path)?;
-    Ok(dir.is_some())
+    Ok(find_queryable_workspace(repo, file_hash, path)?.is_some())
 }
 
-/// Directory of the non-editable workspace holding a fully-indexed queryable table for `path` at
-/// `commit_id`, or `None` when no workspace holds one. Costs one config read per workspace in the
-/// repo, and loads no workspace.
-fn find_queryable_workspace_dir(
+/// The non-editable workspace holding a fully-indexed queryable table of `path` built from the file
+/// whose hash is `file_hash`, or `None` when no workspace holds one. Reads each workspace's config,
+/// opens the index of `path` only in a non-editable workspace whose config doesn't record its
+/// indexes, and loads each workspace whose index may hold the file, until one matches. When none
+/// matches, a failure to read a workspace that might have is returned, since that workspace may
+/// hold the index. An index DuckDB can't read, in a workspace that keeps no record, counts as
+/// missing: every lookup of `path` reads it, so failing would block lookups at every commit.
+fn find_queryable_workspace(
     repo: &LocalRepository,
-    commit_id: &MerkleHash,
+    file_hash: MerkleHash,
     path: &Path,
-) -> Result<Option<PathBuf>, OxenError> {
-    log::debug!("Looking for workspace with commit id {commit_id:?}");
-
+) -> Result<Option<Workspace>, OxenError> {
+    let key = util::fs::to_unix_str(path);
+    let mut first_error = None;
     for workspace_dir in list_workspace_dirs(repo)? {
-        let Some(config) = read_workspace_config(&workspace_dir)? else {
+        let config = match read_workspace_config(&workspace_dir) {
+            Ok(Some(config)) => config,
             // A workspace dir with no config is one being created or torn down.
-            log::debug!("No workspace config in {workspace_dir:?}, skipping");
-            continue;
+            Ok(None) => continue,
+            Err(e) => {
+                first_error.get_or_insert(e);
+                continue;
+            }
         };
-        // Matching on parsed hashes, not strings: an unparseable id names no commit at all.
-        let Ok(workspace_commit_id) = config.workspace_commit_id.parse::<MerkleHash>() else {
-            log::warn!(
-                "Workspace {workspace_dir:?} is pinned to an unreadable commit id {:?}, skipping",
-                config.workspace_commit_id
-            );
-            continue;
-        };
-        if config.is_editable || workspace_commit_id != *commit_id {
+        if config.is_editable {
             continue;
         }
-
-        let db_path = duckdb_path_in_dir(&workspace_dir, path);
-        if !db_path.exists() {
+        let Some(sources_recorded) = index_of_file(&workspace_dir, &config, path, &key, file_hash)
+        else {
             continue;
-        }
-
-        // Only treat this as the queryable workspace if its DuckDB table is
-        // fully indexed (all OXEN_COLS present). A missing file, or a partial
-        // table left by an interrupted index, is treated as not indexed so the
-        // caller rebuilds rather than serving a table the read path can't bind.
-        match with_df_db_manager(&db_path, |manager| {
-            manager.with_conn(|conn| Ok(df_db::table_is_fully_indexed(conn, TABLE_NAME)?))
-        }) {
-            Ok(true) => return Ok(Some(workspace_dir)),
+        };
+        let workspace = match repositories::workspaces::get_by_dir(repo, &workspace_dir) {
+            Ok(Some(workspace)) => workspace,
+            Ok(None) => continue,
+            // A workspace that cannot be loaded, such as one pinned to a commit the repo lacks,
+            // cannot answer a query.
+            Err(e) => {
+                tracing::debug!(
+                    file.path = %workspace_dir.display(),
+                    exception.message = ?e,
+                    "Skipping a read-only workspace that cannot be loaded"
+                );
+                continue;
+            }
+        };
+        match workspace_holds_file(repo, &workspace, path, file_hash, sources_recorded) {
+            Ok(true) => return Ok(Some(workspace)),
             Ok(false) => {}
-            Err(e) => log::warn!("Failed to check index completeness for {db_path:?}: {e}"),
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
         }
     }
-
-    Ok(None)
+    first_error.map_or(Ok(None), Err)
 }
 
-pub fn get_queryable_data_frame_workspace_from_file_node(
+/// Whether the read-only workspace in `workspace_dir`, whose config is `config`, may hold a
+/// complete index of `path` built from the file whose hash is `file_hash`: `Some(true)` for an
+/// index that records that file as its source, `Some(false)` for one built before indexes recorded
+/// their sources, and `None` when it holds no such index or DuckDB can't read the one it holds.
+/// `key` is `path` as the record keys it.
+fn index_of_file(
+    workspace_dir: &Path,
+    config: &WorkspaceConfig,
+    path: &Path,
+    key: &str,
+    file_hash: MerkleHash,
+) -> Option<bool> {
+    if let Some(indexed_files) = &config.indexed_files {
+        // The workspace records each complete index it holds, so one it doesn't record is missing,
+        // partial, or being rebuilt.
+        return (indexed_files.get(key) == Some(&file_hash)).then_some(true);
+    }
+    // A missing table doesn't count, nor does a partial one left by an interrupted index, which
+    // the caller rebuilds rather than serve a table the read path can't bind.
+    let db_path = duckdb_path_in_dir(workspace_dir, path);
+    match index_sources_at(&db_path) {
+        Ok(ControlFlow::Continue(Some(sources))) => sources.contains(&file_hash).then_some(true),
+        Ok(ControlFlow::Continue(None)) => Some(false),
+        Ok(ControlFlow::Break(_)) => None,
+        Err(e) => {
+            tracing::warn!(
+                file.path = %db_path.display(),
+                exception.message = ?e,
+                "Failed to read a queryable index's sources"
+            );
+            None
+        }
+    }
+}
+
+/// Whether read-only `workspace` already holds a complete index of `path` built from the file its
+/// commit has there, for a caller that holds its index lock and would otherwise rebuild it.
+pub(crate) fn read_only_index_is_current(
+    workspace: &Workspace,
+    path: &Path,
+) -> Result<bool, OxenError> {
+    let repo = &workspace.base_repo;
+    let Some(file) = repositories::tree::get_file_by_path(repo, &workspace.commit, path)? else {
+        return Ok(false);
+    };
+    let workspace_dir = workspace.dir();
+    let Some(config) = read_workspace_config(&workspace_dir)? else {
+        return Ok(false);
+    };
+    let key = util::fs::to_unix_str(path);
+    if index_of_file(&workspace_dir, &config, path, &key, *file.hash()).is_none() {
+        return Ok(false);
+    }
+    // The index is of the commit's file, whether it records its sources or predates them.
+    workspace_holds_file(repo, workspace, path, *file.hash(), true)
+}
+
+/// Whether `workspace`'s index of `path` holds the rows of the file whose hash is `file_hash`: an
+/// index that recorded no sources is of the file its commit has there, and the workspace stages
+/// nothing at `path`, which an older release let a read-only workspace do without recording it in
+/// the index.
+fn workspace_holds_file(
     repo: &LocalRepository,
-    commit_id: &MerkleHash,
+    workspace: &Workspace,
+    path: &Path,
+    file_hash: MerkleHash,
+    sources_recorded: bool,
+) -> Result<bool, OxenError> {
+    let of_file = sources_recorded
+        || repositories::tree::get_file_by_path(repo, &workspace.commit, path)?
+            .is_some_and(|file| *file.hash() == file_hash);
+    if !of_file {
+        return Ok(false);
+    }
+    // Only a workspace whose index is of the file opens its staged db, so one holding another
+    // file's index can't fail the lookup.
+    Ok(
+        match existing_staged_db_manager(&workspace.workspace_repo)? {
+            Some(staged_db) => staged_db.read_from_staged_db(path)?.is_none(),
+            None => true,
+        },
+    )
+}
+
+/// The non-editable workspace holding a queryable index of `path` built from the file whose hash is
+/// `file_hash`, failing with `QueryableWorkspaceNotFound` when no workspace holds one.
+pub(crate) fn get_queryable_data_frame_workspace_by_hash(
+    repo: &LocalRepository,
+    file_hash: MerkleHash,
     path: &Path,
 ) -> Result<Workspace, OxenError> {
-    let Some(workspace_dir) = find_queryable_workspace_dir(repo, commit_id, path)? else {
-        return Err(OxenError::QueryableWorkspaceNotFound);
-    };
-
-    repositories::workspaces::get_by_dir(repo, &workspace_dir)?
-        .ok_or(OxenError::QueryableWorkspaceNotFound)
+    find_queryable_workspace(repo, file_hash, path)?.ok_or(OxenError::QueryableWorkspaceNotFound)
 }
 
-/// The non-editable workspace holding a queryable index of `path` at `commit`. Refuses a file type
-/// DuckDB cannot index, and fails with `QueryableWorkspaceNotFound` when no workspace holds one.
+/// The non-editable workspace holding a queryable index of the file `commit` has at `path`. Refuses
+/// a file type DuckDB cannot index, and fails with `QueryableWorkspaceNotFound` when no workspace
+/// holds one.
 pub fn get_queryable_data_frame_workspace(
     repo: &LocalRepository,
     path: impl AsRef<Path>,
@@ -234,7 +328,7 @@ pub fn get_queryable_data_frame_workspace(
         ));
     }
     df_db::duckdb_reader(file_node.extension())?;
-    get_queryable_data_frame_workspace_from_file_node(repo, &commit.id.parse()?, path)
+    get_queryable_data_frame_workspace_by_hash(repo, *file_node.hash(), path)
 }
 
 pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
@@ -243,8 +337,14 @@ pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), Oxen
         let path = path.to_path_buf();
         tasks::spawn_blocking(move || -> Result<_, OxenError> {
             let path = path.as_path();
-            let file_node = files::get_file(&workspace, path)?
-                .ok_or_else(|| OxenError::path_does_not_exist(path))?;
+            // A read-only workspace's index is of its commit's file. Whatever an older release let
+            // it stage at the path is deleted once the rebuilt table commits, below.
+            let file_node = if workspace.is_editable {
+                files::get_file(&workspace, path)?
+            } else {
+                repositories::tree::get_file_by_path(&workspace.base_repo, &workspace.commit, path)?
+            }
+            .ok_or_else(|| OxenError::path_does_not_exist(path))?;
             if *file_node.data_type() != EntryDataType::Tabular {
                 return Err(OxenError::basic_str(
                     "File format not supported, must be tabular.",
@@ -286,12 +386,16 @@ pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), Oxen
         "core::v_latest::index::workspaces::data_frames::index({path:?}) got version path: {version_path:?}"
     );
 
+    let read_only = (!workspace.is_editable).then(|| (workspace.clone(), path.to_path_buf()));
     // DuckDB indexing is blocking file IO plus a full parse, so run it off the async runtime per
     // the sync-core / async-edge policy. The DuckDB connection lives entirely inside the closure
     // (it never crosses an `.await`), and `version_file` is held on the async side until the
     // blocking work finishes, so a materialized S3 temp file outlives the read.
-    tasks::spawn_blocking(move || {
-        with_df_db_manager(&db_path, |manager| {
+    tasks::spawn_blocking(move || -> Result<(), OxenError> {
+        if let Some((workspace, path)) = &read_only {
+            record_read_only_index(workspace, path, None)?;
+        }
+        let checkpointed = with_df_db_manager(&db_path, |manager| {
             manager.with_conn(|conn| {
                 // Drop any prior table (possibly partial or stale) and commit that
                 // drop before the rebuild, so a failed rebuild leaves no table at
@@ -323,10 +427,15 @@ pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), Oxen
                         // checkpointed they are out of the WAL entirely.
                         // Best-effort: a concurrent transaction can block a
                         // checkpoint, and the next clean open checkpoints too.
-                        if let Err(e) = conn.execute_batch("CHECKPOINT") {
-                            log::warn!("index: CHECKPOINT after build failed for {db_path:?}: {e}");
+                        match conn.execute_batch("CHECKPOINT") {
+                            Ok(()) => Ok(true),
+                            Err(e) => {
+                                log::warn!(
+                                    "index: CHECKPOINT after build failed for {db_path:?}: {e}"
+                                );
+                                Ok(false)
+                            }
                         }
-                        Ok(())
                     }
                     Err(e) => {
                         let _ = conn.execute_batch("ROLLBACK");
@@ -335,7 +444,22 @@ pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), Oxen
                     }
                 }
             })
-        })
+        })?;
+        // Delete a read-only workspace's staged entry at the path (only an older release could
+        // have left one) only after the rebuilt table commits. While it exists,
+        // `find_queryable_workspace` passes over this workspace, so a table holding edited rows is
+        // never served as the commit's file, even when the rebuild fails before replacing it.
+        if let Some((workspace, path)) = &read_only {
+            if let Some(staged_db) = existing_staged_db_manager(&workspace.workspace_repo)? {
+                staged_db.delete_entry_and_empty_ancestors(path)?;
+            }
+            // A table still only in DuckDB's WAL is lost when a crash leaves a WAL it can't
+            // replay, so only a checkpointed one is recorded. An unrecorded one gets rebuilt.
+            if checkpointed {
+                record_read_only_index(workspace, path, Some(file_hash))?;
+            }
+        }
+        Ok(())
     })
     .await??;
 

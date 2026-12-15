@@ -31,7 +31,7 @@ pub mod upload;
 pub use df::df;
 pub use upload::upload;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
 use tokio::sync::Mutex as TokioMutex;
@@ -282,6 +282,7 @@ fn create_on_disk(
         workspace_name: workspace_name.clone(),
         workspace_id: Some(workspace_id.to_string()),
         created_at: Some(created_at),
+        indexed_files: (!is_editable).then(BTreeMap::new),
     };
 
     write_config(&workspace_dir, &workspace_config)?;
@@ -560,18 +561,31 @@ pub async fn list(repo: &LocalRepository) -> Result<Vec<Workspace>, OxenError> {
     tasks::spawn_blocking(move || Ok(iter_workspaces(&repo)?.collect())).await?
 }
 
-pub fn get_non_editable_by_commit_id(
+/// The non-editable workspace at the commit `commit_id`, or `None` when there is none. Reads each
+/// workspace's config and loads only the one that matches.
+pub(crate) fn get_non_editable_by_commit_id(
     repo: &LocalRepository,
-    commit_id: impl AsRef<str>,
-) -> Result<Workspace, OxenError> {
-    for workspace in iter_workspaces(repo)? {
-        if workspace.commit.id == commit_id.as_ref() && !workspace.is_editable {
-            return Ok(workspace);
+    commit_id: &str,
+) -> Result<Option<Workspace>, OxenError> {
+    for workspace_dir in list_dirs(repo)? {
+        let config = match read_config(&workspace_dir) {
+            Ok(Some(config)) => config,
+            Ok(None) => continue,
+            // As `iter_workspaces` does, one damaged workspace costs only its own entry.
+            Err(e) => {
+                tracing::warn!(
+                    file.path = %workspace_dir.display(),
+                    exception.message = ?e,
+                    "Skipping a workspace whose config cannot be read"
+                );
+                continue;
+            }
+        };
+        if !config.is_editable && config.workspace_commit_id == commit_id {
+            return get_by_dir(repo, &workspace_dir);
         }
     }
-    Err(OxenError::basic_str(
-        "No non-editable workspace found for the given commit ID",
-    ))
+    Ok(None)
 }
 
 /// Delete `workspace`, waiting for its lock without holding a thread. Takes the lock without
