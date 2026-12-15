@@ -87,7 +87,7 @@ jobs:
       DEPTREE_BUCKET: oxen-release-build-cache
       # Generation prefix. Bump it when the archive's layout or the prune's rules change: the
       # fallback restore only ever lists trees under the current prefix, so a bump starts clean.
-      DEPTREE_PREFIX: deptree/v6
+      DEPTREE_PREFIX: deptree/v7
 
     steps:
       - name: Checkout
@@ -127,7 +127,8 @@ jobs:
           # returns 3010 to mean "installed, reboot pending", which is success.
           $uvVersion = (Select-String -Path tool-versions.env -Pattern '^UV_VERSION=(.+)$').Matches.Groups[1].Value
           if (-not $uvVersion) { throw "UV_VERSION missing from tool-versions.env" }
-          choco install -y cmake llvm rustup.install nasm
+          # zstandard compresses the dependency build tree the restore and save steps move.
+          choco install -y cmake llvm rustup.install nasm zstandard
           if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { exit $LASTEXITCODE }
           choco install -y uv --version $uvVersion
           if ($LASTEXITCODE -ne 0 -and $LASTEXITCODE -ne 3010) { exit $LASTEXITCODE }
@@ -158,26 +159,63 @@ jobs:
           if (-not $maturinVersion) { throw "MATURIN_VERSION missing from tool-versions.env" }
           $sha = [System.BitConverter]::ToString([System.Security.Cryptography.SHA256]::Create().ComputeHash([System.Text.Encoding]::UTF8.GetBytes("$rv|maturin $maturinVersion|$depText"))).Replace("-","").Substring(0,32)
           echo "DEPTREE_KEY=$sha" >> $env:GITHUB_ENV
-          # Listing lines are "<date> <time> <bytes> <key>.tar", so a plain sort is oldest-first.
-          $names = aws s3 ls "s3://${env:DEPTREE_BUCKET}/${env:DEPTREE_PREFIX}/" | Where-Object { $_ -match '\.tar$' } | Sort-Object | ForEach-Object { (-split $_)[3] }
-          $exactHit = $names -contains "$sha.tar"
+          # The save step writes this release's tree to the same object.
+          echo "DEPTREE_OBJECT=${env:DEPTREE_PREFIX}/$sha.tar.zst" >> $env:GITHUB_ENV
+          # Each line is "<date> <time> <bytes> <name>", so a plain sort is oldest-first.
+          $trees = @(aws s3 ls "s3://${env:DEPTREE_BUCKET}/${env:DEPTREE_PREFIX}/" | Sort-Object |
+            ForEach-Object { $f = -split $_; [pscustomobject]@{ Name = $f[3]; Bytes = $f[2] } } |
+            Where-Object { $_.Name -like '*.tar.zst' })
+          $exact = @($trees | Where-Object { $_.Name -eq "$sha.tar.zst" })
+          $exactHit = $exact.Count -gt 0
           # On a miss a third-party dependency changed, so the most recent tree is restored instead:
           # cargo reuses the unchanged deps and rebuilds only what the bump touched, and the save
           # step writes a fresh tree under this key.
-          $pick = if ($exactHit) { "$sha.tar" } else { $names | Select-Object -Last 1 }
-          if (-not $pick) {
+          $tree = if ($exactHit) { $exact[0] } else { $trees | Select-Object -Last 1 }
+          if (-not $tree) {
             Write-Host "DEPTREE restore miss ($sha), no tree to fall back to"
             exit 0
           }
+          $pick = $tree.Name
+          # typeperf samples the disk and the network every 5 s while the tree restores. Each stage
+          # of a pipe moves at the slowest one's pace, so the rates alone cannot say which stage
+          # limits the restore, while the disk's idle time and queue length show whether the volume
+          # is saturated. It is best-effort, and the restore goes ahead without it.
+          $perfCsv = "C:\deptree-restore-perf.csv"
+          $counters = @('"\PhysicalDisk(_Total)\Disk Write Bytes/sec"',
+            '"\PhysicalDisk(_Total)\% Idle Time"', '"\PhysicalDisk(_Total)\Avg. Disk Queue Length"',
+            '"\Network Interface(*)\Bytes Received/sec"')
+          # Start-Process throws when it cannot launch a program, whatever -ErrorAction says.
+          $perf = try {
+            Start-Process typeperf -NoNewWindow -PassThru `
+              -ArgumentList ($counters + @('-si', '5', '-f', 'CSV', '-o', $perfCsv, '-y'))
+          } catch { Write-Host "typeperf did not start: $_" }
           # cmd (not PowerShell) runs the pipe so the bytes pass through raw, and reports only tar's
-          # exit; tar exits 0 on an empty stream, so aws flags its own failure with a marker.
-          Remove-Item C:\deptree-dl-failed -ErrorAction SilentlyContinue
-          cmd /c "(aws s3 cp s3://${env:DEPTREE_BUCKET}/${env:DEPTREE_PREFIX}/$pick - || echo fail>C:\deptree-dl-failed) | tar -C C:\ -xf -"
-          if ($LASTEXITCODE -ne 0 -or (Test-Path C:\deptree-dl-failed)) {
+          # exit. tar exits 0 on an empty or cut stream, so aws and zstd write their names to a file
+          # when they fail.
+          Remove-Item C:\deptree-restore-failed -ErrorAction SilentlyContinue
+          $timer = [System.Diagnostics.Stopwatch]::StartNew()
+          cmd /c "(aws s3 cp s3://${env:DEPTREE_BUCKET}/${env:DEPTREE_PREFIX}/$pick - || echo aws>>C:\deptree-restore-failed) | (zstd -d -q -c || echo zstd>>C:\deptree-restore-failed) | tar -C C:\ -xf -"
+          $tarExit = $LASTEXITCODE
+          $seconds = $timer.Elapsed.TotalSeconds
+          if ($perf) {
+            Stop-Process -Id $perf.Id -Force -ErrorAction SilentlyContinue
+            $perf.WaitForExit(5000) | Out-Null
+          }
+          Write-Host ("DEPTREE restore of {0} ({1:N1} GiB compressed) took {2:N0} s" -f $pick,
+            ([int64]$tree.Bytes / 1GB), $seconds)
+          # Reading a missing file stops the script under the runner's $ErrorActionPreference of
+          # Stop, so each read below is wrapped.
+          $samples = @(try { Get-Content $perfCsv } catch { })
+          Write-Host ("DEPTREE restore counters ($($samples.Count) lines, typeperf started: " +
+            "$([bool]$perf)):")
+          $samples | ForEach-Object { Write-Host $_ }
+          $failed = @(try { Get-Content C:\deptree-restore-failed } catch { })
+          if ($tarExit -ne 0 -or $failed.Count -gt 0) {
             # Every restored root goes, not just target: cargo trusts an artifact whose fingerprint
             # arrived intact, and a crate whose .cargo-ok arrived without its sources. The registry
             # unpacks last, so a truncated stream lands there.
-            Write-Host "DEPTREE restore of $pick failed, discarding the partial tree"
+            Write-Host ("DEPTREE restore of $pick failed (tar exit $tarExit, failed: " +
+              "$($failed -join ', ')), discarding the partial tree")
             Remove-Item -Recurse -Force "${{ github.workspace }}\target", "C:\Users\Administrator\.cargo\registry" -ErrorAction SilentlyContinue
             exit 0
           }
@@ -373,7 +411,7 @@ jobs:
             # still in active use, and an expiry rule would eventually delete it out from under a
             # working cache. Copying the key onto itself restarts that clock; a same-key copy needs
             # --metadata-directive REPLACE to be accepted.
-            cmd /c "aws s3 cp s3://%DEPTREE_BUCKET%/%DEPTREE_PREFIX%/%DEPTREE_KEY%.tar s3://%DEPTREE_BUCKET%/%DEPTREE_PREFIX%/%DEPTREE_KEY%.tar --metadata-directive REPLACE --storage-class INTELLIGENT_TIERING"
+            cmd /c "aws s3 cp s3://%DEPTREE_BUCKET%/%DEPTREE_OBJECT% s3://%DEPTREE_BUCKET%/%DEPTREE_OBJECT% --metadata-directive REPLACE --storage-class INTELLIGENT_TIERING"
             if ($LASTEXITCODE -ne 0) { Write-Host "::warning::DEPTREE could not refresh the cached tree's age" }
             else { Write-Host "DEPTREE exact hit, refreshed the tree's age" }
             exit 0
@@ -390,22 +428,24 @@ jobs:
           # The registry goes last, which the restore's cleanup after a truncated stream relies on.
           $list += @("Users/Administrator/.cargo/registry/src", "Users/Administrator/.cargo/registry/cache")
           $list | Set-Content C:\deptree-list.txt
-          # cmd (not PowerShell) runs the pipe so the bytes pass through raw; a
-          # PowerShell pipe re-encodes the stream and corrupts the tar. Streaming
-          # to S3 keeps the multi-GiB archive off the runner's disk. A cmd pipe
-          # reports only aws's exit, so tar flags its own failure via a marker.
-          Remove-Item C:\deptree-tar-failed -ErrorAction SilentlyContinue
-          cmd /c "(tar -cf - -C C:\ -T C:\deptree-list.txt || echo fail>C:\deptree-tar-failed) | aws s3 cp - s3://%DEPTREE_BUCKET%/%DEPTREE_PREFIX%/%DEPTREE_KEY%.tar"
+          # cmd (not PowerShell) runs the pipe so the bytes pass through raw, since a PowerShell
+          # pipe re-encodes the stream and corrupts the tar. Streaming to S3 keeps the multi-GiB
+          # archive off the runner's disk, and zstd cuts what the next release downloads to about a
+          # sixth. A cmd pipe reports only aws's exit, so tar and zstd write their names to a file
+          # when they fail. zstd's -v prints the tree's size before and after compression.
+          Remove-Item C:\deptree-save-failed -ErrorAction SilentlyContinue
+          cmd /c "(tar -cf - -C C:\ -T C:\deptree-list.txt || echo tar>>C:\deptree-save-failed) | (zstd -3 -T0 -v --no-progress -c || echo zstd>>C:\deptree-save-failed) | aws s3 cp - s3://%DEPTREE_BUCKET%/%DEPTREE_OBJECT%"
           $awsExit = $LASTEXITCODE
-          # aws finishes the upload even when tar dies mid-stream, so delete the
-          # object on any failure; restore treats an exact-key object as a
-          # permanent hit and would otherwise serve the truncated tree forever.
-          if ($awsExit -ne 0 -or (Test-Path C:\deptree-tar-failed)) {
-            Write-Host "DEPTREE save failed"
-            cmd /c "aws s3 rm s3://%DEPTREE_BUCKET%/%DEPTREE_PREFIX%/%DEPTREE_KEY%.tar"
+          # aws finishes the upload even when tar or zstd dies mid-stream, so delete the object on
+          # any failure. Restore treats an exact-key object as a permanent hit and would otherwise
+          # serve the truncated tree forever.
+          $failed = @(try { Get-Content C:\deptree-save-failed } catch { })
+          if ($awsExit -ne 0 -or $failed.Count -gt 0) {
+            Write-Host "DEPTREE save failed (aws exit $awsExit, failed: $($failed -join ', '))"
+            cmd /c "aws s3 rm s3://%DEPTREE_BUCKET%/%DEPTREE_OBJECT%"
             if ($awsExit -ne 0) { exit $awsExit } else { exit 1 }
           }
-          $bytes = (cmd /c "aws s3api head-object --bucket %DEPTREE_BUCKET% --key %DEPTREE_PREFIX%/%DEPTREE_KEY%.tar --query ContentLength --output text 2>nul") -join ''
+          $bytes = (cmd /c "aws s3api head-object --bucket %DEPTREE_BUCKET% --key %DEPTREE_OBJECT% --query ContentLength --output text 2>nul") -join ''
           $size = if ($bytes -match '^\d+$') { "$([math]::Round([int64]$bytes / 1GB, 1)) GiB" } else { "size unknown" }
           Write-Host "DEPTREE saved ($env:DEPTREE_KEY, $size)"
           # head-object is the last native command, so its exit must not redden a successful save.
