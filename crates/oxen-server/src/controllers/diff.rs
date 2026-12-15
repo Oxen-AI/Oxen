@@ -237,7 +237,7 @@ pub struct DirQuery {
     dir: PathBuf,
 }
 
-/// List changed files
+/// List the files and directories changed under a directory the query gives
 #[utoipa::path(
     get,
     path = "/api/repos/{namespace}/{repo_name}/compare/dir_entries/{base_head}",
@@ -280,7 +280,6 @@ pub async fn list_dir_entries(
     let base_commit = resolve_diff_base(&repository, base_commit, &head_commit, three_dot).await?;
 
     let entries_diff = repositories::diffs::list_diff_entries(
-        // let entries_diff = repositories::diffs::list_diff_entries_in_dir_top_level(
         &repository,
         &base_commit,
         &head_commit,
@@ -293,7 +292,6 @@ pub async fn list_dir_entries(
 
     log::debug!("entries_diff: {entries_diff:?}");
 
-    // For this view, exclude anything that isn't a direct child of the directory in question
     let summary = GenericDiffSummary::DirDiffSummary(DirDiffSummary {
         dir: DirDiffSummaryImpl {
             file_counts: entries_diff.counts.clone(),

@@ -103,6 +103,7 @@ pub async fn delete(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
     delete_column(req, web::Query(ColumnQuery { column })).await
 }
 
+/// Delete a workspace data frame's column the query gives
 #[utoipa::path(
     delete,
     path = "/api/repos/{namespace}/{repo_name}/workspaces/{workspace_id}/data_frames/columns/resource/{path}",
@@ -190,6 +191,7 @@ pub async fn update(req: HttpRequest, body: String) -> Result<HttpResponse, Oxen
     update_column(req, web::Query(ColumnQuery { column }), body).await
 }
 
+/// Change a workspace data frame's column the query gives
 #[utoipa::path(
     put,
     path = "/api/repos/{namespace}/{repo_name}/workspaces/{workspace_id}/data_frames/columns/resource/{path}",
