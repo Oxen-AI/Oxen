@@ -1124,7 +1124,9 @@ mod tests {
             let (status, body, uri) = get(path).await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} answered {body}");
         }
-        // The schemas are those of the commit the id names. HEAD is the later commit on feature.
+        // The schemas are those of the commit the id names. HEAD is the later commit on feature,
+        // whatever a branch named HEAD points at.
+        branches::create(&repo, "HEAD", id)?;
         for (revision, commit_id) in [(id, id), (&"HEAD".to_string(), &later.id)] {
             let (status, body, uri) = get(&format!("schemas/{revision}")).await;
             assert_eq!(status, StatusCode::OK, "{uri} answered {body}");
