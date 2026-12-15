@@ -55,7 +55,7 @@ const MAX_CONTENT_LENGTH: u64 = 1024 * 1024 * 1024; // 1GB limit
 const MAX_DECOMPRESSED_SIZE: u64 = 1024 * 1024 * 1024; // 1GB limit
 const MAX_COMPRESSION_RATIO: u64 = 100; // Maximum allowed
 
-// TODO: Do we depreciate this, if we always upload to version store?
+// TODO: Do we deprecate this, if we always upload to version store?
 pub async fn add(workspace: &Workspace, filepath: impl AsRef<Path>) -> Result<PathBuf, OxenError> {
     let filepath = filepath.as_ref().to_path_buf();
     repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {

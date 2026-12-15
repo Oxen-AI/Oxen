@@ -1,4 +1,4 @@
-// This is the new dataframe format, depreciate JsonDataFrameSliceResponse
+// This is the new dataframe format, deprecate JsonDataFrameSliceResponse
 
 use std::io::BufWriter;
 use std::str;

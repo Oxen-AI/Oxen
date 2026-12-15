@@ -143,7 +143,7 @@ pub async fn commits(
         (status = 404, description = "Repository or one of the revisions not found")
     )
 )]
-// TODO: Depreciate
+// TODO: Deprecate
 pub async fn entries(
     req: HttpRequest,
     page: web::Query<PageNumQuery>,
