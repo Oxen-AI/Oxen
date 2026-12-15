@@ -4500,7 +4500,6 @@ dependencies = [
  "dunce",
  "filetime",
  "flate2",
- "fs_extra",
  "futures",
  "futures-util",
  "glob",

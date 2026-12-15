@@ -56,8 +56,7 @@ pub use crate::view::entries::{
 };
 
 pub use crate::view::commit::{
-    CommitResponse, CommitStatsResponse, ListCommitResponse, PaginatedCommits, PathHistoryPage,
-    RootCommitResponse,
+    CommitResponse, CommitStatsResponse, PaginatedCommits, PathHistoryPage, RootCommitResponse,
 };
 
 pub use crate::view::branch::{
