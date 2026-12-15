@@ -11,6 +11,7 @@ use crate::constants::stream_segment_size;
 use crate::core::progress::observer::{ProgressObserver, ProgressReporter};
 use crate::core::progress::push_progress::PushProgress;
 use crate::core::progress::sync_progress::SyncProgressUpdate;
+use crate::core::v_latest::commits::{is_ancestor, list_from};
 use crate::error::OxenError;
 use crate::model::merkle_tree::node::MerkleTreeNode;
 use crate::model::{
@@ -124,7 +125,7 @@ async fn push_to_new_branch(
     reporter: ProgressReporter<SyncProgressUpdate>,
 ) -> Result<(), OxenError> {
     // We need to find all the commits that need to be pushed
-    let history = repositories::commits::list_from(repo, &commit.id)?;
+    let history = list_from(repo, commit)?;
 
     // Find the latest remote commit to use as a base for filtering out existing nodes
     let latest_remote_commit = find_latest_remote_commit(repo, remote_repo).await?;
@@ -161,40 +162,49 @@ pub(crate) async fn push_to_existing_branch(
         return Ok(());
     }
 
-    let commits = repositories::commits::list_from(repo, &commit.id)?;
-    let is_ahead = commits.iter().any(|c| c.id == remote_branch.commit_id);
-    let (latest_remote_commit, history) = if is_ahead {
-        // Fast-forward: push only the new commits
-        let latest_remote_commit =
-            repositories::commits::get_by_id(repo, &remote_branch.commit_id)?.ok_or_else(|| {
-                OxenError::RevisionNotFound(remote_branch.commit_id.clone().into())
-            })?;
-        let mut new_commits =
-            repositories::commits::list_between(repo, &latest_remote_commit, commit)?;
-        new_commits.reverse();
-        (Some(latest_remote_commit), new_commits)
-    } else if opts.force {
-        // Force push: push the full history
-        log::info!(
-            "Force pushing branch '{}' to {}",
-            remote_branch.name,
-            commit.id
-        );
-        // The remote's own head for this branch, rather than its default branch, so both the
-        // upload filter and the repair are scoped to what this branch adds. The default branch
-        // still stands in where this clone has never fetched that head, which keeps the upload
-        // filter a base rather than none.
-        let latest_remote_commit =
-            match repositories::commits::get_by_id(repo, &remote_branch.commit_id)? {
+    // A remote head this clone lacks is not in its history. A force push walks the whole history
+    // anyway, so it looks the remote head up in that walk.
+    let remote_head = repositories::commits::get_by_id(repo, &remote_branch.commit_id)?;
+    let force_history = if opts.force {
+        Some(list_from(repo, commit)?)
+    } else {
+        None
+    };
+    let is_ahead = match (&remote_head, &force_history) {
+        (None, _) => false,
+        (Some(remote_head), Some(history)) => history.iter().any(|c| c.id == remote_head.id),
+        (Some(remote_head), None) => is_ancestor(repo, &remote_head.id, commit)?,
+    };
+    let (latest_remote_commit, history) = match (remote_head, force_history) {
+        (Some(remote_head), _) if is_ahead => {
+            // Fast-forward: push only the new commits
+            let mut new_commits = repositories::commits::list_between(repo, &remote_head, commit)?;
+            new_commits.reverse();
+            (Some(remote_head), new_commits)
+        }
+        (remote_head, Some(history)) => {
+            // Force push: push the full history
+            log::info!(
+                "Force pushing branch '{}' to {}",
+                remote_branch.name,
+                commit.id
+            );
+            // The remote's own head for this branch, rather than its default branch, so both the
+            // upload filter and the repair are scoped to what this branch adds. The default branch
+            // still stands in where this clone has never fetched that head, which keeps the upload
+            // filter a base rather than none.
+            let latest_remote_commit = match remote_head {
                 Some(remote_head) => Some(remote_head),
                 None => find_latest_remote_commit(repo, remote_repo).await?,
             };
-        (latest_remote_commit, commits)
-    } else {
-        return Err(OxenError::RemoteBranchAhead {
-            branch: remote_branch.name.clone(),
-            commit_id: remote_branch.commit_id.clone(),
-        });
+            (latest_remote_commit, history)
+        }
+        _ => {
+            return Err(OxenError::RemoteBranchAhead {
+                branch: remote_branch.name.clone(),
+                commit_id: remote_branch.commit_id.clone(),
+            });
+        }
     };
 
     push_commits(
@@ -283,7 +293,7 @@ async fn push_missing_files(
     {
         //both remote and local are at same commit
 
-        let history = repositories::commits::list_from(repo, &head_commit.id)?;
+        let history = list_from(repo, head_commit)?;
 
         for commit in history {
             // check missing files for each commit

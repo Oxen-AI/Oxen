@@ -350,14 +350,13 @@ pub fn create_initial_commit(
 /// List commits on the current branch from HEAD
 pub fn list(repo: &LocalRepository) -> Result<Vec<Commit>, OxenError> {
     match head_commit_maybe(repo)? {
-        Some(commit) => list_from_commit(repo, &commit),
+        Some(commit) => list_from(repo, &commit),
         None => Ok(vec![]),
     }
 }
 
-/// List `commit` and every commit it reaches, newest first. Unlike [`list_from`], this resolves no
-/// branch name, so a branch named like the commit's id cannot select another history.
-pub fn list_from_commit(repo: &LocalRepository, commit: &Commit) -> Result<Vec<Commit>, OxenError> {
+/// List `commit` and every commit it reaches, newest first
+pub fn list_from(repo: &LocalRepository, commit: &Commit) -> Result<Vec<Commit>, OxenError> {
     let (commits, _) = list_recursive_paginated(repo, commit.clone(), 0, usize::MAX, None, None)?;
     Ok(commits)
 }
@@ -394,7 +393,7 @@ fn list_forward_paginated(
     Ok(results)
 }
 
-pub fn list_recursive_paginated(
+pub(crate) fn list_recursive_paginated(
     repo: &LocalRepository,
     head_commit: Commit,
     skip: usize,
@@ -496,7 +495,7 @@ fn traverse_commits(
     let mut count = 0;
     let mut heap = BinaryHeap::new();
     heap.push(TimestampedCommit(config.head_commit));
-    let end_idx = config.skip + config.limit;
+    let end_idx = config.skip.saturating_add(config.limit);
     let can_early_exit = config.known_total_count.is_some();
     let collect_results = results.is_some();
 
@@ -556,15 +555,7 @@ fn traverse_commits(
             break;
         }
 
-        // Add parents to the heap
-        for parent_id in commit.parent_ids.clone() {
-            let parent_id = parent_id.parse()?;
-            if let Some(c) = get_by_hash(config.repo, &parent_id)?
-                && !config.visited.contains(&c.id)
-            {
-                heap.push(TimestampedCommit(c));
-            }
-        }
+        push_unvisited_parents(config.repo, &commit, config.visited, &mut heap)?;
     }
 
     Ok(config.known_total_count.unwrap_or(count))
@@ -608,90 +599,45 @@ fn list_all_recursive(
     Ok(())
 }
 
-/// Get commit history given a revision (branch name or commit id)
-pub fn list_from(
-    repo: &LocalRepository,
-    revision: impl AsRef<str>,
-) -> Result<Vec<Commit>, OxenError> {
-    let (commits, _, _) = list_from_paginated_impl(repo, revision, 0, usize::MAX)?;
-    Ok(commits)
-}
-
-pub fn list_from_paginated_impl(
-    repo: &LocalRepository,
-    revision: impl AsRef<str>,
-    skip: usize,
-    limit: usize,
-) -> Result<(Vec<Commit>, usize, bool), OxenError> {
-    let _perf = crate::perf_guard!("core::commits::list_from_paginated_impl");
-
-    let revision = revision.as_ref();
-    if revision.contains("..") {
-        let _perf_between = crate::perf_guard!("core::commits::list_between_range");
-        let split: Vec<&str> = revision.split("..").collect();
-        let base = split[0];
-        let head = split[1];
-        let base_commit = repositories::commits::get_by_id(repo, base)?
-            .ok_or_else(|| OxenError::RevisionNotFound(base.into()))?;
-        let head_commit = repositories::commits::get_by_id(repo, head)?
-            .ok_or_else(|| OxenError::RevisionNotFound(head.into()))?;
-
-        let (commits, total_count) =
-            list_recursive_paginated(repo, head_commit, skip, limit, Some(&base_commit), None)?;
-        return Ok((commits, total_count, false));
-    }
-
-    let _perf_get = crate::perf_guard!("core::commits::get_revision");
-    let commit = repositories::revisions::get(repo, revision)?;
-    drop(_perf_get);
-
-    if let Some(commit) = commit {
-        let _perf_count = crate::perf_guard!("core::commits::get_cached_count");
-        let (total_count, cached) = count_from(repo, &commit.id)?;
-        drop(_perf_count);
-
-        log::info!(
-            "list_from_paginated_impl: total_count={total_count}, cached={cached}, skip={skip}, limit={limit}"
-        );
-
-        if skip + limit <= 10 {
-            let _perf_fast = crate::perf_guard!("core::commits::list_forward_paginated");
-            let commits = list_forward_paginated(repo, commit, skip, limit)?;
-            drop(_perf_fast);
-            return Ok((commits, total_count, cached));
-        }
-
-        let _perf_recursive = crate::perf_guard!("core::commits::list_recursive_paginated");
-        let (commits, _) =
-            list_recursive_paginated(repo, commit, skip, limit, None, Some(total_count))?;
-        drop(_perf_recursive);
-
-        return Ok((commits, total_count, cached));
-    }
-
-    Ok((vec![], 0, false))
-}
-
-/// Get commit history given a revision (branch name or commit id)
-pub fn list_from_with_depth(
-    repo: &LocalRepository,
-    revision: impl AsRef<str>,
-) -> Result<HashMap<Commit, usize>, OxenError> {
-    let mut results = HashMap::new();
-    let commit = repositories::revisions::get(repo, revision)?;
-    if let Some(commit) = commit {
-        list_recursive_with_depth(repo, commit, &mut results, 0)?;
-    }
-    Ok(results)
-}
-
-fn list_recursive_with_depth(
+/// Skip `skip` commits of `commit`'s history, newest first, and list up to `limit` of the rest,
+/// with the size of the whole history
+pub(crate) fn list_from_paginated_impl(
     repo: &LocalRepository,
     commit: Commit,
-    results: &mut HashMap<Commit, usize>,
-    depth: usize,
-) -> Result<(), OxenError> {
-    let mut stack = vec![(commit, depth)];
+    skip: usize,
+    limit: usize,
+) -> Result<(Vec<Commit>, usize), OxenError> {
+    let _perf = crate::perf_guard!("core::commits::list_from_paginated_impl");
+
+    let _perf_count = crate::perf_guard!("core::commits::get_cached_count");
+    let total_count = count_from(repo, &commit)?;
+    drop(_perf_count);
+
+    tracing::info!(
+        oxen.commit_id = %commit.id,
+        oxen.commit_count = total_count,
+        oxen.page_offset = skip,
+        oxen.page_size = limit,
+        "Listing a page of a commit's history"
+    );
+
+    let commits = if skip.saturating_add(limit) <= 10 {
+        let _perf = crate::perf_guard!("core::commits::list_forward_paginated");
+        list_forward_paginated(repo, commit, skip, limit)?
+    } else {
+        let _perf = crate::perf_guard!("core::commits::list_recursive_paginated");
+        list_recursive_paginated(repo, commit, skip, limit, None, Some(total_count))?.0
+    };
+    Ok((commits, total_count))
+}
+
+/// Map `commit` and every commit it reaches to its distance from `commit` along the shortest path
+pub(crate) fn list_from_with_depth(
+    repo: &LocalRepository,
+    commit: &Commit,
+) -> Result<HashMap<Commit, usize>, OxenError> {
+    let mut results = HashMap::new();
+    let mut stack = vec![(commit.clone(), 0)];
 
     while let Some((current_commit, current_depth)) = stack.pop() {
         // Check if we've already visited this commit at a shallower or equal depth
@@ -712,7 +658,7 @@ fn list_recursive_with_depth(
             }
         }
     }
-    Ok(())
+    Ok(results)
 }
 
 // How many repositories keep their commit count cache open after their last caller drops it.
@@ -751,19 +697,12 @@ fn cache_count(db: &DB, commit_id: &str, count: usize) -> Result<(), OxenError> 
     str_val_db::put(db, commit_id, &count)
 }
 
-pub fn count_from(
-    repo: &LocalRepository,
-    revision: impl AsRef<str>,
-) -> Result<(usize, bool), OxenError> {
-    let revision = revision.as_ref();
-
-    let commit = repositories::revisions::get(repo, revision)?
-        .ok_or_else(|| OxenError::RevisionNotFound(revision.into()))?;
-
+/// Count `commit` and every commit it reaches
+pub(crate) fn count_from(repo: &LocalRepository, commit: &Commit) -> Result<usize, OxenError> {
     let db = open_commit_count_db(repo)?;
 
     if let Some(cached_count) = get_cached_count(&db, &commit.id)? {
-        return Ok((cached_count, true));
+        return Ok(cached_count);
     }
 
     let config = CommitTraversalConfig {
@@ -780,7 +719,7 @@ pub fn count_from(
 
     cache_count(&db, &commit.id, count)?;
 
-    Ok((count, false))
+    Ok(count)
 }
 
 /// List the history between two commits.
@@ -990,8 +929,8 @@ fn push_unvisited_parents(
     heap: &mut BinaryHeap<TimestampedCommit>,
 ) -> Result<(), OxenError> {
     for parent_id in &commit.parent_ids {
-        if let Some(parent) = repositories::revisions::get(repo, parent_id.clone())?
-            && !visited.contains(&parent.id)
+        if !visited.contains(parent_id)
+            && let Some(parent) = get_by_hash(repo, &parent_id.parse()?)?
         {
             heap.push(TimestampedCommit(parent));
         }
@@ -1033,10 +972,7 @@ pub fn list_by_path_from_paginated(
         ));
     }
 
-    let skip = pagination
-        .page_num
-        .saturating_sub(1)
-        .saturating_mul(pagination.page_size);
+    let skip = pagination.skip();
     let end = skip.saturating_add(pagination.page_size);
     let mut commits = Vec::new();
     let mut changed_count = 0;
@@ -1065,7 +1001,7 @@ pub fn list_by_path_from_paginated(
                 if modified {
                     return Ok(true);
                 }
-                let parent_hash = match repositories::revisions::get(repo, parent_id.clone())? {
+                let parent_hash = match get_by_hash(repo, &parent_id.parse()?)? {
                     Some(pc) => {
                         repositories::tree::get_node_by_path(repo, &pc, path)?.map(|n| n.hash)
                     }
@@ -1088,11 +1024,14 @@ pub fn list_by_path_from_paginated(
         } else {
             // File not modified here. Use last_commit_id to jump ahead to the
             // next commit that did, skipping intermediate unmodified commits.
-            match repositories::revisions::get(repo, last_commit_id.to_string())? {
-                Some(jump_commit) if !visited.contains(&jump_commit.id) => {
-                    heap.push(TimestampedCommit(jump_commit));
-                }
-                _ => push_unvisited_parents(repo, &current_commit, &visited, &mut heap)?,
+            let jump_commit = if visited.contains(&last_commit_id.to_string()) {
+                None
+            } else {
+                get_by_hash(repo, last_commit_id)?
+            };
+            match jump_commit {
+                Some(jump_commit) => heap.push(TimestampedCommit(jump_commit)),
+                None => push_unvisited_parents(repo, &current_commit, &visited, &mut heap)?,
             }
         }
     }
@@ -1243,25 +1182,26 @@ mod tests {
     #[tokio::test]
     async fn test_pagination_takes_both_paths() -> Result<(), OxenError> {
         test::run_empty_local_repo_test_async(|repo| async move {
-            let mut commit_ids = Vec::new();
+            let mut commits = Vec::new();
             for i in 0..15 {
                 let file_path = repo.path.join(format!("file_{i}.txt"));
                 test::write_txt_file_to_path(&file_path, format!("Content {i}"))?;
                 repositories::add(&repo, &file_path).await?;
                 let commit = repositories::commit(&repo, &format!("Commit {i}"))?;
-                commit_ids.push(commit.id);
+                commits.push(commit);
             }
 
             // Commits are ordered newest-first (C14, C13, C12, ...). skip + limit <= 10 takes the
             // forward path: skip C14, return [C13, C12].
-            let (forward, _total, _cached) = list_from_paginated_impl(&repo, "main", 1, 2)?;
+            let head = commits.last().expect("the loop made commits");
+            let (forward, _total) = list_from_paginated_impl(&repo, head.clone(), 1, 2)?;
             let ids: Vec<&str> = forward.iter().map(|c| c.id.as_str()).collect();
-            assert_eq!(ids, [&commit_ids[13], &commit_ids[12]], "forward path");
+            assert_eq!(ids, [&commits[13].id, &commits[12].id], "forward path");
 
             // skip + limit > 10 takes the slow path: skip C14 down to C6, return [C5, C4].
-            let (slow, _total, _cached) = list_from_paginated_impl(&repo, "main", 9, 2)?;
+            let (slow, _total) = list_from_paginated_impl(&repo, head.clone(), 9, 2)?;
             let ids: Vec<&str> = slow.iter().map(|c| c.id.as_str()).collect();
-            assert_eq!(ids, [&commit_ids[5], &commit_ids[4]], "slow path");
+            assert_eq!(ids, [&commits[5].id, &commits[4].id], "slow path");
 
             Ok(())
         })

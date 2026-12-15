@@ -8,6 +8,7 @@ use crate::api::client::versions::{self, BatchDestination};
 use crate::constants::{OXEN_HIDDEN_DIR, stream_segment_size};
 use crate::core::refs::with_ref_manager;
 use crate::core::v_latest::commits;
+use crate::core::v_latest::workspaces::commit::branch_head;
 use crate::error::OxenError;
 use crate::model::merkle_tree::node::{EMerkleTreeNode, MerkleTreeNode};
 use crate::model::{Branch, Commit, CommitEntry, MerkleHash};
@@ -116,15 +117,11 @@ pub async fn fetch_remote_branch(
     // target. `get_missing_entries_for_pull` then stats each remaining entry's blob
     // and only re-downloads the ones that aren't already in the local version store.
     // Cost is proportional to the HEAD-target diff, not repo size.
+    let commit = branch_head(repo, &remote_branch)?;
     let commits: HashSet<Commit> = if fetch_opts.all {
-        repositories::commits::list_from(repo, &remote_branch.commit_id)?
-            .into_iter()
-            .collect()
+        commits::list_from(repo, &commit)?.into_iter().collect()
     } else {
-        let hash = remote_branch.commit_id.parse()?;
-        let commit_node = repositories::tree::get_node_by_id(repo, &hash)?
-            .ok_or_else(|| OxenError::basic_str("Commit node not found"))?;
-        HashSet::from([commit_node.commit()?.to_commit()])
+        HashSet::from([commit])
     };
 
     log::debug!("Fetch got {} commits", commits.len());

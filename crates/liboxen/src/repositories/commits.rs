@@ -6,14 +6,16 @@
 use crate::core;
 use crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path_from_commit_id;
 use crate::core::repo_locks;
+use crate::core::v_latest::commits::{list_from_paginated_impl, list_recursive_paginated};
 use crate::error::OxenError;
 use crate::model::User;
 use crate::model::{Commit, LocalRepository, MerkleHash, NewCommitBody};
 use crate::opts::PaginateOpts;
+use crate::repositories::revisions;
 use crate::tasks;
-use crate::view::{PaginatedCommits, PathHistoryPage, StatusMessage};
+use crate::view::{PaginatedCommits, Pagination, PathHistoryPage};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub mod commit_writer;
@@ -191,20 +193,8 @@ pub use crate::core::v_latest::commits::list_for_download;
 // Source
 pub use crate::core::v_latest::commits::get_commit_or_head;
 
-/// List the history for a specific branch or commit (revision)
-pub fn list_from(repo: &LocalRepository, revision: &str) -> Result<Vec<Commit>, OxenError> {
-    core::v_latest::commits::list_from(repo, revision)
-}
-
-/// List `commit` and every commit it reaches, without resolving a branch name
-pub use crate::core::v_latest::commits::list_from_commit;
-
-pub fn list_from_with_depth(
-    repo: &LocalRepository,
-    revision: &str,
-) -> Result<HashMap<Commit, usize>, OxenError> {
-    core::v_latest::commits::list_from_with_depth(repo, revision)
-}
+/// List `commit` and every commit it reaches, newest first
+pub use crate::core::v_latest::commits::list_from;
 
 /// List the history between two commits
 pub use crate::core::v_latest::commits::list_between;
@@ -248,56 +238,62 @@ pub fn search_entries(
     core::v_latest::commits::search_entries(repo, commit, pattern)
 }
 
-/// List paginated commits starting from the given revision
+/// List one page of `commit`'s history, newest first
 pub async fn list_from_paginated(
     repo: &LocalRepository,
-    revision: &str,
+    commit: Commit,
     pagination: PaginateOpts,
 ) -> Result<PaginatedCommits, OxenError> {
+    list_page(repo, pagination, move |repo, skip, limit| {
+        list_from_paginated_impl(repo, commit, skip, limit)
+    })
+    .await
+}
+
+/// List one page of the commits `head` reaches, newest first, down to and including `base`, each
+/// looked up by commit id alone as in [`revisions::get_commit_range`]
+pub async fn list_between_paginated(
+    repo: &LocalRepository,
+    base: &str,
+    head: &str,
+    pagination: PaginateOpts,
+) -> Result<PaginatedCommits, OxenError> {
+    let (base, head) = (base.to_string(), head.to_string());
+    list_page(repo, pagination, move |repo, skip, limit| {
+        let (base, head) = revisions::get_commit_range(repo, &base, &head)?;
+        list_recursive_paginated(repo, head, skip, limit, Some(&base), None)
+    })
+    .await
+}
+
+/// Run `list` off the async worker with the skip and limit `pagination` selects, and page its
+/// commits and the total it reports. A page past the end of any history is empty.
+async fn list_page(
+    repo: &LocalRepository,
+    pagination: PaginateOpts,
+    list: impl FnOnce(&LocalRepository, usize, usize) -> Result<(Vec<Commit>, usize), OxenError>
+    + Send
+    + 'static,
+) -> Result<PaginatedCommits, OxenError> {
     let repo = repo.clone();
-    let revision = revision.to_string();
     tasks::spawn_blocking(move || {
-        let _perf = crate::perf_guard!("commits::list_from_paginated");
+        let (commits, total_entries) = list(&repo, pagination.skip(), pagination.page_size)?;
 
-        // Calculate skip and limit based on pagination parameters
-        let skip = if pagination.page_num == 0 {
-            0
-        } else {
-            (pagination.page_num - 1) * pagination.page_size
-        };
-        let limit = pagination.page_size;
-
-        let _perf_list = crate::perf_guard!("commits::list_from_paginated_optimized");
-        let (commits, total_entries, cached) =
-            core::v_latest::commits::list_from_paginated_impl(&repo, &revision, skip, limit)?;
-        log::info!(
-            "list_from_paginated {} got {} commits out of {} total (cached: {})",
-            revision,
-            commits.len(),
-            total_entries,
-            cached
-        );
-        drop(_perf_list);
-
-        // Calculate pagination metadata
         let total_pages = if pagination.page_size > 0 {
-            (total_entries as f64 / pagination.page_size as f64).ceil() as usize
+            total_entries.div_ceil(pagination.page_size)
         } else {
             0
         };
 
-        let pagination = crate::view::Pagination {
-            page_size: pagination.page_size,
-            page_number: pagination.page_num,
-            total_pages,
-            total_entries,
-        };
-
-        Ok(PaginatedCommits {
-            status: StatusMessage::resource_found(),
+        Ok(PaginatedCommits::success(
             commits,
-            pagination,
-        })
+            Pagination {
+                page_size: pagination.page_size,
+                page_number: pagination.page_num,
+                total_pages,
+                total_entries,
+            },
+        ))
     })
     .await?
 }
@@ -322,15 +318,16 @@ pub async fn list_by_path_from_paginated(
     .await?
 }
 
-pub use crate::core::v_latest::commits::count_from;
-
 #[cfg(test)]
 mod tests {
+    use crate::core::v_latest::commits::count_from;
+    use crate::repositories::branches;
+    use crate::repositories::revisions;
     use crate::test;
+    use std::collections::HashMap;
     use std::path::Path;
     use std::sync::Barrier;
 
-    use crate::constants::DEFAULT_BRANCH_NAME;
     use crate::error::OxenError;
     use crate::model::EntryDataType;
     use crate::model::MerkleHash;
@@ -760,9 +757,9 @@ mod tests {
         repositories::commit(repo, name)
     }
 
-    // Brute-force reference: every commit reachable from `id`, via the plain walk.
-    fn reachable_ids(repo: &LocalRepository, id: &str) -> HashSet<String> {
-        repositories::commits::list_from(repo, id)
+    // Brute-force reference: every commit reachable from `commit`, via the plain walk.
+    fn reachable_ids(repo: &LocalRepository, commit: &Commit) -> HashSet<String> {
+        list_from(repo, commit)
             .unwrap()
             .into_iter()
             .map(|c| c.id)
@@ -835,7 +832,7 @@ mod tests {
     async fn assert_all_pairs(repo: &LocalRepository, commits: &[&Commit]) {
         let reachable: HashMap<String, HashSet<String>> = commits
             .iter()
-            .map(|c| (c.id.clone(), reachable_ids(repo, &c.id)))
+            .map(|c| (c.id.clone(), reachable_ids(repo, c)))
             .collect();
         for base in commits {
             for head in commits {
@@ -869,7 +866,7 @@ mod tests {
             // lists: two push paths reverse them before use and one does not. Pinned so a swap
             // between list_from and list_between fails loudly instead of quietly retargeting a
             // repair.
-            let from = repositories::commits::list_from(&repo, &c.id)?;
+            let from = list_from(&repo, &c)?;
             assert_eq!(
                 from.first().map(|x| x.id.as_str()),
                 Some(c.id.as_str()),
@@ -889,6 +886,23 @@ mod tests {
                 vec![b.id.as_str(), a.id.as_str()],
                 "list_between must yield the head commit first, before any caller reverses it"
             );
+
+            // A range's ends are looked up by commit id alone, so a branch name and an id no
+            // commit has are not found.
+            let (base, head) = revisions::get_commit_range(&repo, &a.id, &b.id)?;
+            assert_eq!(
+                (base.id.as_str(), head.id.as_str()),
+                (a.id.as_str(), b.id.as_str())
+            );
+            let missing = "0123456789abcdef0123456789abcdef";
+            for (base, head) in [("main", b.id.as_str()), (a.id.as_str(), missing)] {
+                let err = revisions::get_commit_range(&repo, base, head)
+                    .expect_err("one end is not a commit's id");
+                assert!(
+                    matches!(err, OxenError::RevisionNotFound(_)),
+                    "{base}..{head}: {err:?}"
+                );
+            }
 
             let range = repositories::commits::list_between_exclusive(&repo, &a, &c).await?;
             let ids: HashSet<String> = range.iter().map(|x| x.id.clone()).collect();
@@ -1366,7 +1380,7 @@ A: Oxen.ai
             let full_other_path_1 = repo.path.join(&other_file_path_1);
             util::fs::write_to_path(&full_other_path_1, "Some other content")?;
             repositories::add(&repo, &full_other_path_1).await?;
-            let _commit_b = repositories::commit(&repo, "Add other_file_1.txt")?;
+            let commit_b = repositories::commit(&repo, "Add other_file_1.txt")?;
 
             // Commit c: Modify target_file
             util::fs::write_to_path(&full_target_path, "Modified content 1")?;
@@ -1377,7 +1391,7 @@ A: Oxen.ai
             let full_dummy_dir_path = repo.path.join(&dummy_dir_path);
             util::fs::create_dir_all(&full_dummy_dir_path)?;
             repositories::add(&repo, &full_dummy_dir_path).await?;
-            let _commit_d = repositories::commit(&repo, "Add dummy dir")?;
+            let commit_d = repositories::commit(&repo, "Add dummy dir")?;
 
             // Commit e: modify target_file.txt
             util::fs::write_to_path(&full_target_path, "Modified content 2")?;
@@ -1431,6 +1445,36 @@ A: Oxen.ai
             let ids: Vec<&str> = second.commits.iter().map(|c| c.id.as_str()).collect();
             assert_eq!(ids, [commit_a.id.as_str()]);
             assert!(!second.has_more, "commit a is the path's first commit");
+
+            // A branch named like a commit's id leaves the walk on the commits themselves, whether
+            // the id is a parent pushed after a change (d), the commit a skip lands on (c), or the
+            // parent whose node a change is compared against (b).
+            let expected_ids = [
+                commit_e.id.as_str(),
+                commit_c.id.as_str(),
+                commit_a.id.as_str(),
+            ];
+            for (branch_name, target) in [
+                (&commit_d.id, &commit_b),
+                (&commit_c.id, &commit_b),
+                (&commit_b.id, &commit_c),
+            ] {
+                branches::create(&repo, branch_name, &target.id)?;
+                let page = list_by_path_from_paginated(
+                    &repo,
+                    &head_commit,
+                    &target_file_path,
+                    PaginateOpts::default(),
+                )
+                .await?;
+                let ids: Vec<&str> = page.commits.iter().map(|c| c.id.as_str()).collect();
+                assert_eq!(
+                    ids, expected_ids,
+                    "with a branch {branch_name} at {}",
+                    target.id
+                );
+                branches::force_delete(&repo, branch_name)?;
+            }
 
             let err = repositories::commits::list_by_path_from_paginated(
                 &repo,
@@ -1717,7 +1761,7 @@ A: Oxen.ai
             let e_path = repo.path.join("e.txt");
             util::fs::write_to_path(&e_path, "e")?;
             repositories::add(&repo, &e_path).await?;
-            repositories::commit(&repo, "Commit E")?;
+            let feature_tip = repositories::commit(&repo, "Commit E")?;
 
             // Back to main, create commits C, D
             repositories::checkout(&repo, &main_branch.name).await?;
@@ -1729,11 +1773,11 @@ A: Oxen.ai
             let d_path = repo.path.join("d.txt");
             util::fs::write_to_path(&d_path, "d")?;
             repositories::add(&repo, &d_path).await?;
-            repositories::commit(&repo, "Commit D")?;
+            let main_tip = repositories::commit(&repo, "Commit D")?;
 
             // Warm the cache for both branch tips before merging
-            let (main_count, _) = repositories::commits::count_from(&repo, &main_branch.name)?;
-            let (feature_count, _) = repositories::commits::count_from(&repo, merge_branch_name)?;
+            let main_count = count_from(&repo, &main_tip)?;
+            let feature_count = count_from(&repo, &feature_tip)?;
 
             // main: init -> A -> C -> D = 4 commits
             assert_eq!(main_count, 4, "main branch should have 4 commits");
@@ -1747,7 +1791,7 @@ A: Oxen.ai
             assert_eq!(merge_commit.parent_ids.len(), 2);
 
             // Verify count_from on merge commit
-            let (merge_count, _) = repositories::commits::count_from(&repo, &merge_commit.id)?;
+            let merge_count = count_from(&repo, &merge_commit)?;
 
             // Total unique commits: init, A, B, C, D, E, M = 7
             assert_eq!(
@@ -1756,7 +1800,7 @@ A: Oxen.ai
             );
 
             // Also verify that list_from returns the same number
-            let all_commits = repositories::commits::list_from(&repo, &merge_commit.id)?;
+            let all_commits = list_from(&repo, &merge_commit)?;
             assert_eq!(
                 all_commits.len(),
                 7,
@@ -1807,6 +1851,7 @@ A: Oxen.ai
         // commit-count cache's RocksDB lock.
         test::run_one_commit_local_repo_test_async(|repo| async move {
             const CALLERS: usize = 8;
+            let head = head_commit(&repo)?;
             // Every caller enters count_from at the same moment.
             let barrier = Barrier::new(CALLERS);
             let results = std::thread::scope(|scope| {
@@ -1814,7 +1859,7 @@ A: Oxen.ai
                     .map(|_| {
                         scope.spawn(|| {
                             barrier.wait();
-                            repositories::commits::count_from(&repo, DEFAULT_BRANCH_NAME)
+                            count_from(&repo, &head)
                         })
                     })
                     .collect();
@@ -1825,8 +1870,7 @@ A: Oxen.ai
             });
 
             for result in results {
-                let (count, _) = result?;
-                assert_eq!(count, 1, "the one-commit repo should always count 1");
+                assert_eq!(result?, 1, "the one-commit repo should always count 1");
             }
 
             Ok(())
@@ -1863,18 +1907,18 @@ A: Oxen.ai
             let feat_path = repo.path.join("feature.txt");
             util::fs::write_to_path(&feat_path, "feature")?;
             repositories::add(&repo, &feat_path).await?;
-            repositories::commit(&repo, "Feature commit")?;
+            let feature_tip = repositories::commit(&repo, "Feature commit")?;
 
             // Back to main, add one more commit
             repositories::checkout(&repo, &main_branch.name).await?;
             let main_path = repo.path.join("main_only.txt");
             util::fs::write_to_path(&main_path, "main only")?;
             repositories::add(&repo, &main_path).await?;
-            repositories::commit(&repo, "Main-only commit")?;
+            let main_tip = repositories::commit(&repo, "Main-only commit")?;
 
             // Warm cache for both branches
-            let (main_count, _) = repositories::commits::count_from(&repo, &main_branch.name)?;
-            let (feature_count, _) = repositories::commits::count_from(&repo, merge_branch_name)?;
+            let main_count = count_from(&repo, &main_tip)?;
+            let feature_count = count_from(&repo, &feature_tip)?;
             assert_eq!(main_count, 7, "main: init + 5 shared + 1 main-only = 7");
             assert_eq!(feature_count, 7, "feature: init + 5 shared + 1 feature = 7");
 
@@ -1883,10 +1927,10 @@ A: Oxen.ai
                 .await?
                 .expect("merge should produce a commit");
 
-            let (merge_count, _) = repositories::commits::count_from(&repo, &merge_commit.id)?;
+            let merge_count = count_from(&repo, &merge_commit)?;
 
             // Unique: init + 5 shared + main_only + feat + merge = 9
-            let all_commits = repositories::commits::list_from(&repo, &merge_commit.id)?;
+            let all_commits = list_from(&repo, &merge_commit)?;
             assert_eq!(
                 merge_count,
                 all_commits.len(),
@@ -1932,8 +1976,8 @@ A: Oxen.ai
                 .await?
                 .expect("merge should produce a commit");
 
-            let (merge_count, _) = repositories::commits::count_from(&repo, &merge_commit.id)?;
-            let all_commits = repositories::commits::list_from(&repo, &merge_commit.id)?;
+            let merge_count = count_from(&repo, &merge_commit)?;
+            let all_commits = list_from(&repo, &merge_commit)?;
 
             // init, A, B, C, M = 5
             assert_eq!(

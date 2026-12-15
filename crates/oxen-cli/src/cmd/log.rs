@@ -6,8 +6,10 @@ use minus::Pager;
 use std::fmt::Write;
 use time::format_description;
 
-use liboxen::model::LocalRepository;
-use liboxen::repositories;
+use liboxen::error::OxenError;
+use liboxen::model::{Commit, LocalRepository};
+use liboxen::repositories::commits;
+use liboxen::repositories::revisions;
 
 use crate::cmd::RunCmd;
 
@@ -31,7 +33,7 @@ impl RunCmd for LogCmd {
             .arg(
                 Arg::new("revision")
                     .long("revision")
-                    .help("The commit or branch id you want to get history from. Defaults to main.")
+                    .help("A branch name, a commit id, or a range of two commit ids (`base..head`). Defaults to HEAD.")
                     .action(clap::ArgAction::Set),
             )
             .arg(
@@ -59,6 +61,18 @@ impl RunCmd for LogCmd {
     }
 }
 
+/// The history `revision` selects: a `base..head` range of commit ids, or a branch name or commit
+/// id and everything it reaches
+fn history_of(repo: &LocalRepository, revision: &str) -> Result<Vec<Commit>, OxenError> {
+    if let Some((base, head)) = revisions::parse_two_dot(revision)? {
+        let (base_commit, head_commit) = revisions::get_commit_range(repo, &base, &head)?;
+        return commits::list_between(repo, &base_commit, &head_commit);
+    }
+    let commit = revisions::get(repo, revision)?
+        .ok_or_else(|| OxenError::RevisionNotFound(revision.into()))?;
+    commits::list_from(repo, &commit)
+}
+
 impl LogCmd {
     pub async fn log_commits(
         &self,
@@ -66,12 +80,8 @@ impl LogCmd {
         revision: Option<String>,
         num_commits: usize,
     ) -> Result<(), anyhow::Error> {
-        let revision = match revision {
-            Some(revision) => revision,
-            None => repositories::commits::head_commit(repo)?.id,
-        };
-        let commits = repositories::commits::list_from(repo, &revision)?;
-        let commits = commits.iter().take(num_commits);
+        let history = history_of(repo, revision.as_deref().unwrap_or("HEAD"))?;
+        let history = history.iter().take(num_commits);
 
         // Fri, 21 Oct 2022 16:08:39 -0700
         let format = format_description::parse_borrowed::<1>(
@@ -80,7 +90,7 @@ impl LogCmd {
 
         let mut output = Pager::new();
 
-        for commit in commits {
+        for commit in history {
             let commit_id_str = format!("commit {}", commit.id).yellow();
             write_to_pager(&mut output, &format!("{commit_id_str}\n"))?;
             write_to_pager(&mut output, &format!("Author: {}", commit.author))?;
@@ -98,5 +108,31 @@ impl LogCmd {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use liboxen::error::OxenError;
+    use liboxen::repositories::commits;
+    use liboxen::test::run_one_commit_local_repo_test_async;
+
+    use super::history_of;
+
+    #[tokio::test]
+    async fn test_log_history_of_a_revision() -> Result<(), OxenError> {
+        run_one_commit_local_repo_test_async(|repo| async move {
+            let head = commits::head_commit(&repo)?;
+            let range = format!("{}..{}", head.id, head.id);
+            let ids: Vec<String> = history_of(&repo, &range)?
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+            assert_eq!(ids, [head.id], "a range of two commit ids lists the range");
+            let err = history_of(&repo, "nope").expect_err("no branch or commit is named nope");
+            assert!(matches!(err, OxenError::RevisionNotFound(_)), "{err:?}");
+            Ok(())
+        })
+        .await
     }
 }

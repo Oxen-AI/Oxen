@@ -191,47 +191,10 @@ pub async fn parse_resource_async(
         .ok_or_else(|| OxenError::path_does_not_exist(resource).into())
 }
 
-/// Split a `base..head` or `base...head` string into base, head, and whether it used three-dot
-/// syntax. Three dots select the merge base of base and head (git's `base...head`), and two dots
-/// compare the two revisions directly. Head may carry a path after its revision, and dots in that
-/// path stay in head.
-pub fn parse_base_head(base_head: &str) -> Result<(String, String, bool), OxenError> {
-    // A revision never contains `..` or ends in `.` (`RefManager::is_invalid_branch_name` refuses
-    // both in a branch name, and a commit id is hex), so the first `..` ends base, and a dot right
-    // after it makes the range three-dot.
-    let Some((base, rest)) = base_head.split_once("..") else {
-        return Err(OxenError::basic_str(
-            "Could not parse commits. Format should be base..head or base...head",
-        ));
-    };
-    let (head, three_dot) = match rest.strip_prefix('.') {
-        Some(head) => (head, true),
-        None => (rest, false),
-    };
-    Ok((base.to_string(), head.to_string(), three_dot))
-}
-
-/// Split a `base..head` string into base and head, rejecting `base...head`. For callers that
-/// compare the two revisions directly and have no merge-base behavior to offer, so that a three-dot
-/// request is answered rather than silently treated as two-dot.
-pub fn parse_two_dot(base_head: &str) -> Result<(String, String), OxenHttpError> {
-    let (base, head, three_dot) = parse_base_head(base_head)?;
-    if three_dot {
-        return Err(OxenHttpError::BadRequest(
-            format!("Three-dot syntax is not supported here, use {base}..{head}").into(),
-        ));
-    }
-    Ok((base, head))
-}
-
-/// Split an optional `base..head` range. A bare revision yields no head. Three-dot syntax is
-/// rejected, as in [`parse_two_dot`].
-pub fn maybe_parse_two_dot(base_head: &str) -> Result<(String, Option<String>), OxenHttpError> {
-    if !base_head.contains("..") {
-        return Ok((base_head.to_string(), None));
-    }
-    let (base, head) = parse_two_dot(base_head)?;
-    Ok((base, Some(head)))
+/// The 400 for a `base_head` path parameter that holds no `..`, saying which form to use
+/// (`base..head`, or `base..head or base...head`)
+pub(crate) fn not_a_range(base_head: &str, accepted: &str) -> OxenHttpError {
+    OxenHttpError::BadRequest(format!("'{base_head}' is not a range, use {accepted}").into())
 }
 
 /// The commit a diff should compare from. Three dots select the merge base of the two revisions
@@ -354,39 +317,6 @@ mod tests {
         assert_eq!(client_oxen_version("PostmanRuntime/7.0.0"), None);
     }
 
-    #[test]
-    fn test_parse_base_head() {
-        // The third dot never bleeds into head, and dots in a path after head's revision stay in
-        // head.
-        for (base_head, expected) in [
-            ("main..feature", ("main", "feature", false)),
-            ("main...feature", ("main", "feature", true)),
-            (
-                "main..feature/a...b.csv",
-                ("main", "feature/a...b.csv", false),
-            ),
-            (
-                "main..feature/a..b.csv",
-                ("main", "feature/a..b.csv", false),
-            ),
-            (
-                "main..feature/dir.../a.csv",
-                ("main", "feature/dir.../a.csv", false),
-            ),
-            (
-                "main...feature/a...b.csv",
-                ("main", "feature/a...b.csv", true),
-            ),
-        ] {
-            let (base, head, three_dot) = parse_base_head(base_head).unwrap();
-            assert_eq!(
-                (base.as_str(), head.as_str(), three_dot),
-                expected,
-                "{base_head}"
-            );
-        }
-    }
-
     /// Builds `base` -> `main_tip` on main and `base` -> `feature_tip` on a branch, so the merge
     /// base of the two tips is the fork point rather than either tip.
     async fn forked_repo(repo: &LocalRepository) -> Result<(Commit, Commit, Commit), OxenError> {
@@ -438,23 +368,5 @@ mod tests {
             Ok(())
         })
         .await
-    }
-
-    #[test]
-    fn test_parse_two_dot_accepts_two_dots() {
-        let (base, head) = parse_two_dot("main..feature").unwrap();
-        assert_eq!(base, "main");
-        assert_eq!(head, "feature");
-    }
-
-    #[test]
-    fn test_parse_two_dot_rejects_three_dots() {
-        // Endpoints that compare the revisions directly have no merge-base behavior to offer, so
-        // a three-dot request has to be answered rather than quietly downgraded.
-        let err = parse_two_dot("main...feature").unwrap_err();
-        assert!(
-            matches!(err, OxenHttpError::BadRequest(_)),
-            "expected a bad request, got {err:?}"
-        );
     }
 }

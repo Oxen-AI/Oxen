@@ -100,7 +100,8 @@ mod tests {
     use crate::model::{Commit, LocalRepository, User};
     use crate::opts::DFOpts;
     use crate::repositories;
-    use crate::repositories::merge::merge_into_base;
+    use crate::repositories::merge::{lowest_common_ancestor_from_commits, merge_into_base};
+    use crate::repositories::{branches, tree};
     use crate::test;
     use crate::util;
 
@@ -298,6 +299,17 @@ mod tests {
             lca.id, y1.id,
             "the most recent merge base should win, as it does in git"
         );
+
+        // A branch named like mx's id walks no other history than mx's own.
+        branches::create(repo, &mx.id, &x1.id)?;
+        let lca = lowest_common_ancestor_from_commits(repo, &mx, &my)?
+            .expect("the two merges share history");
+        assert_eq!(
+            lca.id, y1.id,
+            "a branch named {} must not move the merge base",
+            mx.id
+        );
+        branches::force_delete(repo, &mx.id)?;
         Ok(())
     }
 
@@ -828,7 +840,7 @@ mod tests {
         let a_file = repo.path.join("a.txt");
         util::fs::write_to_path(&a_file, "a")?;
         repositories::add(repo, &a_file).await?;
-        repositories::commit(repo, "Adding a.txt")?;
+        let lca = repositories::commit(repo, "Adding a.txt")?;
 
         // Create feature branch and add a different file
         repositories::branches::create_checkout(repo, "feature")?;
@@ -842,7 +854,9 @@ mod tests {
         let c_file = repo.path.join("c.txt");
         util::fs::write_to_path(&c_file, "c")?;
         repositories::add(repo, &c_file).await?;
-        repositories::commit(repo, "Adding c.txt on main")?;
+        let base_commit = repositories::commit(repo, "Adding c.txt on main")?;
+        // A branch named like the base's id must not supply the tree the merge commit builds on.
+        branches::create(repo, &base_commit.id, &lca.id)?;
 
         // Re-fetch branches
         let merge_branch = repositories::branches::get_by_name(repo, "feature")?;
@@ -856,11 +870,18 @@ mod tests {
         assert_eq!(merge_commit.parent_ids.len(), 2);
         assert!(merge_commit.parent_ids.contains(&base_branch.commit_id));
         assert!(merge_commit.parent_ids.contains(&merge_branch.commit_id));
+        for file in ["a.txt", "b.txt", "c.txt"] {
+            assert!(
+                tree::get_node_by_path(repo, &merge_commit, Path::new(file))?.is_some(),
+                "the merge commit keeps {file} from the base and the merge branch"
+            );
+        }
 
         // Merge commit is attributed to the provided author.
         assert_eq!(merge_commit.author, test_author().name);
         assert_eq!(merge_commit.email, test_author().email);
 
+        branches::force_delete(repo, &base_commit.id)?;
         Ok(())
     }
 

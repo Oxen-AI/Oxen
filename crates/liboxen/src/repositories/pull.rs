@@ -55,6 +55,7 @@ mod tests {
     use crate::opts::RmOpts;
     use crate::repositories;
     use crate::repositories::LocalRepository;
+    use crate::repositories::{branches, commits};
     use crate::test;
     use crate::util;
     use std::path::Path;
@@ -173,6 +174,30 @@ mod tests {
                     util::fs::read_from_path(lagging_repo.path.join(party_ppl_filename))?,
                     "Wassup Party Ppl"
                 );
+                // Lagging again, a fetch of the whole history gets the file back from the remote
+                // head's history, not from that of a branch named like the head at an older commit
+                repositories::branches::update(
+                    &lagging_repo,
+                    constants::DEFAULT_BRANCH_NAME,
+                    &pushed_commit.id,
+                )?;
+                version_store.delete_version(&blob_hash).await?;
+                branches::create(&lagging_repo, &latest_commit.id, &pushed_commit.id)?;
+                let all_history = FetchOpts {
+                    all: true,
+                    ..FetchOpts::new()
+                };
+                repositories::fetch::fetch_branch(&lagging_repo, &all_history).await?;
+                assert!(
+                    version_store.version_exists(&blob_hash).await?,
+                    "the fetch of the whole history re-downloaded the version file"
+                );
+                branches::force_delete(&lagging_repo, &latest_commit.id)?;
+                let head = repositories::commits::head_commit(&lagging_repo)?;
+                assert_eq!(
+                    head.id, latest_commit.id,
+                    "the fetch moved main to the remote's head"
+                );
 
                 // The original pushes a branch with three more files. A clone of that branch
                 // has them until it checks out main, and a clone of main gets them by checking
@@ -282,8 +307,12 @@ mod tests {
                 // change down
                 util::fs::write_to_path(&party_ppl_path, "Late to the party")?;
                 repositories::add(&repo, &party_ppl_path).await?;
-                repositories::commit(&repo, "Modified party ppl contents")?;
+                let late = repositories::commit(&repo, "Modified party ppl contents")?;
                 repositories::push(&repo).await?;
+                // A branch in the clone named like the commit it pulls, at the clone's own head,
+                // does not stand in for that commit
+                let cloned_head = commits::head_commit(&cloned_repo)?;
+                branches::create(&cloned_repo, &late.id, &cloned_head.id)?;
                 repositories::pull(&cloned_repo).await?;
                 assert_eq!(
                     util::fs::read_from_path(&cloned_party_ppl_path)?,
@@ -292,7 +321,10 @@ mod tests {
                 let cloned_labels_path = cloned_repo.path.join("labels.txt");
                 util::fs::write_to_path(&cloned_labels_path, "messing up the labels")?;
                 repositories::add(&cloned_repo, &cloned_labels_path).await?;
-                repositories::commit(&cloned_repo, "I messed with the label file")?;
+                let messy = repositories::commit(&cloned_repo, "I messed with the label file")?;
+                // Nor does a branch named like the commit it pushes, at one older than the
+                // remote's head
+                branches::create(&cloned_repo, &messy.id, &pushed_commit.id)?;
                 repositories::push(&cloned_repo).await?;
                 repositories::pull(&repo).await?;
                 assert_eq!(

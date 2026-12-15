@@ -325,7 +325,7 @@ pub fn mergeability(
 }
 
 /// The commit `branch` points at.
-fn branch_head(repo: &LocalRepository, branch: &Branch) -> Result<Commit, OxenError> {
+pub(crate) fn branch_head(repo: &LocalRepository, branch: &Branch) -> Result<Commit, OxenError> {
     repositories::commits::get_by_id(repo, &branch.commit_id)?
         .ok_or_else(|| OxenError::RevisionNotFound(branch.commit_id.as_str().into()))
 }

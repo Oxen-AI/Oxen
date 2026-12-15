@@ -166,6 +166,10 @@ pub enum OxenError {
     #[error("No merge base between {base} and {head}")]
     NoMergeBase { base: String, head: String },
 
+    /// A `base...head` range was given where only `base..head` is supported.
+    #[error("Three-dot syntax is not supported here, use {base}..{head}")]
+    ThreeDotRangeUnsupported { base: String, head: String },
+
     /// The repository is empty: it has no commits.
     #[error("No commits found.")]
     NoCommitsFound,
@@ -1223,6 +1227,7 @@ impl OxenError {
             OxenError::JsonCellsOverLimit { .. } => true,
             OxenError::MalformedArrowFile(_) | OxenError::MalformedParquetFile(_) => true,
             OxenError::InvalidTreePath(_) => true,
+            OxenError::ThreeDotRangeUnsupported { .. } => true,
             OxenError::InvalidCommitArchiveEntry(_) => true,
             OxenError::InvalidRepoName(_) | OxenError::InvalidNamespaceName(_) => true,
             OxenError::VersionUploadRefused(_) => true,

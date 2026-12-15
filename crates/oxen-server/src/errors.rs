@@ -461,6 +461,10 @@ impl error::ResponseError for OxenHttpError {
                         HttpResponse::PayloadTooLarge()
                             .json(StatusMessageDescription::bad_request(error.to_string()))
                     }
+                    OxenError::ThreeDotRangeUnsupported { .. } => {
+                        tracing::warn!(exception.message = %error, "Refused a three-dot range");
+                        OxenHttpError::BadRequest(error.to_string().into()).error_response()
+                    }
                     OxenError::NoMergeBase { base, head } => {
                         log::debug!("No merge base between {base} and {head}");
                         let error_json = json!({
