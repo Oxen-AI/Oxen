@@ -9,13 +9,15 @@ pub fn rows() -> Scope {
             "/resource/{path:.*}",
             web::post().to(controllers::workspaces::data_frames::rows::create),
         )
-        .route(
-            "/{row_id}/resource/{path:.*}",
-            web::put().to(controllers::workspaces::data_frames::rows::update),
-        )
+        // Registered before the single-row PUT below, whose `{row_id}` would otherwise take the
+        // `resource` directory at the start of a batch update's path for a row id.
         .route(
             "/resource/{path:.*}",
             web::put().to(controllers::workspaces::data_frames::rows::batch_update),
+        )
+        .route(
+            "/{row_id}/resource/{path:.*}",
+            web::put().to(controllers::workspaces::data_frames::rows::update),
         )
         .route(
             "/{row_id}/resource/{path:.*}",
