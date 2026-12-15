@@ -213,7 +213,7 @@ mod tests {
     #[tokio::test]
     async fn test_remote_branches() -> Result<(), OxenError> {
         test::run_empty_remote_repo_test(|mut local_repo, remote_repo| async move {
-            // A path holding a `versions` directory, the route's own suffix
+            // A path holding a directory named `versions`
             let versioned_path = Path::new("data").join("versions").join("new_file.csv");
             let new_file = local_repo.path.join(&versioned_path);
             util::fs::write_to_path(&new_file, "a,b\n1,2\n")?;
@@ -231,6 +231,12 @@ mod tests {
             // A branch whose name holds `versions/`, as the path does
             let versioned_branch = "release/versions/v2";
             create_from_branch(&remote_repo, versioned_branch, DEFAULT_BRANCH_NAME).await?;
+            let found = get_by_name(&remote_repo, versioned_branch).await?;
+            assert_eq!(
+                found.map(|branch| branch.name).as_deref(),
+                Some(versioned_branch),
+                "a branch whose name holds `versions/` is found by name"
+            );
             let result = list_entry_versions(
                 &remote_repo,
                 versioned_branch,

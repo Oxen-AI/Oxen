@@ -96,13 +96,6 @@ pub struct ColumnQuery {
     column: String,
 }
 
-pub async fn delete(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
-    let column = path_param(&req, "column_name")
-        .map_err(|_| OxenHttpError::BadRequest("Column name missing in path parameters".into()))?
-        .to_string();
-    delete_column(req, web::Query(ColumnQuery { column })).await
-}
-
 /// Delete a workspace data frame's column the query gives
 #[utoipa::path(
     delete,
@@ -118,7 +111,7 @@ pub async fn delete(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
     ),
     responses(
         (status = 200, description = "Column deleted, with the data frame's new schema", body = JsonDataFrameColumnResponse),
-        (status = 400, description = "The data frame is not indexed in the workspace, or the column could not be deleted"),
+        (status = 400, description = "No `column` query parameter, the data frame is not indexed in the workspace, or the column could not be deleted"),
         (status = 404, description = "Repository or workspace not found")
     )
 )]
@@ -184,13 +177,6 @@ pub async fn delete_column(
     Ok(HttpResponse::Ok().json(response))
 }
 
-pub async fn update(req: HttpRequest, body: String) -> Result<HttpResponse, OxenHttpError> {
-    let column = path_param(&req, "column_name")
-        .map_err(|_| OxenHttpError::BadRequest("Column name missing in path parameters".into()))?
-        .to_string();
-    update_column(req, web::Query(ColumnQuery { column }), body).await
-}
-
 /// Change a workspace data frame's column the query gives
 #[utoipa::path(
     put,
@@ -215,7 +201,7 @@ pub async fn update(req: HttpRequest, body: String) -> Result<HttpResponse, Oxen
     ),
     responses(
         (status = 200, description = "Column updated, with the data frame's new schema", body = JsonDataFrameColumnResponse),
-        (status = 400, description = "Invalid request body, or the data frame is not indexed in the workspace"),
+        (status = 400, description = "No `column` query parameter, an invalid request body, or the data frame is not indexed in the workspace"),
         (status = 404, description = "Repository or workspace not found")
     )
 )]
