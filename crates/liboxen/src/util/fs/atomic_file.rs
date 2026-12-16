@@ -633,16 +633,17 @@ impl AtomicPartsFile {
 /// Atomic publishes of many files under one directory, made durable together by
 /// [`publish`][Self::publish]: on macOS with two filesystem-wide syncs rather than two per file,
 /// and on Linux by syncing every file, and every directory from the batch's root down to each
-/// file, in parallel. The path to a file already in place is made durable too when the batch is
-/// told of it, since an earlier batch that failed or was interrupted can leave a file, or a
-/// directory above it, in place but not yet synced. Every target must be on one filesystem.
+/// file, in parallel, then each directory above the root on the same filesystem. The path to a
+/// file already in place is made durable too when the batch is told of it, since an earlier batch
+/// that failed or was interrupted can leave a file, or a directory above it, in place but not yet
+/// synced. Every target must be on one filesystem.
 /// Dropping the batch unpublished removes every temp file it wrote.
 pub(crate) struct AtomicFileBatch {
     pending: Mutex<Vec<PendingRename>>,
     /// The directory every target is under.
     root: PathBuf,
-    /// Each directory from `root`'s parent down to each target's own, synced on Linux once the
-    /// renames finish.
+    /// Each directory from `root` down to each target's own, synced on Linux once the renames
+    /// finish.
     dirs_to_sync: Mutex<HashSet<PathBuf>>,
 }
 
@@ -699,19 +700,13 @@ impl AtomicFileBatch {
         Ok(())
     }
 
-    /// Record each directory from the root's parent down to `target`'s own for the publish to sync.
+    /// Record each directory from the root down to `target`'s own for the publish to sync.
     fn record_path(&self, target: &Path) {
-        // A relative root with no parent stops at the root
-        let top = self
-            .root
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(&self.root);
         self.dirs_to_sync.lock().extend(
             target
                 .ancestors()
                 .skip(1)
-                .take_while(|dir| dir.starts_with(top))
+                .take_while(|dir| dir.starts_with(&self.root))
                 .map(Path::to_path_buf),
         );
     }
@@ -739,7 +734,35 @@ impl AtomicFileBatch {
             .try_for_each(PendingRename::rename)?;
         sync_filesystem(&self.root)?;
         #[cfg(target_os = "linux")]
-        dirs.into_par_iter().try_for_each(|dir| sync_path(&dir))?;
+        {
+            use std::io::ErrorKind;
+            use std::os::unix::fs::MetadataExt;
+
+            dirs.into_par_iter().try_for_each(|dir| sync_path(&dir))?;
+            // So a crash can't lose the path to the root, which an earlier publish may have created
+            // and left unsynced. A directory on another filesystem can't lose it, and one this
+            // process can't read is one it didn't create.
+            let root = super::canonicalize(&self.root)?;
+            let device = root
+                .metadata()
+                .map_err(|err| OxenError::file_error(&root, err))?
+                .dev();
+            for dir in root.ancestors().skip(1) {
+                let metadata = dir
+                    .metadata()
+                    .map_err(|err| OxenError::file_error(dir, err))?;
+                if metadata.dev() != device {
+                    break;
+                }
+                match File::open(dir) {
+                    Ok(file) => file
+                        .sync_all()
+                        .map_err(|err| OxenError::file_error(dir, err))?,
+                    Err(err) if err.kind() == ErrorKind::PermissionDenied => {}
+                    Err(err) => return Err(OxenError::file_error(dir, err)),
+                }
+            }
+        }
         #[cfg(not(target_os = "linux"))]
         drop(dirs);
         Ok(())
@@ -1636,17 +1659,12 @@ mod tests {
             }
             let nested = out.join("new").join("deeper").join("nested.bin");
             batch.copy_from(AtomicFile::new(&nested), &srcs[0])?;
-            let path_to_nested: HashSet<_> = [
-                out.join("new").join("deeper"),
-                out.join("new"),
-                out.clone(),
-                dir.to_path_buf(),
-            ]
-            .into();
+            let path_to_nested: HashSet<_> =
+                [out.join("new").join("deeper"), out.join("new"), out.clone()].into();
             assert_eq!(
                 *batch.dirs_to_sync.lock(),
                 path_to_nested,
-                "a publish syncs each directory from the root's parent to each target's own"
+                "a publish syncs each directory from the root to each target's own"
             );
             batch.publish()?;
             assert_eq!(
