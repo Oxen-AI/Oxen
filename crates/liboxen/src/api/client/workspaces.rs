@@ -254,6 +254,11 @@ mod tests {
             assert_eq!(list(&remote_repo).await?.len(), 3);
             delete(&remote_repo, "unnamed_id").await?;
             assert!(get(&remote_repo, "unnamed_id").await?.is_none());
+            let deleted = delete(&remote_repo, "named2").await?;
+            assert_eq!(
+                deleted.id, "named_id2",
+                "a workspace deleted by name comes back with its own id"
+            );
 
             // A commit closes an unnamed workspace and keeps a named one
             create(&remote_repo, DEFAULT_BRANCH_NAME, "commit_unnamed_id").await?;
