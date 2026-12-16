@@ -36,6 +36,7 @@ use comfy_table::Table;
 use indicatif::ProgressBar;
 use serde_json::Value;
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::{Path, PathBuf};
 
@@ -101,6 +102,7 @@ impl ByteSource<'_> {
 fn base_lazy_csv_reader(sources: ScanSources, dialect: CsvDialect) -> LazyCsvReader {
     let reader = LazyCsvReader::new_with_sources(sources);
     reader
+        .with_glob(false)
         .with_infer_schema_length(Some(CSV_INFER_SCHEMA_LENGTH))
         .with_ignore_errors(true)
         .with_has_header(true)
@@ -284,7 +286,16 @@ async fn csv_head(version: &StoredVersion, quote_char: Option<u8>) -> Result<Byt
 }
 
 fn scan_df_jsonl(source: &ByteSource, n_rows: Option<usize>) -> Result<LazyFrame, OxenError> {
-    lazy_jsonl_reader(source.scan_sources()?)
+    // Polars' JSON lines scan expands any path it is given as a glob pattern, so a path is scanned
+    // as the file it names, opened.
+    let sources = match source {
+        ByteSource::Path(path) => ScanSource::File(Arc::new(
+            File::open(path).map_err(|err| OxenError::file_open_error(path, err))?,
+        ))
+        .into_sources(),
+        ByteSource::Memory(_) | ByteSource::Stored(_) => source.scan_sources()?,
+    };
+    lazy_jsonl_reader(sources)
         .with_cloud_options(source.cloud_options())
         .with_n_rows(n_rows)
         .finish()
@@ -2437,7 +2448,7 @@ mod tests {
     #[tokio::test]
     async fn test_reads_a_path_as_the_file_it_names() -> Result<(), OxenError> {
         test::run_empty_dir_test_async(|dir| async move {
-            for extension in ["parquet", "arrow"] {
+            for extension in ["parquet", "arrow", "csv", "tsv", "jsonl", "ndjson"] {
                 let named = dir.join(format!("cache[1].{extension}"));
                 tabular::write_df(&mut df!("a" => [1i64])?, &named)?;
                 tabular::write_df(
