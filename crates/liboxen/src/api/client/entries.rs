@@ -92,11 +92,9 @@ pub async fn upload_entries(
 
     log::debug!("Uploading to {branch_name}");
 
-    // Create uniq workspace id. The server may ignore it and assign its own, so everything after
-    // this uses `workspace.id`.
-    let requested_id = uuid::Uuid::new_v4().to_string();
-    let workspace =
-        api::client::workspaces::create(remote_repo, &branch_name, &requested_id).await?;
+    // The server may assign its own id instead of this one.
+    let proposed_id = uuid::Uuid::new_v4().to_string();
+    let workspace = api::client::workspaces::create(remote_repo, &branch_name, proposed_id).await?;
 
     api::client::workspaces::files::add(
         remote_repo,
