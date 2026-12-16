@@ -2,11 +2,8 @@ pub mod chunks;
 pub mod uploads;
 
 use crate::errors::OxenHttpError;
-use crate::helpers::{
-    DerivedFileQuery, PartTooLarge, derived_file_response, get_repo, receive_part_bytes,
-    stored_file_response,
-};
-use crate::params::{app_data, parse_resource, path_param};
+use crate::helpers::{PartTooLarge, get_repo, receive_part_bytes};
+use crate::params::{app_data, path_param};
 use crate::tasks;
 
 use actix_multipart::Multipart;
@@ -18,8 +15,6 @@ use futures_util::{Stream, StreamExt, TryStreamExt as _, stream};
 use liboxen::core::repo_locks;
 use liboxen::error::OxenError;
 use liboxen::model::LocalRepository;
-use liboxen::model::metadata::metadata_image::ImgResize;
-use liboxen::repositories;
 use liboxen::storage::{VersionStore, VersionStream};
 use liboxen::util;
 use liboxen::view::versions::{
@@ -122,89 +117,6 @@ pub async fn clean(req: HttpRequest) -> Result<HttpResponse, OxenHttpError> {
         status: StatusMessage::resource_found(),
         result,
     }))
-}
-
-// TODO: Refactor places that call /file/{resource:*} to use this new version store download endpoint
-/// Download version file
-#[tracing::instrument(skip_all)]
-#[utoipa::path(
-    get,
-    path = "/api/repos/{namespace}/{repo_name}/versions/{resource}",
-    tag = "Version Files",
-    description = "Download a file by its resource path, with optional image resizing. A HEAD gets the same headers with no body, and never makes a resized image: one not made yet gets no Content-Length.",
-    params(
-        ("namespace" = String, Path, description = "The namespace of the repository", example = "ox"),
-        ("repo_name" = String, Path, description = "The name of the repository", example = "ImageNet-1k"),
-        ("resource" = String, Path, description = "The resource identifier (e.g., 'main/path/to/file.ext' or a commit ID/branch name followed by the file path)", example = "main/images/dog_1.jpg"),
-        ImgResize
-    ),
-    responses(
-        (status = 200, description = "File content returned as a stream. Content-Type matches the file's MIME type (e.g., image/jpeg), or the resized image's MIME type.",
-            body = Vec<u8>,
-            headers(
-                ("oxen-revision-id" = String, description = "The commit ID of the file version"),
-                ("ETag" = String, description = "The stored file's content hash, quoted. Absent on a resized image or a video thumbnail"),
-                ("Accept-Ranges" = String, description = "`bytes` for the stored file. Absent on a resized image or a video thumbnail")
-            )
-        ),
-        (status = 206, description = "The one byte range the Range header asked for, from the stored file. A Range with several ranges, or one that does not parse, gets the whole file with a 200. An If-Range that does not name the file's ETag also gets a 200", body = Vec<u8>,
-            headers(
-                ("Content-Range" = String, description = "The part sent and the file's size, as in `bytes 0-1023/4096`"),
-                ("ETag" = String, description = "The stored file's content hash, quoted"),
-                ("oxen-revision-id" = String, description = "The commit ID of the file version")
-            )
-        ),
-        (status = 304, description = "If-None-Match names the stored file's ETag, so the client's copy is current. No body",
-            headers(
-                ("ETag" = String, description = "The stored file's content hash, quoted")
-            )
-        ),
-        (status = 416, description = "The Range header asks for bytes past the end of the file",
-            headers(
-                ("Content-Range" = String, description = "The file's size, as in `bytes */4096`")
-            )
-        ),
-        (status = 400, description = "Width or height out of range"),
-        (status = 404, description = "Repository, commit, or file not found"),
-        (status = 415, description = "The file's image format is not supported for resizing"),
-    )
-)]
-pub async fn download(
-    req: HttpRequest,
-    query: web::Query<ImgResize>,
-) -> Result<HttpResponse, OxenHttpError> {
-    let app_data = app_data(&req)?;
-    let namespace = path_param(&req, "namespace")?.to_string();
-    let repo_name = path_param(&req, "repo_name")?.to_string();
-    let repo = get_repo(app_data, &namespace, &repo_name)?;
-    // This GET writes a resized derived blob on a cache miss (tech-debt ENG-1373); guard the whole
-    // handler so a stop-the-world op (migration/prune/fsck) blocks it.
-    let _write = repo_locks::begin_write(&repo)?;
-    let version_store = repo.version_store();
-    let resource = parse_resource(&req, &repo)?;
-    let commit = resource.commit.clone().ok_or(OxenHttpError::NotFound)?;
-    let path = resource.path.clone();
-
-    log::debug!("Download resource {namespace}/{repo_name}/{resource} version file");
-
-    let entry = repositories::entries::get_file(&repo, &commit, &path)?
-        .ok_or_else(|| OxenError::path_does_not_exist(path.clone()))?;
-    // This route serves resized images but no video thumbnails.
-    let ImgResize { width, height } = query.into_inner();
-    let derived = DerivedFileQuery {
-        width,
-        height,
-        timestamp: None,
-        thumbnail: None,
-    };
-    let tmp_dir = util::fs::oxen_hidden_dir(&repo.path).join("tmp");
-    if let Some(response) =
-        derived_file_response(&req, &version_store, &entry, &path, &derived, &tmp_dir).await?
-    {
-        return Ok(response);
-    }
-
-    stored_file_response(&req, version_store.as_ref(), &entry).await
 }
 
 /// Batch download version files
@@ -800,16 +712,15 @@ mod tests {
     use crate::services;
     use crate::test;
     use actix_multipart::test::create_form_data_payload_and_headers;
-    use actix_web::http::StatusCode;
     use actix_web::http::header;
-    use actix_web::{App, body, web, web::Bytes};
+    use actix_web::http::{Method, StatusCode};
+    use actix_web::{App, web, web::Bytes};
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use liboxen::constants::stream_segment_size;
     use liboxen::error::OxenError;
     use liboxen::repositories;
     use liboxen::util;
-    use liboxen::util::fs::AtomicFile;
     use liboxen::view::{ErrorFilesResponse, FileWithHash, StatusMessageDescription};
     use mime;
     use std::io::{Read, Write};
@@ -898,7 +809,7 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn test_controllers_versions_download_and_batch_upload() -> Result<(), OxenError> {
+    async fn test_controllers_versions_metadata_and_batch_transfers() -> Result<(), OxenError> {
         liboxen::test::init_test_env();
         let sync_dir = test::get_sync_dir()?;
         let namespace = "Testing-Namespace";
@@ -907,47 +818,21 @@ mod tests {
 
         util::fs::create_dir_all(repo.path.join("data"))?;
         let relative_path = "data/hello.txt";
-        let hello_file = repo.path.join(relative_path);
-        let file_content = "Hello";
-        util::fs::write_to_path(&hello_file, file_content)?;
-        let image_path = "data/pixel.png";
-        let image_file = repo.path.join(image_path);
-        let png_bytes = [
-            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
-            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99,
-            0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
-        ];
-        AtomicFile::new(&image_file).write(&png_bytes)?;
-        // JPEG data under a PNG name, which is resized to a PNG.
-        let misnamed_path = "data/jpeg-named.png";
-        image::RgbImage::new(1, 1)
-            .save_with_format(repo.path.join(misnamed_path), image::ImageFormat::Jpeg)?;
+        util::fs::write_to_path(repo.path.join(relative_path), "Hello")?;
         repositories::add(&repo, &repo.path.join("data")).await?;
         repositories::commit(&repo, "First commit")?;
 
+        // Every request goes through the routes the server registers under `/versions`.
         let app = actix_web::test::init_service(
             App::new()
                 .app_data(OxenAppData::new(sync_dir.clone()))
-                .route(
-                    "/oxen/{namespace}/{repo_name}/versions/{version_id}/metadata",
-                    web::get().to(controllers::versions::metadata),
-                )
-                .route(
-                    "/oxen/{namespace}/{repo_name}/versions/{resource:.*}",
-                    web::get().to(controllers::versions::download),
-                )
-                .route(
-                    "/oxen/{namespace}/{repo_name}/versions",
-                    web::post().to(controllers::versions::batch_upload),
-                ),
+                .service(web::scope("/oxen/{namespace}/{repo_name}").service(services::versions())),
         )
         .await;
-        let get = |uri: String| {
-            actix_web::test::TestRequest::get()
-                .uri(&uri)
-                .app_data(OxenAppData::new(sync_dir.to_path_buf()))
+        let request = |method: Method, uri: &str| {
+            actix_web::test::TestRequest::default()
+                .method(method)
+                .uri(uri)
                 .to_request()
         };
 
@@ -955,7 +840,7 @@ mod tests {
         // as the store, and one that could name a version file is answered as absent.
         for version_id in ["nonexistent", "zz"] {
             let uri = format!("/oxen/{namespace}/{repo_name}/versions/{version_id}/metadata");
-            let resp = actix_web::test::call_service(&app, get(uri)).await;
+            let resp = actix_web::test::call_service(&app, request(Method::GET, &uri)).await;
             assert_eq!(
                 resp.status(),
                 StatusCode::BAD_REQUEST,
@@ -965,111 +850,16 @@ mod tests {
         let uri = format!(
             "/oxen/{namespace}/{repo_name}/versions/abcdef0123456789abcdef0123456789/metadata"
         );
-        let resp = actix_web::test::call_service(&app, get(uri)).await;
+        let resp = actix_web::test::call_service(&app, request(Method::GET, &uri)).await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
+        // No route under `/versions` serves a file by revision and path, so a file the commit
+        // holds is not found there.
         let uri = format!("/oxen/{namespace}/{repo_name}/versions/main/{relative_path}");
-        let resp = actix_web::test::call_service(&app, get(uri)).await;
-        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
-        assert_eq!(
-            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
-            file_content.len().to_string().as_str()
-        );
-        assert_eq!(
-            resp.headers()
-                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
-                .unwrap(),
-            header::CONTENT_LENGTH.as_str()
-        );
-        let bytes = actix_http::body::to_bytes(resp.into_body()).await.unwrap();
-        assert_eq!(bytes, "Hello");
-
-        // A resized image's Content-Length is the length of the resized body.
-        let uri =
-            format!("/oxen/{namespace}/{repo_name}/versions/main/{image_path}?width=2&height=2");
-        let resp = actix_web::test::call_service(&app, get(uri)).await;
-        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
-        assert_eq!(
-            resp.headers()
-                .get(header::ACCESS_CONTROL_EXPOSE_HEADERS)
-                .unwrap(),
-            header::CONTENT_LENGTH.as_str()
-        );
-        let content_length = resp
-            .headers()
-            .get(header::CONTENT_LENGTH)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .parse::<usize>()
-            .unwrap();
-        let bytes = body::to_bytes(resp.into_body()).await.unwrap();
-        assert_eq!(content_length, bytes.len());
-        let resized = image::load_from_memory(&bytes).expect("the resized image decodes");
-        assert_eq!(
-            (resized.width(), resized.height()),
-            (1, 1),
-            "a size over the image's own gets the image at its own size"
-        );
-
-        // A resized image's Content-Type is the format it was encoded in, not the source's.
-        let uri =
-            format!("/oxen/{namespace}/{repo_name}/versions/main/{misnamed_path}?width=1&height=1");
-        let resp = actix_web::test::call_service(&app, get(uri)).await;
-        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
-        let content_type = resp.headers().get(header::CONTENT_TYPE).cloned();
-        let bytes = body::to_bytes(resp.into_body()).await.unwrap();
-        assert_eq!(
-            content_type.expect("a resized image should send its content type"),
-            image::guess_format(&bytes)
-                .expect("a resized image should be in a known format")
-                .to_mime_type()
-        );
-
-        // Through the routes the server registers, a HEAD answers with GET's headers and no body.
-        let routed = actix_web::test::init_service(
-            App::new()
-                .app_data(OxenAppData::new(sync_dir.clone()))
-                .service(web::scope("/oxen/{namespace}/{repo_name}").service(services::versions())),
-        )
-        .await;
-        let head = |uri: String| {
-            actix_web::test::TestRequest::default()
-                .method(actix_web::http::Method::HEAD)
-                .uri(&uri)
-                .to_request()
-        };
-        let uri = format!("/oxen/{namespace}/{repo_name}/versions/main/{relative_path}");
-        let resp = actix_web::test::call_service(&routed, head(uri)).await;
-        assert_eq!(resp.status(), StatusCode::OK, "HEAD of a version file");
-        assert_eq!(
-            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
-            file_content.len().to_string().as_str()
-        );
-        assert!(
-            resp.headers().contains_key(header::ETAG),
-            "HEAD sends the ETag"
-        );
-        let bytes = body::to_bytes(resp.into_body()).await.unwrap();
-        assert!(bytes.is_empty(), "HEAD sent {bytes:?}");
-
-        // A size up to 2048 is accepted, and one of zero or over 2048 is refused, on HEAD too.
-        for (query, status) in [
-            ("height=2048", actix_web::http::StatusCode::OK),
-            ("width=0", actix_web::http::StatusCode::BAD_REQUEST),
-            ("height=2049", actix_web::http::StatusCode::BAD_REQUEST),
-        ] {
-            let uri = format!("/oxen/{namespace}/{repo_name}/versions/main/{image_path}?{query}");
-            let resp = actix_web::test::call_service(&routed, head(uri.clone())).await;
-            assert_eq!(resp.status(), status, "HEAD {query}");
-            let resp = actix_web::test::call_service(&app, get(uri)).await;
-            assert_eq!(resp.status(), status, "{query}");
+        for method in [Method::GET, Method::HEAD] {
+            let resp = actix_web::test::call_service(&app, request(method.clone(), &uri)).await;
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{method}");
         }
-
-        let uri =
-            format!("/oxen/{namespace}/{repo_name}/versions/nonexistent_commit_id/{relative_path}");
-        let resp = actix_web::test::call_service(&app, get(uri)).await;
-        assert_eq!(resp.status(), actix_web::http::StatusCode::NOT_FOUND);
 
         let uri = format!("/oxen/{namespace}/{repo_name}/versions");
         let file_content = "Test Content";
@@ -1087,9 +877,7 @@ mod tests {
             Some("application/gzip".parse::<mime::Mime>().unwrap()),
             Bytes::from(compressed_bytes),
         );
-        let req = actix_web::test::TestRequest::post()
-            .uri(&uri)
-            .app_data(OxenAppData::new(sync_dir.to_path_buf()));
+        let req = actix_web::test::TestRequest::post().uri(&uri);
         let req = headers
             .into_iter()
             .fold(req, |req, hdr| req.insert_header(hdr))
@@ -1097,7 +885,7 @@ mod tests {
             .to_request();
 
         let resp = actix_web::test::call_service(&app, req).await;
-        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::OK);
         let bytes = actix_http::body::to_bytes(resp.into_body()).await.unwrap();
         let response: ErrorFilesResponse = serde_json::from_slice(&bytes)?;
         assert_eq!(response.status.status, "success");
@@ -1134,7 +922,6 @@ mod tests {
 
         let req = actix_web::test::TestRequest::post()
             .uri(&uri)
-            .app_data(OxenAppData::new(sync_dir.to_path_buf()))
             .insert_header((
                 header::CONTENT_TYPE,
                 format!("multipart/form-data; boundary={boundary}"),
@@ -1143,7 +930,7 @@ mod tests {
             .to_request();
 
         let resp = actix_web::test::call_service(&app, req).await;
-        assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::OK);
         let bytes = actix_http::body::to_bytes(resp.into_body()).await.unwrap();
         let response: ErrorFilesResponse = serde_json::from_slice(&bytes)?;
         assert_eq!(response.status.status, "success");
@@ -1216,9 +1003,7 @@ mod tests {
                 Some(content_type),
                 Bytes::from(part),
             );
-            let req = actix_web::test::TestRequest::post()
-                .uri(&uri)
-                .app_data(OxenAppData::new(sync_dir.to_path_buf()));
+            let req = actix_web::test::TestRequest::post().uri(&uri);
             let req = headers
                 .into_iter()
                 .fold(req, |req, hdr| req.insert_header(hdr))
@@ -1264,20 +1049,10 @@ mod tests {
                 .await?;
             batch_hashes.push(hash);
         }
-        let app = actix_web::test::init_service(
-            App::new()
-                .app_data(OxenAppData::new(sync_dir.clone()))
-                .route(
-                    "/oxen/{namespace}/{repo_name}/versions/batch-download",
-                    web::post().to(controllers::versions::batch_download),
-                ),
-        )
-        .await;
-        let req = actix_web::test::TestRequest::post()
-            .uri(&format!(
-                "/oxen/{namespace}/{repo_name}/versions/batch-download"
-            ))
-            .app_data(OxenAppData::new(sync_dir.to_path_buf()))
+        let batch_download = Method::from_bytes(b"QUERY").expect("QUERY is a valid method");
+        let req = actix_web::test::TestRequest::default()
+            .method(batch_download.clone())
+            .uri(&format!("/oxen/{namespace}/{repo_name}/versions"))
             .set_payload(test::gzip(
                 batch_hashes.join("\n").as_bytes(),
                 Compression::default(),
@@ -1349,11 +1124,9 @@ mod tests {
         // A batch download puts an empty marker in place of a file missing from the store and
         // finishes the archive.
         let missing = "deadbeefdeadbeefdeadbeefdeadbeef";
-        let req = actix_web::test::TestRequest::post()
-            .uri(&format!(
-                "/oxen/{namespace}/{repo_name}/versions/batch-download"
-            ))
-            .app_data(OxenAppData::new(sync_dir.to_path_buf()))
+        let req = actix_web::test::TestRequest::default()
+            .method(batch_download)
+            .uri(&format!("/oxen/{namespace}/{repo_name}/versions"))
             .set_payload(test::gzip(
                 format!("{missing}\n{}", batch_hashes[0]).as_bytes(),
                 Compression::default(),

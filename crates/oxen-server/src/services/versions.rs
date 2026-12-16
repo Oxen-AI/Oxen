@@ -40,16 +40,6 @@ pub fn versions() -> Scope {
             web::put().to(controllers::versions::uploads::upload_part),
         )
         .route(
-            // TODO: change the endpoint to /{version_id} for consistency and a more efficient download when client has the file hash
-            // For this change, a easy mapping from file_hash to file_node is needed.
-            "/{resource:.*}",
-            web::get().to(controllers::versions::download),
-        )
-        .route(
-            "/{resource:.*}",
-            web::head().to(controllers::versions::download),
-        )
-        .route(
             "/{version_id}/create",
             web::post().to(controllers::versions::chunks::create),
         )

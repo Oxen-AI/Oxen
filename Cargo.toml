@@ -25,10 +25,10 @@ linker_messages = "allow"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [workspace.dependencies]
-actix-http = "3.22.0"
+actix-http = "3.23.0"
 actix-multipart = "0.8.8"
 actix-multipart-test = "0.0.3"
-actix-web = { version = "4.22.0", features = ["rustls"] }
+actix-web = { version = "4.23.1", features = ["rustls"] }
 anyhow = "1.0.102"
 approx = "0.5.1"
 arrow = "=58.1.0"

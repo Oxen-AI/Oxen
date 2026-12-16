@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use utoipa::{IntoParams, ToSchema};
+use utoipa::ToSchema;
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, ToSchema)]
 pub enum ImgColorSpace {
@@ -34,7 +34,7 @@ pub struct MetadataImageImpl {
     pub color_space: Option<ImgColorSpace>,
 }
 
-#[derive(Deserialize, Debug, IntoParams, ToSchema)]
+#[derive(Debug)]
 pub struct ImgResize {
     /// Width of the resized image, from 1 to 2048 pixels. An image is never scaled past its own
     /// size.
