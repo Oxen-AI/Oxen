@@ -2645,8 +2645,12 @@ mod tests {
                     workspaces::commit(&workspace, &body("Delete all rows"), DEFAULT_BRANCH_NAME)
                         .await;
                 assert!(
-                    matches!(result, Err(OxenError::TabularExportMissingMetadata(_))),
-                    "commit of an empty {path:?} export must fail, got {result:?}"
+                    matches!(
+                        &result,
+                        Err(OxenError::TabularExportMissingMetadata(refused)) if refused == path
+                    ),
+                    "commit of an empty {path:?} export must fail, naming its repository path, \
+                     got {result:?}"
                 );
                 // The previously committed version must still be fully readable.
                 let file_node = tree::get_file_by_path(&repo, &commit, path)?

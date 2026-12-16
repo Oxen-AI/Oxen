@@ -486,6 +486,7 @@ async fn export_tabular_data_frames(
                         let new_staged_merkle_tree_node = compute_staged_merkle_tree_node(
                             workspace,
                             &exported_path,
+                            &node_path,
                             entry_status.clone(),
                             file_node.data_type().clone(),
                         )
@@ -588,16 +589,22 @@ async fn export_tabular_data_frames(
     Ok(new_dir_entries)
 }
 
+/// `path` is the exported file on disk, and `repo_path` its path in the repository, for errors.
 async fn compute_staged_merkle_tree_node(
     workspace: &Workspace,
-    path: &PathBuf,
+    path: &Path,
+    repo_path: &Path,
     status: StagedEntryStatus,
     data_type: EntryDataType,
 ) -> Result<StagedMerkleTreeNode, OxenError> {
     // This logic is copied from add.rs but add has some optimizations that make it hard to be reused here
     let (mtime, num_bytes, hash, mime_type, metadata, metadata_hash, combined_hash) = {
         let workspace_repo = workspace.workspace_repo.clone();
-        let (path, data_type) = (path.clone(), data_type.clone());
+        let (path, repo_path, data_type) = (
+            path.to_path_buf(),
+            repo_path.to_path_buf(),
+            data_type.clone(),
+        );
         tasks::spawn_blocking(move || {
             let metadata = util::fs::metadata(&path)?;
             let mtime = FileTime::from_last_modification_time(&metadata);
@@ -621,7 +628,7 @@ async fn compute_staged_merkle_tree_node(
                     if !tabular.tabular.schema.fields.is_empty()
             );
             if data_type == EntryDataType::Tabular && !has_columns {
-                return Err(OxenError::TabularExportMissingMetadata(path));
+                return Err(OxenError::TabularExportMissingMetadata(repo_path));
             }
 
             // Here we give priority to the staged schema, as it can contained metadata that was

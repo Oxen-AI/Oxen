@@ -1098,9 +1098,13 @@ impl error::ResponseError for OxenHttpError {
                         HttpResponse::InternalServerError().json(error_json)
                     }
                     OxenError::TabularExportMissingMetadata(path) => {
+                        tracing::warn!(
+                            oxen.file_path = ?path,
+                            "Commit refused, a data frame would have no columns"
+                        );
                         let error_json = json!({
                             "error": {
-                                "type": MSG_BAD_REQUEST,
+                                "type": "empty_data_frame",
                                 "title": "Cannot commit an empty data frame",
                                 "detail": format!(
                                     "The data frame '{}' has no rows to commit (it may be empty after row deletions), so it has no tabular schema. Add at least one row before committing.",

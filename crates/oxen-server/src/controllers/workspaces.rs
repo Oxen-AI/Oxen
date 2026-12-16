@@ -406,7 +406,7 @@ pub async fn mergeability(req: HttpRequest) -> Result<HttpResponse, OxenHttpErro
     ),
     responses(
         (status = 200, description = "Workspace committed successfully", body = CommitResponse),
-        (status = 400, description = "Invalid request body"),
+        (status = 400, description = "Invalid request body, or a staged data frame would be committed with no columns (error type `empty_data_frame`)"),
         (status = 404, description = "Workspace or branch not found"),
         (status = 409, description = "Conflict — a staged file also changed on the target branch since the workspace's base commit"),
         (status = 422, description = "Unprocessable Entity — the commit failed for another reason"),
@@ -459,7 +459,8 @@ pub async fn commit(req: HttpRequest, body: String) -> Result<HttpResponse, Oxen
         Err(
             err @ (OxenError::BranchNotFound(_)
             | OxenError::CommitIdTaken(_)
-            | OxenError::BranchHeadMismatch { .. }),
+            | OxenError::BranchHeadMismatch { .. }
+            | OxenError::TabularExportMissingMetadata(_)),
         ) => Err(err.into()),
         Err(err) => {
             // The 422 below already tells the caller they got this wrong, so `warn!` rather than
