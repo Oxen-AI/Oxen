@@ -166,7 +166,6 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::branches::create,
         crate::controllers::branches::delete,
         crate::controllers::branches::update,
-        crate::controllers::branches::list_entry_versions,
         crate::controllers::branches::list_file_versions,
         // Commits
         crate::controllers::commits::history,
@@ -187,7 +186,6 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
         crate::controllers::diff::commits,
         crate::controllers::diff::entries,
         crate::controllers::diff::dir_tree,
-        crate::controllers::diff::dir_entries,
         crate::controllers::diff::list_dir_entries,
         crate::controllers::diff::file,
         crate::controllers::diff::create_df_diff,

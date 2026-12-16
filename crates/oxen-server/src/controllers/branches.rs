@@ -337,35 +337,6 @@ pub struct BranchQuery {
     branch: String,
 }
 
-/// Get all versions of a file on a branch
-#[utoipa::path(
-    get,
-    path = "/api/repos/{namespace}/{repo_name}/branches/{branch_name}/versions/{path}",
-    tag = "Branches",
-    description = "List paginated historical versions of a file across commits on a branch, including schema hash for tabular files. Deprecated: a file under a directory named `versions` reaches the wrong branch and path, so use `GET /api/repos/{namespace}/{repo_name}/file_versions/{path}?branch=<name>`.",
-    params(
-        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
-        ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
-        ("branch_name" = String, Path, description = "Name of the branch", example = "main"),
-        ("path" = String, Path, description = "Path to the file or dir", example = "images/train.jpg"),
-        PageNumQuery
-    ),
-    responses(
-        (status = 200, description = "List of entry versions found", body = PaginatedEntryVersionsResponse),
-        (status = 404, description = "Repository, branch or path not found")
-    )
-)]
-#[deprecated(
-    note = "Replaced by GET /file_versions/{path}?branch=<name>, see docs/deprecations.md"
-)]
-pub async fn list_entry_versions(
-    req: HttpRequest,
-    page: web::Query<PageNumQuery>,
-) -> Result<HttpResponse, OxenHttpError> {
-    let branch = path_param(&req, "branch_name")?.to_string();
-    list_file_versions(req, page, web::Query(BranchQuery { branch })).await
-}
-
 /// List the versions of a file on a branch the query gives
 #[utoipa::path(
     get,

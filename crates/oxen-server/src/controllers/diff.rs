@@ -203,37 +203,6 @@ pub async fn dir_tree(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenH
     Ok(HttpResponse::Ok().json(response))
 }
 
-/// List changed files
-#[utoipa::path(
-    get,
-    path = "/api/repos/{namespace}/{repo_name}/compare/entries/{base_head}/dir/{dir}",
-    description = "List the files and sub-directories within a directory that have changed within a provided commit range. Deprecated: a directory under one named `dir` reaches the wrong revision and directory, so use `GET /api/repos/{namespace}/{repo_name}/compare/dir_entries/{base_head}?dir=<dir>`.",
-    tag = "Compare",
-    params(
-        ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
-        ("repo_name" = String, Path, description = "Name of the repository", example = "satellite-images"),
-        ("base_head" = String, Path, description = "The base and head revisions separated by '..', or '...' to diff from the merge base", example = "main...feature/add-labels"),
-        ("dir" = String, Path, description = "The directory path to list entries for", example = "data/test"),
-        ("page" = Option<usize>, Query, description = "Page number for pagination (starts at 1)"),
-        ("page_size" = Option<usize>, Query, description = "Page size for pagination")
-    ),
-    responses(
-        (status = 200, description = "Entries found successfully", body = CompareEntriesResponse),
-        (status = 400, description = "Not a base..head or base...head range"),
-        (status = 404, description = "Repository, revision, or directory not found")
-    )
-)]
-#[deprecated(
-    note = "Replaced by GET /compare/dir_entries/{base_head}?dir=<dir>, see docs/deprecations.md"
-)]
-pub async fn dir_entries(
-    req: HttpRequest,
-    page: web::Query<PageNumQuery>,
-) -> actix_web::Result<HttpResponse, OxenHttpError> {
-    let dir = PathBuf::from(path_param(&req, "dir")?);
-    list_dir_entries(req, page, web::Query(DirQuery { dir })).await
-}
-
 /// The directory whose changed entries are listed
 #[derive(Deserialize, Debug, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -968,18 +937,8 @@ mod tests {
             }
         };
 
-        // The deprecated versions route, kept until 0.72.0
-        let (status, body, uri) = get("branches/main/versions/file1.csv").await;
-        assert_eq!(status, StatusCode::OK, "{uri} answered {body}");
-        let versions: PaginatedEntryVersionsResponse = serde_json::from_str(&body)?;
-        assert_eq!(
-            versions.versions.versions.len(),
-            1,
-            "file1.csv has one version"
-        );
-
         // A directory under `dir` lists the changes below it, and the repository's root does with
-        // no `dir`, for a branch whose own name holds `/dir/`.
+        // no `dir` or through `compare/entries`, for a branch whose own name holds `/dir/`.
         let dir_branch = "release/dir/v2";
         branches::create_checkout(&repo, dir_branch)?;
         write_to_path(repo.path.join("data/dir/sub/file3.csv"), csv1)?;
@@ -1005,17 +964,13 @@ mod tests {
         for path in [
             format!("compare/dir_entries/{range}"),
             format!("compare/dir_entries/{range}?dir="),
+            format!("compare/entries/{range}"),
         ] {
             assert_eq!(
                 compare_entries(path).await,
                 ["data", "data/dir", "data/dir/sub", "data/dir/sub/file3.csv"]
             );
         }
-        // The deprecated route, kept until 0.72.0
-        assert_eq!(
-            compare_entries(format!("compare/entries/{range}/dir/data")).await,
-            ["data/dir", "data/dir/sub", "data/dir/sub/file3.csv"]
-        );
         repositories::checkout(&repo, "main").await?;
 
         repositories::branches::create_checkout(&repo, "feature")?;
