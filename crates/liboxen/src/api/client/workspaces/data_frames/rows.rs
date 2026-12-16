@@ -212,33 +212,31 @@ mod tests {
     use crate::error::OxenError;
     use crate::model::RemoteRepository;
     use crate::opts::DFOpts;
+    use crate::repositories;
     use crate::test;
+    use crate::util;
     use polars::prelude::AnyValue;
 
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use super::{add, batch_update, delete, get, update};
-
-    fn bbox_path() -> PathBuf {
-        Path::new("annotations")
-            .join("train")
-            .join("bounding_box.csv")
-    }
 
     async fn indexed_workspace(
         remote_repo: &RemoteRepository,
         workspace_id: &str,
+        path: &Path,
     ) -> Result<(), OxenError> {
         workspaces::create(remote_repo, DEFAULT_BRANCH_NAME, workspace_id).await?;
-        data_frames::index(remote_repo, workspace_id, bbox_path()).await?;
+        data_frames::index(remote_repo, workspace_id, path).await?;
         Ok(())
     }
 
     async fn staged_rows(
         remote_repo: &RemoteRepository,
         workspace_id: &str,
+        path: &Path,
     ) -> Result<Vec<Value>, OxenError> {
-        let df = data_frames::get(remote_repo, workspace_id, bbox_path(), &DFOpts::empty()).await?;
+        let df = data_frames::get(remote_repo, workspace_id, path, &DFOpts::empty()).await?;
         let data = df.data_frame.expect("an indexed data frame").view.data;
         Ok(data.as_array().expect("rows").clone())
     }
@@ -266,11 +264,11 @@ mod tests {
     #[tokio::test]
     async fn test_add_update_and_delete_rows_in_workspaces() -> Result<(), OxenError> {
         test::run_remote_repo_test_bounding_box_csv_pushed(|local_repo, remote_repo| async move {
-            let path = bbox_path();
+            let path = Path::new("annotations").join("train").join("bounding_box.csv");
 
             // Edit one row at a time
-            indexed_workspace(&remote_repo, "edits").await?;
-            let rows = staged_rows(&remote_repo, "edits").await?;
+            indexed_workspace(&remote_repo, "edits", &path).await?;
+            let rows = staged_rows(&remote_repo, "edits", &path).await?;
             let initial_count = rows.len();
             let first_id = row_id(&rows[0]);
             assert_eq!(get(&remote_repo, "edits", &path, &first_id).await?.data_frame.view.size.height, 1);
@@ -287,11 +285,12 @@ mod tests {
             let data = r#"{"file":"image1.jpg", "label": "dog", "min_x":13, "min_y":14, "width": 100, "height": 100}"#;
             let (_df, added_id) = add(&remote_repo, "edits", &path, data.to_string()).await?;
             assert!(added_id.is_some());
-            let rows = staged_rows(&remote_repo, "edits").await?;
+            let rows = staged_rows(&remote_repo, "edits", &path).await?;
             assert!(rows.iter().any(|row| row["file"] == "image1.jpg"), "the added row is staged");
 
             add(&remote_repo, "edits", &path, "{}".to_string()).await?;
-            assert_eq!(staged_rows(&remote_repo, "edits").await?.len(), initial_count + 1, "one deleted, two added");
+            let staged = staged_rows(&remote_repo, "edits", &path).await?;
+            assert_eq!(staged.len(), initial_count + 1, "one deleted, two added");
 
             let data = r#"{"id": 1, "name": "greg"}"#;
             let err = add(&remote_repo, "edits", &path, data.to_string())
@@ -304,15 +303,15 @@ mod tests {
                 .expect_err("a row for a workspace that does not exist is refused");
 
             // Update several rows at once, then again with a list column
-            indexed_workspace(&remote_repo, "batch").await?;
-            let rows = staged_rows(&remote_repo, "batch").await?;
+            indexed_workspace(&remote_repo, "batch", &path).await?;
+            let rows = staged_rows(&remote_repo, "batch", &path).await?;
             let ids: Vec<String> = rows.iter().take(3).map(row_id).collect();
             let updates = json!({"data": [
                 {"row_id": ids[0], "value": {"file": "cfxsx"}},
                 {"row_id": ids[1], "value": {"file": "yfcsx"}},
             ]});
             batch_update(&remote_repo, "batch", &path, updates.to_string()).await?;
-            let rows = staged_rows(&remote_repo, "batch").await?;
+            let rows = staged_rows(&remote_repo, "batch", &path).await?;
             for update in updates["data"].as_array().expect("updates") {
                 let row = rows.iter().find(|row| row[OXEN_ID_COL] == update["row_id"]).expect("row");
                 assert_eq!(row["file"], update["value"]["file"]);
@@ -331,16 +330,36 @@ mod tests {
                 {"row_id": ids[2], "value": {"file": "zxcvb", "embedding": [0.7, 0.8, 0.9]}},
             ]});
             batch_update(&remote_repo, "batch", &path, updates.to_string()).await?;
-            let rows = staged_rows(&remote_repo, "batch").await?;
+            let rows = staged_rows(&remote_repo, "batch", &path).await?;
             for update in updates["data"].as_array().expect("updates") {
                 let row = rows.iter().find(|row| row[OXEN_ID_COL] == update["row_id"]).expect("row");
                 assert_eq!(row["file"], update["value"]["file"]);
                 assert_eq!(row["embedding"], update["value"]["embedding"]);
             }
 
+            // Update several rows at once in a data frame under a top-level `resource` directory
+            let nested_path = Path::new("resource").join("labels.csv");
+            let nested_file = local_repo.path.join(&nested_path);
+            util::fs::write_to_path(&nested_file, "label\ncat\ndog\n")?;
+            repositories::add(&local_repo, &nested_file).await?;
+            repositories::commit(&local_repo, "Add a data frame under a resource directory")?;
+            repositories::push(&local_repo).await?;
+            indexed_workspace(&remote_repo, "nested", &nested_path).await?;
+            let rows = staged_rows(&remote_repo, "nested", &nested_path).await?;
+            let ids: Vec<String> = rows.iter().map(row_id).collect();
+            let updates = json!({"data": [
+                {"row_id": ids[0], "value": {"label": "bird"}},
+                {"row_id": ids[1], "value": {"label": "fish"}},
+            ]});
+            batch_update(&remote_repo, "nested", &nested_path, updates.to_string()).await?;
+            for (id, label) in ids.iter().zip(["bird", "fish"]) {
+                let row = get(&remote_repo, "nested", &nested_path, id).await?;
+                assert_eq!(row.data_frame.view.data[0]["label"], label);
+            }
+
             // Deleting a row added in the workspace leaves the data frame listed as modified,
             // since edits are applied rather than tracked
-            indexed_workspace(&remote_repo, "add-then-delete").await?;
+            indexed_workspace(&remote_repo, "add-then-delete", &path).await?;
             let mut opts = DFOpts::empty();
             opts.add_row = Some(
                 r#"{"file":"image2.jpg", "label": "cat", "min_x":13, "min_y":14, "width": 100, "height": 100}"#
