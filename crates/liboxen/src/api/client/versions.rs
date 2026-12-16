@@ -310,12 +310,13 @@ pub(crate) struct DownloadedBatch {
 /// `max_retries` attempts (at least one) with a growing wait between them until one succeeds or
 /// fails in a way retrying cannot fix. `entries` pairs each hash with the path it is for, which a
 /// directory destination writes to and errors report. A file the server has no version file for is
-/// returned in [`DownloadedBatch::missing`], with the rest stored.
+/// returned in [`DownloadedBatch::missing`], with the rest stored. Each file bound for a directory is
+/// read whole into memory, and the batch's are published together once it ends.
 #[tracing::instrument(skip_all)]
 pub(crate) async fn download_batch(
     remote_repo: &RemoteRepository,
     entries: &[(String, PathBuf)],
-    destination: &BatchDestination<'_>,
+    destination: &DownloadDestination,
 ) -> Result<DownloadedBatch, OxenError> {
     let attempts = (max_retries() as u64).max(1);
     let mut attempt = 1;
@@ -379,13 +380,13 @@ async fn request_batch(
     Ok(Archive::new(GzipDecoder::new(BufReader::new(reader))))
 }
 
-/// Where a batch download puts each file it receives.
-pub(crate) enum BatchDestination<'a> {
+/// Where a download puts each file it receives.
+#[derive(Clone)]
+pub(crate) enum DownloadDestination {
     /// A local version store, under each file's hash.
     VersionStore(Arc<dyn VersionStore>),
-    /// A directory, at each file's path, checked against its hash, for files small enough to read
-    /// into memory one at a time. The batch's files are published together once it ends.
-    Directory(&'a Path),
+    /// A directory, at each file's path, checked against its hash.
+    Directory(PathBuf),
 }
 
 /// How many files of a batch bound for a directory wait, read into memory, for the thread writing
@@ -447,12 +448,14 @@ enum BatchWriter<'a> {
 async fn try_download_batch(
     remote_repo: &RemoteRepository,
     entries: &[(String, PathBuf)],
-    destination: &BatchDestination<'_>,
+    destination: &DownloadDestination,
 ) -> Result<DownloadedBatch, OxenError> {
     let mut archive = request_batch(remote_repo, entries).await?;
     let mut writer = match destination {
-        BatchDestination::VersionStore(version_store) => BatchWriter::VersionStore(version_store),
-        BatchDestination::Directory(dst) => BatchWriter::Directory(DirectoryWriter::start(dst)),
+        DownloadDestination::VersionStore(version_store) => {
+            BatchWriter::VersionStore(version_store)
+        }
+        DownloadDestination::Directory(dst) => BatchWriter::Directory(DirectoryWriter::start(dst)),
     };
     let mut downloaded = DownloadedBatch {
         size: 0,
@@ -658,7 +661,7 @@ mod tests {
 
     use std::path::PathBuf;
 
-    use super::{BatchDestination, PartSent, download_batch, send_part};
+    use super::{DownloadDestination, PartSent, download_batch, send_part};
 
     #[tokio::test]
     async fn test_send_part_waits_out_a_429_and_reports_a_gone_upload() -> Result<(), OxenError> {
@@ -754,7 +757,7 @@ mod tests {
                 (hash.to_string(), PathBuf::from("data/whole.parquet")),
             ];
             let whole_len = path.metadata()?.len();
-            let destination = BatchDestination::VersionStore(local_repo.version_store());
+            let destination = DownloadDestination::VersionStore(local_repo.version_store());
             let downloaded = download_batch(&remote_repo, &batch, &destination).await?;
             assert_eq!(
                 downloaded.missing,
@@ -774,8 +777,12 @@ mod tests {
             );
 
             let dst = local_repo.path.join("download");
-            let downloaded =
-                download_batch(&remote_repo, &batch, &BatchDestination::Directory(&dst)).await?;
+            let downloaded = download_batch(
+                &remote_repo,
+                &batch,
+                &DownloadDestination::Directory(dst.clone()),
+            )
+            .await?;
             assert_eq!(
                 downloaded.missing,
                 batch[..1],

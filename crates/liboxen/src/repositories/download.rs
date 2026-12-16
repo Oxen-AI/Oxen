@@ -70,11 +70,15 @@ mod tests {
 
     use crate::constants::DEFAULT_BRANCH_NAME;
 
+    use crate::api::client::entries::{ChunkStore, download_large_file};
+    use crate::model::MerkleHash;
     use crate::repositories;
     use crate::test;
     use crate::util;
 
     use crate::constants;
+
+    use mockito::Matcher;
 
     #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
     #[tokio::test]
@@ -108,6 +112,10 @@ mod tests {
             for dir in ["a", "b"] {
                 test::populate_dir_with_txt_files(repo.path.join("data").join(dir), dir, 3)?;
             }
+            // And beside one of them, a file that downloads in chunks
+            let chunked_file = "data/a/chunked.bin";
+            let chunked_file_size = constants::stream_segment_size() as usize + 1;
+            std::fs::write(repo.path.join(chunked_file), vec![1u8; chunked_file_size])?;
 
             repositories::add(&repo, &repo.path).await?;
             let commit = repositories::commit(&repo, "adding text files and large file")?;
@@ -152,7 +160,7 @@ mod tests {
             // then fails listing each one it found missing
             let server = test::server_repo(&remote_repo)?;
             let mut deleted = Vec::new();
-            for path in ["data/a/a_1.txt", "data/b/b_2.txt"] {
+            for path in ["data/a/a_1.txt", chunked_file, "data/b/b_2.txt"] {
                 let hash = repositories::tree::get_node_by_path(&repo, &commit, path)?
                     .expect("the file is in the commit")
                     .file()?
@@ -172,7 +180,7 @@ mod tests {
             deleted.sort();
             assert_eq!(
                 files, deleted,
-                "the error lists the missing file of each directory"
+                "the error lists the missing files of each directory, the chunked one included"
             );
             for (dir, present) in [("a", [0, 2]), ("b", [0, 1])] {
                 for i in present {
@@ -187,6 +195,82 @@ mod tests {
                     );
                 }
             }
+
+            // So does a clone, which stores the files in its version store
+            let err = repositories::clone_url(&remote_repo.remote.url, repo.path.join("clone"))
+                .await
+                .expect_err("a clone with files missing on the server fails");
+            let OxenError::VersionFilesMissingOnServer { mut files } = err else {
+                panic!("the clone fails with the files the server lacks: {err:?}");
+            };
+            files.sort();
+            assert_eq!(files, deleted, "a clone's error lists the same files");
+
+            // And a download of either kind of file alone
+            for (hash, path) in deleted
+                .into_iter()
+                .filter(|(_, path)| path.starts_with("data/a"))
+            {
+                let err = download(&remote_repo, &path, &repo.path.join("alone"), &branch.name)
+                    .await
+                    .expect_err("a download of a file missing on the server fails");
+                let OxenError::VersionFilesMissingOnServer { files } = err else {
+                    panic!("the download fails with the file the server lacks: {err:?}");
+                };
+                assert_eq!(files, [(hash, path)], "the error lists the file asked for");
+            }
+
+            // A file whose second chunk the server refuses fails with the server's answer, and
+            // leaves no chunk behind
+            let mut server = mockito::Server::new_async().await;
+            let mut mocked = remote_repo.clone();
+            mocked.remote.url = format!("{}/ox/chunks", server.url());
+            let chunk_size = constants::stream_segment_size();
+            let mut answers = Vec::new();
+            for (offset, status, body) in [
+                (0, 200, "the first chunk"),
+                (
+                    chunk_size,
+                    400,
+                    r#"{"status":"error","status_message":"bad_request","status_description":"no such chunk"}"#,
+                ),
+            ] {
+                let answer = server
+                    .mock("GET", "/api/repos/ox/chunks/chunk/main/big.bin")
+                    .match_query(Matcher::UrlEncoded(
+                        "chunk_start".to_string(),
+                        offset.to_string(),
+                    ))
+                    .with_status(status)
+                    .with_body(body)
+                    .create_async()
+                    .await;
+                answers.push(answer);
+            }
+            let chunks_dir = repo.path.join("chunks");
+            let path = repo.path.join("big.bin");
+            let err = download_large_file(
+                &mocked,
+                Path::new("big.bin"),
+                "main",
+                chunk_size + 1,
+                MerkleHash::new(0),
+                ChunkStore::Directory {
+                    chunks_dir: chunks_dir.clone(),
+                    path: path.clone(),
+                },
+            )
+            .await
+            .expect_err("a download with a chunk refused fails");
+            for answer in answers {
+                answer.assert_async().await;
+            }
+            assert!(
+                matches!(&err, OxenError::HttpStatusError { message, .. } if message == "no such chunk"),
+                "the error carries the server's answer: {err:?}"
+            );
+            assert!(!chunks_dir.exists(), "the first chunk is removed");
+            assert!(!path.exists(), "no partial file is left");
 
             Ok(remote_repo)
         })

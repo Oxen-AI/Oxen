@@ -1,10 +1,12 @@
+use deadqueue::unlimited::Queue;
 use futures::future;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
-use crate::api::client::versions::{self, BatchDestination};
+use crate::api::client::entries::{self, ChunkStore};
+use crate::api::client::versions::{self, DownloadDestination};
 use crate::constants::{OXEN_HIDDEN_DIR, stream_segment_size};
 use crate::core::refs::with_ref_manager;
 use crate::core::v_latest::commits;
@@ -667,202 +669,8 @@ pub async fn pull_entries_to_versions_dir(
     let missing_entries = get_missing_entries_for_pull(&version_store, entries).await?;
     log::debug!("Pulling {} missing entries", missing_entries.len());
 
-    if missing_entries.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Some files may be much larger than others....so we can't just download them within a single body
-    // Hence we chunk and send the big ones, and bundle and download the small ones
-
-    let segment_size = stream_segment_size();
-
-    // For files at-or-below the streamed-transfer segment size, group them, zip them up, and
-    // transfer them as one batch.
-    let smaller_entries: Vec<CommitEntry> = missing_entries
-        .iter()
-        .filter(|e| e.num_bytes <= segment_size)
-        .map(|e| e.to_owned())
-        .collect();
-
-    // For files above the streamed-transfer segment size, split them into segments and download
-    // them in parallel.
-    let larger_entries: Vec<CommitEntry> = missing_entries
-        .iter()
-        .filter(|e| e.num_bytes > segment_size)
-        .map(|e| e.to_owned())
-        .collect();
-
-    let large_entries_sync = pull_large_entries(repo, remote_repo, larger_entries, progress_bar);
-
-    let small_entries_sync = pull_small_entries(repo, remote_repo, smaller_entries, progress_bar);
-
-    let missing = match tokio::join!(large_entries_sync, small_entries_sync) {
-        (Ok(()), Ok(missing)) => {
-            log::debug!("Successfully synced entries!");
-            missing
-        }
-        (Err(err), Ok(_)) | (Ok(()), Err(err)) => return Err(err),
-        (Err(large_err), Err(small_err)) => {
-            log::error!("Large entries sync also failed: {large_err}");
-            return Err(small_err);
-        }
-    };
-
-    Ok(missing)
-}
-
-async fn pull_large_entries(
-    repo: &LocalRepository,
-    remote_repo: &RemoteRepository,
-    entries: Vec<CommitEntry>,
-    progress_bar: &Arc<PullProgress>,
-) -> Result<(), OxenError> {
-    if entries.is_empty() {
-        return Ok(());
-    }
-    // Pull the large entries in parallel
-    type PieceOfWork = (LocalRepository, RemoteRepository, CommitEntry);
-    type TaskQueue = deadqueue::limited::Queue<PieceOfWork>;
-
-    log::debug!("Chunking and sending {} larger files", entries.len());
-    let entries: Vec<PieceOfWork> = entries
-        .iter()
-        .map(|e| (repo.to_owned(), remote_repo.to_owned(), e.to_owned()))
-        .collect();
-
-    let queue = Arc::new(TaskQueue::new(entries.len()));
-    for entry in entries.iter() {
-        queue.try_push(entry.to_owned()).unwrap();
-    }
-
-    let worker_count = concurrency::num_threads_for_items(entries.len());
-    log::debug!(
-        "worker_count {} entries len {}",
-        worker_count,
-        entries.len()
-    );
-    let mut handles = vec![];
-
-    for worker in 0..worker_count {
-        let queue = queue.clone();
-        let progress_bar = Arc::clone(progress_bar);
-        let handle: tokio::task::JoinHandle<Result<(), OxenError>> = tasks::spawn(async move {
-            loop {
-                let Some((repo, remote_repo, commit_entry)) = queue.try_pop() else {
-                    // reached end of queue
-                    break;
-                };
-                log::debug!("worker[{worker}] processing task...");
-
-                // Chunk and individual files
-                let remote_path = &commit_entry.path;
-
-                // Download to the tmp path, then copy over to the entries dir
-                api::client::entries::pull_large_entry(
-                    &repo,
-                    &remote_repo,
-                    remote_path,
-                    &commit_entry,
-                )
-                .await?;
-
-                log::debug!("Pulled large entry {remote_path:?} to versions dir");
-                progress_bar.add_bytes(commit_entry.num_bytes);
-                progress_bar.add_files(1);
-            }
-            Ok(())
-        });
-        handles.push(handle);
-    }
-    let join_results = future::join_all(handles).await;
-    for res in join_results {
-        match res {
-            Err(e) => return Err(OxenError::basic_str(format!("worker task panicked: {e}"))),
-            Ok(Err(e)) => return Err(e),
-            Ok(Ok(())) => {}
-        }
-    }
-
-    log::debug!("All large file tasks done. :-)");
-
-    Ok(())
-}
-
-async fn pull_small_entries(
-    repo: &LocalRepository,
-    remote_repo: &RemoteRepository,
-    entries: Vec<CommitEntry>,
-    progress_bar: &Arc<PullProgress>,
-) -> Result<Vec<(String, PathBuf)>, OxenError> {
-    if entries.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let total_size = repositories::entries::compute_entries_size(&entries)?;
-
-    // Never zero: `chunk_size` below divides by `num_chunks`.
-    let num_chunks = total_size.div_ceil(stream_segment_size()).max(1) as usize;
-
-    let mut chunk_size = entries.len().div_ceil(num_chunks);
-    if num_chunks > entries.len() {
-        chunk_size = entries.len();
-    }
-
-    log::debug!(
-        "pull_small_entries got {} missing content IDs",
-        entries.len()
-    );
-
-    // Split into chunks, zip up, and post to server. We carry `(hash, path)` pairs through
-    // the queue (rather than just hashes) so the bulk-download client can put the file paths
-    // into its retry-exhausted error message — paths are far more recognizable to end users
-    // than content hashes.
-    type PieceOfWork = (RemoteRepository, Vec<(String, PathBuf)>, LocalRepository);
-    type TaskQueue = deadqueue::limited::Queue<PieceOfWork>;
-
-    log::debug!(
-        "pull_small_entries creating {num_chunks} chunks from {total_size} bytes with size {chunk_size}"
-    );
-
-    let chunks: Vec<PieceOfWork> = entries
-        .chunks(chunk_size)
-        .map(|chunk| {
-            let entries = chunk
-                .iter()
-                .map(|commit_entry| (commit_entry.hash.clone(), commit_entry.path.clone()))
-                .collect();
-            (remote_repo.to_owned(), entries, repo.to_owned())
-        })
-        .collect();
-
-    let worker_count = concurrency::num_threads_for_items(entries.len());
-    let queue = Arc::new(TaskQueue::new(chunks.len()));
-    for chunk in chunks {
-        queue.try_push(chunk).unwrap();
-    }
-    let mut handles = vec![];
-
-    for worker in 0..worker_count {
-        let queue = queue.clone();
-        let progress_bar = Arc::clone(progress_bar);
-        handles.push(tasks::spawn(async move {
-            let mut missing = Vec::new();
-            while let Some((remote_repo, chunk, local_repo)) = queue.try_pop() {
-                log::debug!("worker[{worker}] processing task...");
-                let destination = BatchDestination::VersionStore(local_repo.version_store());
-                missing.extend(
-                    download_batch_or_missing(&remote_repo, &chunk, &destination, &progress_bar)
-                        .await?,
-                );
-            }
-            Ok(missing)
-        }));
-    }
-    let missing = join_batch_workers(handles).await?;
-
-    log::debug!("All tasks done. :-)");
-
-    Ok(missing)
+    let destination = DownloadDestination::VersionStore(version_store);
+    download_entries(remote_repo, missing_entries, &destination, progress_bar).await
 }
 
 /// Download `entries` into the working directory `dst`, and return the `(hash, path)` pairs of
@@ -889,142 +697,113 @@ pub async fn download_entries_to_working_dir(
     let missing_entries = get_missing_entries_for_download(entries, dst);
     log::debug!("Pulling {} missing entries", missing_entries.len());
 
-    if missing_entries.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    // Some files may be much larger than others....so we can't just download them within a single body
-    // Hence we chunk and send the big ones, and bundle and download the small ones
-
-    let segment_size = stream_segment_size();
-
-    // For files at-or-below the streamed-transfer segment size, group them, zip them up, and
-    // transfer them as one batch.
-    let smaller_entries: Vec<CommitEntry> = missing_entries
-        .iter()
-        .filter(|e| e.num_bytes <= segment_size)
-        .map(|e| e.to_owned())
-        .collect();
-
-    // For files above the streamed-transfer segment size, split them into segments and download
-    // them in parallel.
-    let larger_entries: Vec<CommitEntry> = missing_entries
-        .iter()
-        .filter(|e| e.num_bytes > segment_size)
-        .map(|e| e.to_owned())
-        .collect();
-
-    let large_entries_sync =
-        download_large_entries(remote_repo, larger_entries, &dst, progress_bar);
-    log::info!("Downloaded large entries");
-    let small_entries_sync =
-        download_small_entries(remote_repo, smaller_entries, &dst, progress_bar);
-    log::info!("Downloaded small entries");
-
-    let missing = match tokio::join!(large_entries_sync, small_entries_sync) {
-        (Ok(()), Ok(missing)) => {
-            log::debug!("Successfully synced entries!");
-            missing
-        }
-        (Err(err), Ok(_)) | (Ok(()), Err(err)) => return Err(err),
-        (Err(large_err), Err(small_err)) => {
-            log::error!("Large entries sync also failed: {large_err}");
-            return Err(small_err);
-        }
-    };
+    let destination = DownloadDestination::Directory(dst.to_path_buf());
+    let missing =
+        download_entries(remote_repo, missing_entries, &destination, progress_bar).await?;
     log::info!("Finished download_entries_to_working_dir");
     Ok(missing)
 }
 
+/// Download `entries` into `destination`, those over the streamed-transfer segment size in chunks
+/// and the rest in batches, and return the `(hash, path)` pairs of those the server has no version
+/// file for.
+async fn download_entries(
+    remote_repo: &RemoteRepository,
+    entries: Vec<CommitEntry>,
+    destination: &DownloadDestination,
+    progress_bar: &Arc<PullProgress>,
+) -> Result<Vec<(String, PathBuf)>, OxenError> {
+    let segment_size = stream_segment_size();
+    let (larger_entries, smaller_entries): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|entry| entry.num_bytes > segment_size);
+
+    let large_entries_sync =
+        download_large_entries(remote_repo, larger_entries, destination, progress_bar);
+    let small_entries_sync =
+        download_small_entries(remote_repo, smaller_entries, destination, progress_bar);
+
+    match tokio::join!(large_entries_sync, small_entries_sync) {
+        (Ok(mut missing), Ok(small_missing)) => {
+            log::debug!("Successfully synced entries!");
+            missing.extend(small_missing);
+            Ok(missing)
+        }
+        (Err(err), Ok(_)) | (Ok(_), Err(err)) => Err(err),
+        (Err(large_err), Err(small_err)) => {
+            log::error!("Large entries sync also failed: {large_err}");
+            Err(small_err)
+        }
+    }
+}
+
+/// Download `entries`, each over the streamed-transfer segment size, into `destination` in chunks,
+/// and return the `(hash, path)` pairs of those the server has no version file for.
 async fn download_large_entries(
     remote_repo: &RemoteRepository,
     entries: Vec<CommitEntry>,
-    dst: impl AsRef<Path>,
+    destination: &DownloadDestination,
     progress_bar: &Arc<PullProgress>,
-) -> Result<(), OxenError> {
+) -> Result<Vec<(String, PathBuf)>, OxenError> {
     if entries.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    // Pull the large entries in parallel
-    type PieceOfWork = (RemoteRepository, CommitEntry, PathBuf, PathBuf);
-    type TaskQueue = deadqueue::limited::Queue<PieceOfWork>;
-
     log::debug!("Chunking and sending {} larger files", entries.len());
-    let large_entry_paths = working_dir_paths_from_large_entries(&entries, dst.as_ref());
-    let entries: Vec<PieceOfWork> = entries
-        .iter()
-        .zip(large_entry_paths.iter())
-        .map(|(e, path)| {
-            (
-                remote_repo.to_owned(),
-                e.to_owned(),
-                dst.as_ref().to_owned(),
-                path.to_owned(),
-            )
-        })
-        .collect();
-
-    let queue = Arc::new(TaskQueue::new(entries.len()));
-    for entry in entries.iter() {
-        queue.try_push(entry.to_owned()).unwrap();
-    }
 
     let worker_count = concurrency::num_threads_for_items(entries.len());
-    log::debug!(
-        "worker_count {} entries len {}",
-        worker_count,
-        entries.len()
-    );
+    let queue: Arc<Queue<CommitEntry>> = Arc::new(entries.into_iter().collect());
     let mut handles = vec![];
-    let tmp_dir = util::fs::oxen_hidden_dir(dst).join("tmp").join("pulled");
-    log::debug!("Backing up pulls to tmp dir: {:?}", tmp_dir);
     for worker in 0..worker_count {
-        let queue = queue.clone();
+        let queue = Arc::clone(&queue);
+        let remote_repo = remote_repo.clone();
+        let destination = destination.clone();
         let progress_bar = Arc::clone(progress_bar);
-        let handle: tokio::task::JoinHandle<Result<(), OxenError>> = tasks::spawn(async move {
-            while let Some((remote_repo, commit_entry, _dst, download_path)) = queue.try_pop() {
+        handles.push(tasks::spawn(async move {
+            let mut missing = Vec::new();
+            while let Some(entry) = queue.try_pop() {
                 log::debug!("worker[{worker}] processing task...");
-
-                // Chunk and individual files
-                let remote_path = &commit_entry.path;
-
-                // Download to the tmp path, then copy over to the entries dir
-                let expected_hash: crate::model::MerkleHash = commit_entry.hash.parse()?;
-                api::client::entries::download_large_entry(
+                let chunks = match &destination {
+                    DownloadDestination::VersionStore(version_store) => {
+                        ChunkStore::VersionStore(Arc::clone(version_store))
+                    }
+                    DownloadDestination::Directory(dst) => {
+                        ChunkStore::for_path(&dst.join(&entry.path), &entry.path)?
+                    }
+                };
+                let downloaded = entries::download_large_file(
                     &remote_repo,
-                    remote_path,
-                    &download_path,
-                    &commit_entry.commit_id,
-                    commit_entry.num_bytes,
-                    expected_hash,
+                    &entry.path,
+                    &entry.commit_id,
+                    entry.num_bytes,
+                    entry.hash.parse()?,
+                    chunks,
                 )
-                .await?;
-
-                progress_bar.add_bytes(commit_entry.num_bytes);
-                progress_bar.add_files(1);
+                .await;
+                match downloaded {
+                    Ok(()) => {
+                        progress_bar.add_bytes(entry.num_bytes);
+                        progress_bar.add_files(1);
+                    }
+                    Err(OxenError::VersionFilesMissingOnServer { files }) => missing.extend(files),
+                    Err(err) => return Err(err),
+                }
             }
-            Ok(())
-        });
-        handles.push(handle);
+            Ok(missing)
+        }));
     }
-    let join_results = future::join_all(handles).await;
-    for res in join_results {
-        match res {
-            Err(e) => return Err(OxenError::basic_str(format!("worker task panicked: {e}"))),
-            Ok(Err(e)) => return Err(e),
-            Ok(Ok(())) => {}
-        }
-    }
+    let missing = join_download_workers(handles).await?;
 
     log::debug!("All large file tasks done. :-)");
 
-    Ok(())
+    Ok(missing)
 }
 
+/// Download `entries`, each at most the streamed-transfer segment size, into `destination` in
+/// batches, and return the `(hash, path)` pairs of those the server has no version file for.
 async fn download_small_entries(
     remote_repo: &RemoteRepository,
     entries: Vec<CommitEntry>,
-    dst: impl AsRef<Path>,
+    destination: &DownloadDestination,
     progress_bar: &Arc<PullProgress>,
 ) -> Result<Vec<(String, PathBuf)>, OxenError> {
     if entries.is_empty() {
@@ -1042,49 +821,46 @@ async fn download_small_entries(
     }
 
     log::debug!(
-        "download_small_entries got {} missing entries",
+        "download_small_entries creating {num_chunks} chunks of {} entries from {total_size} \
+         bytes with size {chunk_size}",
         entries.len()
     );
 
-    // Split into chunks, zip up, and post to server
-    type PieceOfWork = (RemoteRepository, Vec<(String, PathBuf)>, PathBuf);
-    type TaskQueue = deadqueue::limited::Queue<PieceOfWork>;
-
-    let chunks: Vec<PieceOfWork> = entries
-        .chunks(chunk_size)
-        .map(|chunk| {
-            let mut content_ids: Vec<(String, PathBuf)> = vec![];
-            for e in chunk {
-                content_ids.push((e.hash.clone(), e.path.clone()));
-            }
-            (remote_repo.to_owned(), content_ids, dst.as_ref().to_owned())
-        })
-        .collect();
+    // Each batch pairs a file's hash with its path, which a directory destination writes to and
+    // errors report, since paths are far more recognizable to users than hashes.
+    let batches: Arc<Queue<Vec<(String, PathBuf)>>> = Arc::new(
+        entries
+            .chunks(chunk_size)
+            .map(|chunk| {
+                chunk
+                    .iter()
+                    .map(|entry| (entry.hash.clone(), entry.path.clone()))
+                    .collect()
+            })
+            .collect(),
+    );
 
     let worker_count = concurrency::num_threads_for_items(entries.len());
-    let queue = Arc::new(TaskQueue::new(chunks.len()));
-    for chunk in chunks {
-        queue.try_push(chunk).unwrap();
-    }
     let mut handles = vec![];
-
     for worker in 0..worker_count {
-        let queue = queue.clone();
+        let batches = Arc::clone(&batches);
+        let remote_repo = remote_repo.clone();
+        let destination = destination.clone();
         let progress_bar = Arc::clone(progress_bar);
         handles.push(tasks::spawn(async move {
             let mut missing = Vec::new();
-            while let Some((remote_repo, chunk, path)) = queue.try_pop() {
+            while let Some(batch) = batches.try_pop() {
                 log::debug!("worker[{worker}] processing task...");
-                let destination = BatchDestination::Directory(&path);
                 missing.extend(
-                    download_batch_or_missing(&remote_repo, &chunk, &destination, &progress_bar)
+                    download_batch_or_missing(&remote_repo, &batch, &destination, &progress_bar)
                         .await?,
                 );
             }
             Ok(missing)
         }));
     }
-    let missing = join_batch_workers(handles).await?;
+    let missing = join_download_workers(handles).await?;
+
     log::debug!("All tasks done. :-)");
 
     Ok(missing)
@@ -1095,7 +871,7 @@ async fn download_small_entries(
 async fn download_batch_or_missing(
     remote_repo: &RemoteRepository,
     batch: &[(String, PathBuf)],
-    destination: &BatchDestination<'_>,
+    destination: &DownloadDestination,
     progress_bar: &PullProgress,
 ) -> Result<Vec<(String, PathBuf)>, OxenError> {
     let downloaded = versions::download_batch(remote_repo, batch, destination).await?;
@@ -1104,14 +880,14 @@ async fn download_batch_or_missing(
     Ok(downloaded.missing)
 }
 
-/// A batch download worker, which ends with the `(hash, path)` pairs of the files it found the
+/// A download worker, which ends with the `(hash, path)` pairs of the files it found the
 /// server has no version file for.
-type BatchWorker = JoinHandle<Result<Vec<(String, PathBuf)>, OxenError>>;
+type DownloadWorker = JoinHandle<Result<Vec<(String, PathBuf)>, OxenError>>;
 
-/// Wait for every batch download worker, and fail with the first worker's error, or else return
+/// Wait for every download worker, and fail with the first worker's error, or else return
 /// every file the workers found the server has no version file for.
-async fn join_batch_workers(
-    workers: Vec<BatchWorker>,
+async fn join_download_workers(
+    workers: Vec<DownloadWorker>,
 ) -> Result<Vec<(String, PathBuf)>, OxenError> {
     let mut missing = Vec::new();
     for joined in future::join_all(workers).await {
@@ -1162,25 +938,16 @@ async fn get_missing_entries_for_pull(
     Ok(missing_entries)
 }
 
-fn working_dir_paths_from_large_entries(entries: &[CommitEntry], dst: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = vec![];
-    for commit_entry in entries.iter() {
-        let working_path = dst.join(&commit_entry.path);
-        paths.push(working_path);
-    }
-    paths
-}
-
 #[cfg(test)]
 mod tests {
     use std::future::ready;
     use std::path::PathBuf;
 
-    use super::join_batch_workers;
+    use super::join_download_workers;
     use crate::tasks;
 
     #[tokio::test]
-    async fn test_join_batch_workers_lists_every_workers_missing_files() {
+    async fn test_join_download_workers_lists_every_workers_missing_files() {
         let first = vec![("aa".to_string(), PathBuf::from("a.txt"))];
         let second = vec![("bb".to_string(), PathBuf::from("b.txt"))];
         let workers = vec![
@@ -1188,7 +955,9 @@ mod tests {
             tasks::spawn(ready(Ok(Vec::new()))),
             tasks::spawn(ready(Ok(second.clone()))),
         ];
-        let missing = join_batch_workers(workers).await.expect("no worker failed");
+        let missing = join_download_workers(workers)
+            .await
+            .expect("no worker failed");
         assert_eq!(
             missing,
             [first, second].concat(),

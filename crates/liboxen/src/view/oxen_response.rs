@@ -18,6 +18,11 @@ pub struct ErrorResponse {
 }
 
 impl OxenResponse {
+    /// The `type` of the error the server answered with, if it gave one.
+    pub(crate) fn error_type(&self) -> Option<&str> {
+        self.error.as_ref().map(|err| err.error_type.as_str())
+    }
+
     pub fn desc_or_msg(&self) -> String {
         match self.status_description.to_owned() {
             Some(desc) => desc,

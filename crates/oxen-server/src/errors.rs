@@ -8,8 +8,8 @@ use liboxen::core::db::merkle_node::merkle_node_db::MerkleDbError;
 use liboxen::error::{OxenError, PathBufError, StringError};
 use liboxen::model::{Branch, Workspace};
 use liboxen::view::http::{
-    MSG_BAD_REQUEST, MSG_CONFLICT, MSG_INTERNAL_SERVER_ERROR, MSG_RESOURCE_ALREADY_EXISTS,
-    MSG_RESOURCE_NOT_FOUND, MSG_UPDATE_REQUIRED, STATUS_ERROR,
+    ERROR_VERSION_BLOB_MISSING, MSG_BAD_REQUEST, MSG_CONFLICT, MSG_INTERNAL_SERVER_ERROR,
+    MSG_RESOURCE_ALREADY_EXISTS, MSG_RESOURCE_NOT_FOUND, MSG_UPDATE_REQUIRED, STATUS_ERROR,
 };
 use liboxen::view::{SQLParseError, StatusMessage, StatusMessageDescription};
 
@@ -749,7 +749,7 @@ impl error::ResponseError for OxenHttpError {
                         );
                         let error_json = json!({
                             "error": {
-                                "type": "version_blob_missing",
+                                "type": ERROR_VERSION_BLOB_MISSING,
                                 "title": "Version data missing",
                                 "detail": format!("No stored data for hash {hash}"),
                                 "hash": hash,
