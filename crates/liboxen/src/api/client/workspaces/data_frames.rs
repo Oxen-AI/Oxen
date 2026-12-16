@@ -209,7 +209,7 @@ mod tests {
 
     use http::StatusCode;
 
-    use crate::constants::{DEFAULT_BRANCH_NAME, DEFAULT_PAGE_NUM, DEFAULT_PAGE_SIZE};
+    use crate::constants::{DEFAULT_BRANCH_NAME, DEFAULT_PAGE_NUM, DEFAULT_PAGE_SIZE, OXEN_ID_COL};
     use crate::core::df::tabular;
     use crate::error::OxenError;
     use crate::model::{NewCommitBody, RemoteRepository};
@@ -375,6 +375,42 @@ mod tests {
                 staged_height(&remote_repo, "edit", &path).await?,
                 6,
                 "restore discards the staged edits"
+            );
+
+            // A commit that would leave a data frame with no columns is refused with a 400 whose
+            // message gives the file's path in the repository and none of the server's
+            let one_row = Path::new("nested").join("one_row.jsonl");
+            let one_row_file = local_repo.path.join("one_row.jsonl");
+            fs::write_to_path(&one_row_file, "{\"id\": 1}\n")?;
+            workspaces::create(&remote_repo, DEFAULT_BRANCH_NAME, "empty").await?;
+            let staged = vec![one_row_file.clone()];
+            workspaces::files::add(&remote_repo, "empty", "nested", staged, &None).await?;
+            fs::remove_file(&one_row_file)?;
+            index(&remote_repo, "empty", &one_row).await?;
+            let res = get(&remote_repo, "empty", &one_row, &DFOpts::empty()).await?;
+            let row_id = res.data_frame.expect("a page").view.data[0][OXEN_ID_COL]
+                .as_str()
+                .expect("the row's id")
+                .to_string();
+            rows::delete(&remote_repo, "empty", &one_row, &row_id).await?;
+            let result = workspaces::commit(
+                &remote_repo,
+                DEFAULT_BRANCH_NAME,
+                "empty",
+                &commit_body("empty"),
+            )
+            .await;
+            let Err(OxenError::HttpStatusError {
+                status: StatusCode::BAD_REQUEST,
+                message,
+                ..
+            }) = &result
+            else {
+                panic!("an empty data frame's commit is refused with a 400, got {result:?}");
+            };
+            assert!(
+                message.contains("'nested/one_row.jsonl'") && !message.contains(".oxen"),
+                "the refusal gives the repository path alone: {message}"
             );
 
             // Move a data frame, with and without a staged row, each on its own branch. The move
