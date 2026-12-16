@@ -11,7 +11,7 @@ publish = false
 
 [package.metadata.cargo-machete]
 # Listed only for the features they turn on: see the comment on `chrono` below.
-ignored = ["chrono", "console", "mime_guess", "regex", "reqwest", "url"]
+ignored = ["chrono", "console", "hyper-util", "mime_guess", "regex", "reqwest", "url"]
 
 [lib]
 name = "oxen_py" # The native extension module. Users still `import oxen` via the Python package wrapper.
@@ -24,7 +24,10 @@ test = false
 default = []
 metrics = ["liboxen/metrics"]
 otel = ["liboxen/otel"]
-production = ["metrics", "otel", "default"]
+# `liboxen/production` and `hyper-util` match what oxen-server's `production` turns on in the crates
+# the two share, so that maturin reuses those crates from CI's Production Build workspace build, as
+# the comment on `chrono` below explains.
+production = ["metrics", "otel", "liboxen/production", "default", "dep:hyper-util"]
 
 [dependencies]
 # CI builds the workspace before maturin builds oxen-py, and maturin reuses that build's polars, AWS
@@ -33,10 +36,13 @@ production = ["metrics", "otel", "default"]
 # defaults of `chrono` and `console`, which oxen-cli turns on everywhere, and below, what
 # oxen-server turns on, which Windows CI leaves out of its workspace build. `regex` is a
 # build-dependency because a build script under oxen-server turns on its features, and bindgen,
-# which generates rocksdb's bindings, gets them too. Cargo's `resolver.feature-unification =
-# "workspace"` would make this list unnecessary once it is stable.
+# which generates rocksdb's bindings, gets them too. `bin/check-oxen-py-features.py` fails in CI
+# when the two builds differ. Cargo's `resolver.feature-unification = "workspace"` would make all
+# of these but `hyper-util` unnecessary once it is stable.
 chrono = { workspace = true }
 console = { workspace = true }
+# Only for `production`: the features metrics-exporter-prometheus turns on in oxen-server.
+hyper-util = { workspace = true, optional = true, features = ["server-auto", "service"] }
 liboxen = { workspace = true }
 log = { workspace = true }
 polars = { workspace = true }

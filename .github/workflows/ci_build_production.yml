@@ -11,6 +11,8 @@ jobs:
   build-production:
     name: Build & verify production features
     runs-on: ubuntu-latest
+    env:
+      WORKSPACE_BUILD_ARGS: --workspace --exclude oxen-py --features production
 
     steps:
       - name: Checkout
@@ -75,7 +77,7 @@ jobs:
       # oxen-py is left to the maturin step below, which builds it with the flags the bindings need.
       - name: Build with production features
         if: steps.changes.outputs.code == 'true'
-        run: cargo build --workspace --exclude oxen-py --features production
+        run: cargo build $WORKSPACE_BUILD_ARGS
 
       # The Test Suite workflow builds with default features, so tests behind a production-only
       # gate like `#[cfg(feature = "otel")]` never run there. This job is the only one that
@@ -109,6 +111,11 @@ jobs:
       - name: Test OTel telemetry with Jaeger
         if: steps.changes.outputs.code == 'true'
         run: bin/otel-metrics-test
+
+      # Last, and run even when a test fails, so neither result hides the other.
+      - name: Check that maturin reuses the workspace build
+        if: ${{ !cancelled() && steps.changes.outputs.code == 'true' }}
+        run: uv run --no-project bin/check-oxen-py-features.py --maturin-features oxen-py/production $WORKSPACE_BUILD_ARGS
 
       - name: Record the pass
         if: steps.changes.outputs.code == 'true'
