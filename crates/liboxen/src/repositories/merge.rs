@@ -1054,15 +1054,17 @@ mod tests {
         repositories::add(repo, &config).await?;
         repositories::commit(repo, "Adding models/config.toml")?;
 
-        // Feature branch modifies the config
+        // Feature branch modifies the config, at a new size so that add sees the change even when
+        // both writes get the same modification time from a coarse clock
         repositories::branches::create_checkout(repo, "feature")?;
-        util::fs::write_to_path(&config, "version = 2")?;
+        util::fs::write_to_path(&config, "version = 22")?;
         repositories::add(repo, &config).await?;
         repositories::commit(repo, "Updating config on feature")?;
 
-        // Main branch also modifies the same config (conflict)
+        // Main branch also modifies the same config (conflict), at a new size too, since checkout
+        // restores the file with the modification time of the first commit's write
         repositories::checkout(repo, &base_branch_name).await?;
-        util::fs::write_to_path(&config, "version = 3")?;
+        util::fs::write_to_path(&config, "version = 333")?;
         repositories::add(repo, &config).await?;
         repositories::commit(repo, "Updating config on main")?;
 
@@ -2215,16 +2217,18 @@ mod tests {
         repositories::add(repo, &a_path).await?;
         repositories::commit(repo, "A: add a.txt with v1")?;
 
-        // C: feature branch flips a.txt to v2.
+        // C: feature branch changes a.txt from v1 to v2, whose size differs so that add sees the
+        // change even when both writes get the same modification time from a coarse clock.
+        let v2 = "v2, longer than v1";
         repositories::branches::create_checkout(repo, feature_branch_name)?;
-        test::modify_txt_file(&a_path, "v2")?;
+        test::modify_txt_file(&a_path, v2)?;
         repositories::add(repo, &a_path).await?;
         repositories::commit(repo, "C: change a.txt to v2 on feature")?;
 
         // Back on main, replay the same content change (a.txt -> v2). This makes main's a.txt
         // identical to feature's, but via a different commit (not a fast-forward).
         repositories::checkout(repo, &main_branch.name).await?;
-        test::modify_txt_file(&a_path, "v2")?;
+        test::modify_txt_file(&a_path, v2)?;
         repositories::add(repo, &a_path).await?;
         repositories::commit(repo, "B: replay feature's a.txt change on main")?;
 
