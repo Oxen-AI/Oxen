@@ -366,7 +366,7 @@ pub async fn list_entry_versions(
     list_file_versions(req, page, web::Query(BranchQuery { branch })).await
 }
 
-/// Get all versions of a file on a branch
+/// List the versions of a file on a branch the query gives
 #[utoipa::path(
     get,
     path = "/api/repos/{namespace}/{repo_name}/file_versions/{path}",
