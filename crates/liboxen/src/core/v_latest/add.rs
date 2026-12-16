@@ -207,7 +207,10 @@ impl StagedChanges {
             }
             db.flush_wal(true)?;
             let staged_dir = db.path().to_path_buf();
-            drop(db);
+            // Hold the staged db's write lock, which keeps out other adds in this process, until
+            // the resolutions are recorded, since a second add opening the conflict db at the same
+            // time would fail. With no resolutions to record, release it now.
+            let guard = (!resolved.is_empty()).then_some(db);
             // A first add creates the staged db's directory, whose entry RocksDB leaves unsynced
             #[cfg(target_os = "linux")]
             if let Some(oxen_dir) = staged_dir.parent() {
@@ -215,6 +218,7 @@ impl StagedChanges {
             }
             // After the staged entries are durable, so no crash leaves a resolution unstaged
             mark_conflicts_as_resolved_in_db(&repo, &resolved)?;
+            drop(guard);
             // On macOS RocksDB's synced writes are a plain `fsync(2)`, which this makes durable
             sync_filesystem(&staged_dir)?;
             if failures.is_empty() {
