@@ -207,6 +207,7 @@ mod tests {
     use crate::repositories::push::push_remote_branch;
     use crate::test;
     use crate::util;
+    use crate::util::fs;
 
     #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
     #[tokio::test]
@@ -352,13 +353,28 @@ mod tests {
 
             // A commit on my-branch moves it ahead of the original branch.
             repositories::add(&repo, repo.path.join("labels.txt")).await?;
-            repositories::commit(&repo, "adding initial labels file")?;
+            let ahead = repositories::commit(&repo, "adding initial labels file")?;
             repositories::checkout(&repo, og_branch.name).await?;
             assert!(
                 local_branches::delete(&repo, branch_name).is_err(),
                 "a branch ahead of the current one cannot be deleted"
             );
             assert_eq!(local_branches::count(&repo).await?, og_branch_count + 1);
+
+            // A branch named like the current commit's id, at my-branch's commit, changes neither
+            // answer: a branch the current one contains is deleted, and my-branch is still ahead.
+            fs::write(repo.path.join("og.txt"), "og")?;
+            repositories::add(&repo, repo.path.join("og.txt")).await?;
+            let current = repositories::commit(&repo, "adding a file on the original branch")?;
+            local_branches::create_from_head(&repo, "merged")?;
+            local_branches::create(&repo, &current.id, &ahead.id)?;
+            local_branches::delete(&repo, "merged")?;
+            assert!(
+                local_branches::delete(&repo, branch_name).is_err(),
+                "a branch ahead of the current one cannot be deleted"
+            );
+            local_branches::force_delete(&repo, &current.id)?;
+
             local_branches::force_delete(&repo, branch_name)?;
             assert_eq!(
                 local_branches::count(&repo).await?,

@@ -1,6 +1,6 @@
 use crate::errors::OxenHttpError;
 use crate::helpers::get_repo_async;
-use crate::params::{app_data, parse_two_dot, path_param, resolve_base_head_branches};
+use crate::params::{app_data, not_a_range, path_param, resolve_base_head_branches};
 use crate::tasks;
 
 use actix_web::{HttpRequest, HttpResponse};
@@ -11,6 +11,7 @@ use liboxen::model::User;
 use liboxen::repositories;
 use liboxen::repositories::commits::get_by_id_async;
 use liboxen::repositories::merge::list_commits_between_branches;
+use liboxen::repositories::revisions::parse_two_dot;
 use liboxen::view::StatusMessage;
 use liboxen::view::merge::{
     MergeConflictFile, MergeResult, MergeSuccessResponse, Mergeable, MergeableResponse,
@@ -39,6 +40,7 @@ fn parse_merge_author(body: &str) -> Option<User> {
     ),
     responses(
         (status = 200, description = "Merge status returned successfully", body = MergeableResponse),
+        (status = 400, description = "Not a base..head range"),
         (status = 404, description = "Repository or one of the revisions not found")
     )
 )]
@@ -52,7 +54,8 @@ pub async fn show(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpE
     let repository = get_repo_async(app_data, &namespace, &name).await?;
 
     // Parse the base and head from the base..head string
-    let (base, head) = parse_two_dot(&base_head)?;
+    let (base, head) =
+        parse_two_dot(&base_head)?.ok_or_else(|| not_a_range(&base_head, "base..head"))?;
     let (base_commit, head_commit) = {
         let repository = repository.clone();
         let (base, head) = (base.clone(), head.clone());
@@ -114,7 +117,7 @@ pub async fn show(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpE
         (status = 200, description = "Branches merged successfully", body = MergeSuccessResponse),
         (status = 409, description = "Merge conflict", body = StatusMessage),
         (status = 404, description = "Repository or one of the revisions not found"),
-        (status = 400, description = "Missing merge author (name and email)"),
+        (status = 400, description = "Missing merge author (name and email), or not a base..head range"),
         (status = 429, description = "The base branch moved while the merge was computed. Retry after Retry-After"),
     )
 )]
@@ -139,7 +142,8 @@ pub async fn merge(
     let _write = repo_locks::begin_write(&repo)?;
 
     // Parse the base and head from the base..head string
-    let (base, head) = parse_two_dot(&base_head)?;
+    let (base, head) =
+        parse_two_dot(&base_head)?.ok_or_else(|| not_a_range(&base_head, "base..head"))?;
     let (maybe_base_branch, maybe_head_branch) = {
         let repo = repo.clone();
         let (base, head) = (base.clone(), head.clone());

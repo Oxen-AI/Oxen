@@ -8,11 +8,14 @@ use std::path::{Path, PathBuf};
 use crate::core::db::dir_hashes::dir_hashes_db::dir_hash_db_path;
 use crate::core::refs::with_ref_manager;
 use crate::core::repo_locks;
-use crate::core::v_latest::branches::OnConflict;
+use crate::core::v_latest::branches::{OnConflict, list_entry_versions_for_commit};
+use crate::core::v_latest::commits::is_ancestor;
+use crate::core::v_latest::workspaces::commit::branch_head;
 use crate::error::OxenError;
 use crate::model::metadata::generic_metadata::GenericMetadata;
 use crate::model::{Branch, Commit, CommitEntry, EntryDataType, LocalRepository};
 use crate::repositories;
+use crate::repositories::commits;
 use crate::tasks;
 use crate::view::entries::{CommitEntryVersion, PaginatedEntryVersions, ResourceVersion};
 use crate::{core, util};
@@ -364,26 +367,17 @@ pub fn set_head(repo: &LocalRepository, value: impl AsRef<str>) -> Result<(), Ox
 }
 
 fn branch_has_been_merged(repo: &LocalRepository, name: &str) -> Result<bool, OxenError> {
-    with_ref_manager(repo, |manager| {
-        if let Some(branch_commit_id) = manager.get_commit_id_for_branch(name)? {
-            if let Some(commit_id) = manager.head_commit_id()? {
-                let history = repositories::commits::list_from(repo, &commit_id)?;
-                for commit in history.iter() {
-                    if commit.id == branch_commit_id {
-                        return Ok(true);
-                    }
-                }
-                // We didn't find commit
-                Ok(false)
-            } else {
-                // Cannot check if it has been merged if we are in a detached HEAD state
-                Ok(false)
-            }
-        } else {
-            let err = format!("Err: The branch '{name}' does not exist.");
-            Err(OxenError::basic_str(err))
-        }
-    })
+    let Some(branch_commit_id) =
+        with_ref_manager(repo, |manager| manager.get_commit_id_for_branch(name))?
+    else {
+        let err = format!("Err: The branch '{name}' does not exist.");
+        return Err(OxenError::basic_str(err));
+    };
+    match commits::head_commit_maybe(repo)? {
+        Some(head_commit) => is_ancestor(repo, &branch_commit_id, &head_commit),
+        // A repository with no commits has merged nothing.
+        None => Ok(false),
+    }
 }
 
 pub fn rename_current_branch(repo: &LocalRepository, new_name: &str) -> Result<(), OxenError> {
@@ -411,11 +405,8 @@ fn list_entry_versions_on_branch(
         branch.name,
         branch.commit_id
     );
-    let versions = core::v_latest::branches::list_entry_versions_for_commit(
-        local_repo,
-        &branch.commit_id,
-        path,
-    )?;
+    let commit = branch_head(local_repo, &branch)?;
+    let versions = list_entry_versions_for_commit(local_repo, &commit, path)?;
     Ok((branch, versions))
 }
 

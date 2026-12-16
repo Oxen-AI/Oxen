@@ -17,7 +17,8 @@ use std::path::PathBuf;
 
 use liboxen::model::merkle_tree::node::{EMerkleTreeNode, MerkleTreeNode};
 use liboxen::repositories;
-use liboxen::repositories::commits::list_from_commit;
+use liboxen::repositories::commits::list_from;
+use liboxen::repositories::revisions;
 use liboxen::repositories::tree;
 use liboxen::util;
 use liboxen::view::tree::nodes::{
@@ -28,7 +29,7 @@ use crate::errors::OxenHttpError;
 use crate::helpers::{get_repo_async, spool_to_temp_file, stream_with_heartbeat};
 use crate::params::TreeDepthQuery;
 use crate::params::parse_resource_async;
-use crate::params::{app_data, maybe_parse_two_dot, path_param};
+use crate::params::{app_data, path_param};
 use crate::tasks;
 
 /// Duplex buffer between the blocking packer and the response body for the full-tree download.
@@ -346,8 +347,6 @@ pub async fn download_tree_nodes(
         query.depth
     );
 
-    let (base_commit_id, maybe_head_commit_id) = maybe_parse_two_dot(&base_head_str)?;
-
     // Parse the subtrees
     let subtrees = get_subtree_paths(&query.subtrees)?;
     let depth = query.depth;
@@ -355,14 +354,13 @@ pub async fn download_tree_nodes(
     // Resolving the commits, collecting node hashes, and compressing them are all sync RocksDB
     // and gzip work.
     let buffer = tasks::spawn_blocking(move || -> Result<Vec<u8>, OxenError> {
-        let base_commit = repositories::commits::get_by_id(&repository, &base_commit_id)?
-            .ok_or_else(|| OxenError::RevisionNotFound(base_commit_id.into()))?;
-
-        // Could be a single commit or a range of commits
-        let commits = get_commit_list(&repository, &base_commit, &maybe_head_commit_id, &subtrees)?;
+        // A single commit id or a range of them
+        let (base_commit, head_commit) =
+            revisions::get_commit_or_range(&repository, &base_head_str)?;
+        let commits = get_commit_list(&repository, &base_commit, head_commit.as_ref(), &subtrees)?;
         log::debug!("download_tree_nodes got {} commits", commits.len());
 
-        let node_hashes = if maybe_head_commit_id.is_some() {
+        let node_hashes = if head_commit.is_some() {
             // Collect the new node hashes between the base and head commits
             repositories::tree::get_node_hashes_between_commits(
                 &repository,
@@ -400,20 +398,18 @@ pub async fn download_tree_nodes(
 fn get_commit_list(
     repository: &LocalRepository,
     base_commit: &Commit,
-    maybe_head_commit_id: &Option<String>,
+    head_commit: Option<&Commit>,
     maybe_subtrees: &Option<Vec<PathBuf>>,
 ) -> Result<Vec<Commit>, OxenError> {
     // If we have a head commit, then we are downloading a range of commits
     // Otherwise, we are downloading all commits from the base commit back to the first commit
     // This is the difference between the first pull and subsequent pulls
     // The first pull doesn't have a head commit, but subsequent pulls do
-    if let Some(head_commit_id) = maybe_head_commit_id {
-        let head_commit = repositories::commits::get_by_id(repository, head_commit_id)?
-            .ok_or_else(|| OxenError::resource_not_found(head_commit_id))?;
+    if let Some(head_commit) = head_commit {
         // The base commit comes first, so only the nodes it lacks are sent. Walking back from
         // the head until the base turns up would list the whole history whenever the head is
         // behind the base or on another branch.
-        return repositories::commits::list_for_download(repository, base_commit, &head_commit);
+        return repositories::commits::list_for_download(repository, base_commit, head_commit);
     }
 
     // If the subtree is specified, we only want to get the latest commit
@@ -421,7 +417,7 @@ fn get_commit_list(
         return Ok(vec![base_commit.clone()]);
     }
 
-    let mut commits = list_from_commit(repository, base_commit)?;
+    let mut commits = list_from(repository, base_commit)?;
     // Reverse the list so we get the commits in *chronological* order
     commits.reverse();
     Ok(commits)

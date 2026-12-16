@@ -9,7 +9,7 @@ use crate::core::refs::with_ref_manager;
 use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::add;
 use crate::core::v_latest::branches::OnConflict;
-use crate::core::v_latest::commits::{get_commit_or_head, list_between};
+use crate::core::v_latest::commits::{get_commit_or_head, list_between, list_from_with_depth};
 use crate::core::v_latest::merge_marker;
 use crate::error::OxenError;
 use crate::model::NewCommit;
@@ -338,19 +338,12 @@ async fn server_three_way_merge(
         email: author.email.clone(),
     };
 
-    let parent_ids = vec![
-        merge_commits.base.id.clone(),
-        merge_commits.merge.id.clone(),
-    ];
-
-    // Pass the base commit ID as the target revision so the existing tree comes from the base
-    // commit (revisions::get resolves commit IDs)
     let commit = commit_writer::commit_dir_entries_with_parents(
         repo,
-        parent_ids,
+        &merge_commits.base,
+        &merge_commits.merge,
         dir_entries,
         &new_commit,
-        &merge_commits.base.id,
     )?;
 
     Ok(commit)
@@ -1067,14 +1060,12 @@ pub fn lowest_common_ancestor_from_commits(
         merge_commit.id
     );
     // Traverse the base commit back to start, keeping map of Commit -> Depth(int)
-    let commit_depths_from_head =
-        repositories::commits::list_from_with_depth(repo, base_commit.id.as_str())?;
+    let commit_depths_from_head = list_from_with_depth(repo, base_commit)?;
 
     // Traverse the merge commit back
     //   check at each step if ID is in the HEAD commit history
     //   The lowest Depth Commit in HEAD should be the LCA
-    let commit_depths_from_merge =
-        repositories::commits::list_from_with_depth(repo, merge_commit.id.as_str())?;
+    let commit_depths_from_merge = list_from_with_depth(repo, merge_commit)?;
 
     let common: Vec<(usize, &Commit)> = commit_depths_from_merge
         .keys()

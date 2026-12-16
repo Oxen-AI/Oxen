@@ -8,6 +8,7 @@ use crate::api::client::file::GetFileOpts;
 use crate::error::OxenError;
 use crate::model::{Commit, LocalRepository};
 use crate::repositories;
+use crate::repositories::commits;
 use crate::storage::BoxedByteStream;
 use crate::tasks;
 
@@ -35,6 +36,62 @@ pub async fn get_async(
     let repo = repo.clone();
     let revision = revision.to_string();
     tasks::spawn_blocking(move || get(&repo, &revision)).await?
+}
+
+/// Split a `base..head` or `base...head` string into base, head, and whether it used three-dot
+/// syntax. Three dots select the merge base of base and head (git's `base...head`), and two dots
+/// compare the two revisions directly. Head may carry a path after its revision, and dots in that
+/// path stay in head. Returns `None` when the string holds no `..`.
+pub fn parse_base_head(base_head: &str) -> Option<(String, String, bool)> {
+    // A revision never contains `..` or ends in `.` (`RefManager::is_invalid_branch_name` refuses
+    // both in a branch name, and a commit id is hex), so the first `..` ends base, and a dot right
+    // after it makes the range three-dot.
+    let (base, rest) = base_head.split_once("..")?;
+    let (head, three_dot) = match rest.strip_prefix('.') {
+        Some(head) => (head, true),
+        None => (rest, false),
+    };
+    Some((base.to_string(), head.to_string(), three_dot))
+}
+
+/// Split a `base..head` string into base and head, refusing `base...head` with a
+/// `ThreeDotRangeUnsupported`. For callers with no merge-base behavior to offer. Returns `None`
+/// when the string holds no `..`.
+pub fn parse_two_dot(base_head: &str) -> Result<Option<(String, String)>, OxenError> {
+    match parse_base_head(base_head) {
+        Some((base, head, true)) => Err(OxenError::ThreeDotRangeUnsupported { base, head }),
+        Some((base, head, false)) => Ok(Some((base, head))),
+        None => Ok(None),
+    }
+}
+
+/// Look up both ends of a `base..head` range by commit id, never resolving a branch name. An end
+/// that is not a commit's id is a `RevisionNotFound`, base's first.
+pub fn get_commit_range(
+    repo: &LocalRepository,
+    base: &str,
+    head: &str,
+) -> Result<(Commit, Commit), OxenError> {
+    let base_commit =
+        commits::get_by_id(repo, base)?.ok_or_else(|| OxenError::RevisionNotFound(base.into()))?;
+    let head_commit =
+        commits::get_by_id(repo, head)?.ok_or_else(|| OxenError::RevisionNotFound(head.into()))?;
+    Ok((base_commit, head_commit))
+}
+
+/// Look up `base_head`, a commit id or a `base..head` range of two, by commit id alone. A range
+/// also returns its head, and a three-dot range is refused as in [`parse_two_dot`].
+pub fn get_commit_or_range(
+    repo: &LocalRepository,
+    base_head: &str,
+) -> Result<(Commit, Option<Commit>), OxenError> {
+    if let Some((base, head)) = parse_two_dot(base_head)? {
+        let (base_commit, head_commit) = get_commit_range(repo, &base, &head)?;
+        return Ok((base_commit, Some(head_commit)));
+    }
+    let commit = commits::get_by_id(repo, base_head)?
+        .ok_or_else(|| OxenError::RevisionNotFound(base_head.into()))?;
+    Ok((commit, None))
 }
 
 /// The sync core of [`get_by_longest_prefix_async`].
@@ -106,6 +163,52 @@ mod tests {
     use crate::error::OxenError;
     use crate::{repositories, test, util};
     use tokio_stream::StreamExt;
+
+    use super::{parse_base_head, parse_two_dot};
+
+    #[test]
+    fn test_parse_base_head() {
+        // The third dot never bleeds into head, and dots in a path after head's revision stay in
+        // head.
+        for (base_head, expected) in [
+            ("main..feature", ("main", "feature", false)),
+            ("main...feature", ("main", "feature", true)),
+            (
+                "main..feature/a...b.csv",
+                ("main", "feature/a...b.csv", false),
+            ),
+            (
+                "main..feature/a..b.csv",
+                ("main", "feature/a..b.csv", false),
+            ),
+            (
+                "main..feature/dir.../a.csv",
+                ("main", "feature/dir.../a.csv", false),
+            ),
+            (
+                "main...feature/a...b.csv",
+                ("main", "feature/a...b.csv", true),
+            ),
+        ] {
+            let (base, head, three_dot) = parse_base_head(base_head).unwrap();
+            assert_eq!(
+                (base.as_str(), head.as_str(), three_dot),
+                expected,
+                "{base_head}"
+            );
+        }
+
+        assert_eq!(parse_base_head("main"), None);
+
+        // Callers with no merge-base behavior refuse three dots rather than read them as two.
+        let two_dot = ("main".to_string(), "feature".to_string());
+        assert_eq!(parse_two_dot("main..feature").unwrap(), Some(two_dot));
+        let err = parse_two_dot("main...feature").unwrap_err();
+        assert!(
+            matches!(err, OxenError::ThreeDotRangeUnsupported { .. }),
+            "{err:?}"
+        );
+    }
 
     #[tokio::test]
     async fn test_get_by_longest_prefix_splits_at_the_longest_revision() -> Result<(), OxenError> {

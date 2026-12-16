@@ -9,7 +9,8 @@ use liboxen::model::{Commit, LocalRepository, MerkleHash, NewCommitBody};
 use liboxen::opts::PaginateOpts;
 use liboxen::perf_guard;
 use liboxen::repositories;
-use liboxen::repositories::commits::list_from_commit;
+use liboxen::repositories::commits;
+use liboxen::repositories::revisions;
 use liboxen::util;
 use liboxen::util::fs::AtomicFile;
 use liboxen::util::hasher;
@@ -25,7 +26,7 @@ use crate::errors::OxenHttpError;
 use crate::helpers::get_repo_async;
 use crate::params::PageNumQuery;
 use crate::params::parse_resource_async;
-use crate::params::{app_data, maybe_parse_two_dot, parse_base_head, path_param};
+use crate::params::{app_data, path_param};
 use crate::tasks;
 
 use actix_web::{HttpRequest, HttpResponse, web};
@@ -85,6 +86,7 @@ pub enum CommitHistory {
     ),
     responses(
         (status = 200, description = "A page of commits, newest first. A revision's history carries its total count, and a file or directory's history reports whether a later page exists.", body = CommitHistory),
+        (status = 400, description = "A three-dot range (base...head), or a page_size of 0"),
         (status = 404, description = "Repository or resource not found")
     )
 )]
@@ -99,7 +101,7 @@ pub async fn history(
     let namespace = path_param(&req, "namespace")?.to_string();
     let repo_name = path_param(&req, "repo_name")?.to_string();
     let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
-    let resource_param = path_param(&req, "resource")?.to_string();
+    let resource_param = path_param(&req, "resource")?;
 
     let pagination = PaginateOpts {
         page_num: query.page.unwrap_or(constants::DEFAULT_PAGE_NUM),
@@ -123,53 +125,41 @@ pub async fn history(
 
     log::debug!("commit_history resource_param: {resource_param:?}");
 
-    let _perf_resource = perf_guard!("commits::history_parse_resource");
-    // A range is two commit ids split by "..", which no `/` precedes, while a revision's path
-    // follows a `/` and may itself hold "..", so only the range skips parsing the resource.
-    let is_range = parse_base_head(&resource_param).is_ok_and(|(base, _, _)| !base.contains('/'));
-    let (resource, revision, commit) = if is_range {
-        (None, Some(resource_param), None)
-    } else {
-        let resource = parse_resource_async(&req, &repo).await?;
-        let commit = resource.commit.clone().ok_or(OxenHttpError::NotFound)?;
-        (Some(resource), None, Some(commit))
-    };
-    drop(_perf_resource);
-
-    match &resource {
-        Some(resource) if resource.path != Path::new("") => {
-            log::debug!("commit_history resource_param: {resource:?}");
-            let _perf_list = perf_guard!("commits::history_list_by_path");
-            let commits = repositories::commits::list_by_path_from_paginated(
-                &repo,
-                commit.as_ref().unwrap(), // Safe unwrap: `commit` is Some if `resource` is Some
-                &resource.path,
-                pagination,
+    let history = match revisions::parse_base_head(resource_param) {
+        // A range is two commit ids split by "..", which no `/` precedes, while a revision's path
+        // follows a `/` and may itself hold "..", so only the range skips parsing the resource.
+        Some((base, head, three_dot)) if !base.contains('/') => {
+            if three_dot {
+                return Err(OxenError::ThreeDotRangeUnsupported { base, head }.into());
+            }
+            let _perf_list = perf_guard!("commits::history_list_between");
+            CommitHistory::Revision(
+                commits::list_between_paginated(&repo, &base, &head, pagination).await?,
             )
-            .await?;
-
-            log::debug!("commit_history got {} commits", commits.commits.len());
-
-            Ok(HttpResponse::Ok().json(CommitHistory::Path(commits)))
         }
         _ => {
-            // Handling the case where resource is None or its path is empty
-            log::debug!("commit_history revision: {revision:?}");
-            let revision_id = revision.as_ref().or_else(|| commit.as_ref().map(|c| &c.id));
-            if let Some(revision_id) = revision_id {
+            let resource = parse_resource_async(&req, &repo).await?;
+            let commit = resource.commit.ok_or(OxenHttpError::NotFound)?;
+            if resource.path == Path::new("") {
                 let _perf_list = perf_guard!("commits::history_list_from_revision");
-                let commits =
-                    repositories::commits::list_from_paginated(&repo, revision_id, pagination)
-                        .await?;
-
-                log::debug!("commit_history got {} commits", commits.commits.len());
-                // log::debug!("commit_history commits: {:?}", commits.commits);
-                Ok(HttpResponse::Ok().json(CommitHistory::Revision(commits)))
+                CommitHistory::Revision(
+                    commits::list_from_paginated(&repo, commit, pagination).await?,
+                )
             } else {
-                Err(OxenHttpError::NotFound)
+                let _perf_list = perf_guard!("commits::history_list_by_path");
+                CommitHistory::Path(
+                    commits::list_by_path_from_paginated(
+                        &repo,
+                        &commit,
+                        &resource.path,
+                        pagination,
+                    )
+                    .await?,
+                )
             }
         }
-    }
+    };
+    Ok(HttpResponse::Ok().json(history))
 }
 
 /// List missing commits
@@ -323,29 +313,15 @@ pub async fn download_dir_hashes_db(
     let base_head = path_param(&req, "base_head")?.to_string();
     let repository = get_repo_async(app_data, &namespace, &name).await?;
 
-    // Let user pass in base..head to download a range of commits
-    // or we just get all the commits from the base commit to the first commit
-    let (base_commit_id, head_commit_id) = maybe_parse_two_dot(&base_head)?;
-    // Each side is a commit id, never a branch name.
-    let base_commit = repositories::commits::get_by_id_async(&repository, &base_commit_id)
-        .await?
-        .ok_or_else(|| OxenError::RevisionNotFound(base_commit_id.into()))?;
-    let head_commit = match head_commit_id {
-        Some(head_commit_id) => Some(
-            repositories::commits::get_by_id_async(&repository, &head_commit_id)
-                .await?
-                .ok_or_else(|| OxenError::RevisionNotFound(head_commit_id.into()))?,
-        ),
-        None => None,
-    };
-
-    // Walking history and tarring the dir_hashes DBs are sync RocksDB and gzip work.
+    // A range of commit ids downloads what the head adds to the base, and a single commit id its
+    // whole history. Walking history and tarring the dir_hashes DBs are sync RocksDB and gzip
+    // work.
     let buffer = tasks::spawn_blocking(move || -> Result<Vec<u8>, OxenError> {
-        let commits = match head_commit {
-            Some(head_commit) => {
+        let commits = match revisions::get_commit_or_range(&repository, &base_head)? {
+            (base_commit, Some(head_commit)) => {
                 repositories::commits::list_for_download(&repository, &base_commit, &head_commit)?
             }
-            None => list_from_commit(&repository, &base_commit)?,
+            (base_commit, None) => commits::list_from(&repository, &base_commit)?,
         };
         compress_commits(&repository, &commits)
     })

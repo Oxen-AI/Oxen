@@ -61,18 +61,10 @@ pub async fn get(
         liboxen::current_function!()
     );
 
-    let revision = if let Some(workspace) = resource.workspace.clone() {
-        workspace.commit.id
-    } else {
-        resource.version.to_str().unwrap_or_default().to_string()
-    };
-
     let _perf_list = perf_guard!("dir::get_list_directory");
     let paginated_entries = repositories::entries::list_directory_w_workspace_depth_async(
         &repo,
-        &resource.path,
-        revision,
-        resource.workspace.clone(),
+        resource,
         &PaginateOpts {
             page_num: page,
             page_size,
@@ -91,11 +83,14 @@ pub async fn get(
 #[cfg(test)]
 mod tests {
     use crate::test;
+    use actix_http::body::to_bytes;
+    use actix_web::test::{TestRequest, call_service};
     use actix_web::{App, web};
     use std::path::Path;
 
     use liboxen::error::OxenError;
     use liboxen::repositories;
+    use liboxen::repositories::{branches, workspaces};
     use liboxen::util;
     use liboxen::view::PaginatedDirEntries;
 
@@ -164,7 +159,7 @@ mod tests {
         let file_a = repo.path.join("a_file.txt");
         util::fs::write_to_path(&file_a, "content a")?;
         repositories::add(&repo, &file_a).await?;
-        repositories::commit(&repo, "adding a_file")?;
+        let first = repositories::commit(&repo, "adding a_file")?;
 
         let file_b = repo.path.join("b_file.txt");
         util::fs::write_to_path(&file_b, "content b")?;
@@ -181,54 +176,51 @@ mod tests {
         )
         .await;
 
+        let app = &app;
+        let list = async |version: &str, query: &str| {
+            let uri = format!("/oxen/{namespace}/{name}/dir/{version}/{query}");
+            let resp = call_service(app, TestRequest::get().uri(&uri).to_request()).await;
+            let bytes = to_bytes(resp.into_body()).await.unwrap();
+            let entries_resp: PaginatedDirEntries =
+                serde_json::from_slice(&bytes).expect("the listing parses");
+            entries_resp
+                .entries
+                .iter()
+                .map(|e| e.filename().to_string())
+                .collect::<Vec<String>>()
+        };
+
         // Default sort (name ascending)
-        let uri = format!("/oxen/{}/{}/dir/{}/", namespace, name, commit.id);
-        let req = actix_web::test::TestRequest::get().uri(&uri).to_request();
-        let resp = actix_web::test::call_service(&app, req).await;
-        let bytes = actix_http::body::to_bytes(resp.into_body()).await.unwrap();
-        let body = std::str::from_utf8(&bytes).unwrap();
-        let entries_resp: PaginatedDirEntries = serde_json::from_str(body)?;
-        let filenames: Vec<&str> = entries_resp.entries.iter().map(|e| e.filename()).collect();
-        assert_eq!(filenames, vec!["a_file.txt", "b_file.txt"]);
-
+        assert_eq!(list(&commit.id, "").await, ["a_file.txt", "b_file.txt"]);
         // Sort by date ascending (a_file committed first, b_file second)
-        let uri = format!(
-            "/oxen/{}/{}/dir/{}/?sort_by=date",
-            namespace, name, commit.id
+        assert_eq!(
+            list(&commit.id, "?sort_by=date").await,
+            ["a_file.txt", "b_file.txt"]
         );
-        let req = actix_web::test::TestRequest::get().uri(&uri).to_request();
-        let resp = actix_web::test::call_service(&app, req).await;
-        let bytes = actix_http::body::to_bytes(resp.into_body()).await.unwrap();
-        let body = std::str::from_utf8(&bytes).unwrap();
-        let entries_resp: PaginatedDirEntries = serde_json::from_str(body)?;
-        let filenames: Vec<&str> = entries_resp.entries.iter().map(|e| e.filename()).collect();
-        assert_eq!(filenames, vec!["a_file.txt", "b_file.txt"]);
-
         // Sort by date descending (reverse)
-        let uri = format!(
-            "/oxen/{}/{}/dir/{}/?sort_by=date&reverse=true",
-            namespace, name, commit.id
+        assert_eq!(
+            list(&commit.id, "?sort_by=date&reverse=true").await,
+            ["b_file.txt", "a_file.txt"]
         );
-        let req = actix_web::test::TestRequest::get().uri(&uri).to_request();
-        let resp = actix_web::test::call_service(&app, req).await;
-        let bytes = actix_http::body::to_bytes(resp.into_body()).await.unwrap();
-        let body = std::str::from_utf8(&bytes).unwrap();
-        let entries_resp: PaginatedDirEntries = serde_json::from_str(body)?;
-        let filenames: Vec<&str> = entries_resp.entries.iter().map(|e| e.filename()).collect();
-        assert_eq!(filenames, vec!["b_file.txt", "a_file.txt"]);
-
         // Sort by name reversed
-        let uri = format!(
-            "/oxen/{}/{}/dir/{}/?sort_by=name&reverse=true",
-            namespace, name, commit.id
+        assert_eq!(
+            list(&commit.id, "?sort_by=name&reverse=true").await,
+            ["b_file.txt", "a_file.txt"]
         );
-        let req = actix_web::test::TestRequest::get().uri(&uri).to_request();
-        let resp = actix_web::test::call_service(&app, req).await;
-        let bytes = actix_http::body::to_bytes(resp.into_body()).await.unwrap();
-        let body = std::str::from_utf8(&bytes).unwrap();
-        let entries_resp: PaginatedDirEntries = serde_json::from_str(body)?;
-        let filenames: Vec<&str> = entries_resp.entries.iter().map(|e| e.filename()).collect();
-        assert_eq!(filenames, vec!["b_file.txt", "a_file.txt"]);
+
+        // A branch named like the commit's id replaces neither the commit's listing nor that of a
+        // workspace based on it.
+        branches::create(&repo, &commit.id, &first.id)?;
+        let workspace = workspaces::create(&repo, &commit, "listing", true)?;
+        for version in [&commit.id, &workspace.id] {
+            assert_eq!(
+                list(version, "").await,
+                ["a_file.txt", "b_file.txt"],
+                "{version}"
+            );
+        }
+        // The workspace holds the repository open, which cleanup waits on.
+        drop(workspace);
 
         // cleanup
         test::cleanup_repo_and_sync_dir(repo, &sync_dir)?;

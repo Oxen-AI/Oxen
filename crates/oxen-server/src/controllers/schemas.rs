@@ -2,11 +2,12 @@ use std::path::Path;
 
 use crate::errors::OxenHttpError;
 use crate::helpers::get_repo_async;
-use crate::params::{app_data, parse_resource_async, path_param};
+use crate::params::{app_data, path_param, resource_param};
 use crate::tasks;
 
 use liboxen::repositories::data_frames::schemas;
 use liboxen::repositories::revisions;
+use liboxen::resource::parse_resource_from_path_async;
 use liboxen::view::schema::SchemaWithPath;
 
 use actix_web::{HttpRequest, HttpResponse};
@@ -21,47 +22,52 @@ pub async fn list_or_get(req: HttpRequest) -> actix_web::Result<HttpResponse, Ox
     let repo_name = path_param(&req, "repo_name")?.to_string();
     let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
 
-    // Try to see if they are asking for a specific file
-    if let Ok(resource) = parse_resource_async(&req, &repo).await
-        && resource.path != Path::new("")
-    {
-        let commit = resource.commit.clone().ok_or(OxenHttpError::NotFound)?;
+    let resource_path = resource_param(&req)?;
+    let revision = resource_path.to_string_lossy().into_owned();
+    // A bare `HEAD` is the repository's head, even when a branch or workspace has that name.
+    let commit = if revision == "HEAD" {
+        revisions::get_async(&repo, &revision).await?
+    } else {
+        match parse_resource_from_path_async(&repo, &resource_path).await? {
+            // A file's schema
+            Some(resource) if resource.path != Path::new("") => {
+                let commit = resource.commit.ok_or(OxenHttpError::NotFound)?;
 
-        log::debug!(
-            "schemas::list_or_get file {:?} commit {}",
-            resource.path,
-            commit
-        );
+                log::debug!(
+                    "schemas::list_or_get file {:?} commit {}",
+                    resource.path,
+                    commit
+                );
 
-        let schema = schemas::get_by_path_async(&repo, &commit, &resource.path).await?;
+                let schema = schemas::get_by_path_async(&repo, &commit, &resource.path).await?;
 
-        let mut schema_w_paths: Vec<SchemaWithPath> = vec![];
-        if let Some(schema) = schema {
-            schema_w_paths.push(SchemaWithPath::new(
-                resource.path.to_string_lossy().into(),
-                schema,
-            ));
+                let mut schema_w_paths: Vec<SchemaWithPath> = vec![];
+                if let Some(schema) = schema {
+                    schema_w_paths.push(SchemaWithPath::new(
+                        resource.path.to_string_lossy().into(),
+                        schema,
+                    ));
+                }
+
+                let resource = ResourceVersion {
+                    path: resource.path.to_string_lossy().into(),
+                    version: resource.version.to_string_lossy().into(),
+                };
+                let response = ListSchemaResponse {
+                    status: StatusMessage::resource_found(),
+                    schemas: schema_w_paths,
+                    commit: Some(commit),
+                    resource: Some(resource),
+                };
+                return Ok(HttpResponse::Ok().json(response));
+            }
+            Some(resource) => resource.commit,
+            None => None,
         }
-
-        let resource = ResourceVersion {
-            path: resource.path.to_string_lossy().into(),
-            version: resource.version.to_string_lossy().into(),
-        };
-        let response = ListSchemaResponse {
-            status: StatusMessage::resource_found(),
-            schemas: schema_w_paths,
-            commit: Some(commit),
-            resource: Some(resource),
-        };
-        return Ok(HttpResponse::Ok().json(response));
-    }
+    };
 
     // Otherwise, list all schemas
-    let revision = path_param(&req, "resource")?.to_string();
-
-    let commit = revisions::get_async(&repo, &revision)
-        .await?
-        .ok_or_else(|| OxenError::RevisionNotFound(revision.as_str().into()))?;
+    let commit = commit.ok_or_else(|| OxenError::RevisionNotFound(revision.as_str().into()))?;
 
     log::debug!("schemas::list_or_get revision {revision} commit {commit}");
 

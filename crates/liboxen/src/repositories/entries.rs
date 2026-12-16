@@ -9,10 +9,7 @@ use crate::opts::{PaginateOpts, SortOpts};
 use crate::repositories;
 use crate::tasks;
 
-use crate::constants::ROOT_PATH;
-use crate::model::{
-    Commit, CommitEntry, LocalRepository, MetadataEntry, ParsedResource, Workspace,
-};
+use crate::model::{Commit, CommitEntry, LocalRepository, MetadataEntry, ParsedResource};
 use crate::view::PaginatedDirEntries;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -41,112 +38,46 @@ pub fn get_file(
     core::v_latest::entries::get_file(repo, commit, path)
 }
 
-/// List all the entries within a commit
-pub fn list_commit_entries(
+/// List the entries of `resource`'s directory to `depth`. A workspace's listing starts from its
+/// base commit and carries its staged changes.
+fn list_directory_w_workspace_depth(
     repo: &LocalRepository,
-    revision: impl AsRef<str>,
-    paginate_opts: &PaginateOpts,
-) -> Result<PaginatedDirEntries, OxenError> {
-    list_directory_w_version(repo, Path::new(ROOT_PATH), revision.as_ref(), paginate_opts)
-}
-
-/// List all the entries within a directory given a specific commit
-pub fn list_directory(
-    repo: &LocalRepository,
-    directory: impl AsRef<Path>,
-    revision: impl AsRef<str>,
-    paginate_opts: &PaginateOpts,
-) -> Result<PaginatedDirEntries, OxenError> {
-    list_directory_w_version(repo, directory.as_ref(), revision.as_ref(), paginate_opts)
-}
-
-/// List the entries within a directory given a specific revision
-pub fn list_directory_w_version(
-    repo: &LocalRepository,
-    directory: &Path,
-    revision: &str,
-    paginate_opts: &PaginateOpts,
-) -> Result<PaginatedDirEntries, OxenError> {
-    let branch = repositories::branches::get_by_name(repo, revision).ok();
-    let commit = repositories::revisions::get(repo, revision)?;
-    let parsed_resource = ParsedResource {
-        path: directory.to_path_buf(),
-        commit,
-        workspace: None,
-        branch,
-        version: PathBuf::from(revision),
-        resource: Path::new(revision).join(directory),
-    };
-    core::v_latest::entries::list_directory(repo, directory, &parsed_resource, paginate_opts)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn list_directory_w_workspace_depth(
-    repo: &LocalRepository,
-    directory: &Path,
-    revision: &str,
-    workspace: Option<Workspace>,
+    mut resource: ParsedResource,
     paginate_opts: &PaginateOpts,
     sort_opts: &SortOpts,
     depth: usize,
 ) -> Result<PaginatedDirEntries, OxenError> {
     let _perf = crate::perf_guard!("entries::list_directory_w_workspace");
 
-    let _perf_setup = crate::perf_guard!("entries::list_directory_w_workspace_setup");
-    let version_str = if let Some(workspace) = workspace.clone() {
-        workspace.id.clone()
-    } else {
-        revision.to_string()
-    };
-
-    let branch = repositories::branches::get_by_name(repo, revision).ok();
-    let commit = repositories::revisions::get(repo, revision)?;
-    let parsed_resource = ParsedResource {
-        path: directory.to_path_buf(),
-        commit,
-        workspace,
-        branch,
-        version: PathBuf::from(&version_str),
-        resource: PathBuf::from(&version_str).join(directory),
-    };
-    drop(_perf_setup);
+    if let Some(workspace) = &resource.workspace {
+        resource.commit = Some(workspace.commit.clone());
+    }
+    // A listing's resource is always its version, then its path. A workspace requested by name
+    // would otherwise carry that name where the listing gives the workspace's id.
+    resource.resource = resource.version.join(&resource.path);
 
     core::v_latest::entries::list_directory_with_depth(
         repo,
-        directory,
-        &parsed_resource,
+        &resource,
         paginate_opts,
         sort_opts,
         depth,
     )
 }
 
-/// List the entries within a directory to a given depth, off the async worker.
-#[allow(clippy::too_many_arguments)]
+/// [`list_directory_w_workspace_depth`], off the async worker.
 pub async fn list_directory_w_workspace_depth_async(
     repo: &LocalRepository,
-    directory: impl AsRef<Path>,
-    revision: impl AsRef<str>,
-    workspace: Option<Workspace>,
+    resource: ParsedResource,
     paginate_opts: &PaginateOpts,
     sort_opts: &SortOpts,
     depth: usize,
 ) -> Result<PaginatedDirEntries, OxenError> {
     let repo = repo.clone();
-    let directory = directory.as_ref().to_path_buf();
-    let revision = revision.as_ref().to_string();
     let paginate_opts = paginate_opts.clone();
     let sort_opts = sort_opts.clone();
     tasks::spawn_blocking(move || {
-        list_directory_w_workspace_depth(
-            &repo,
-            &directory,
-            &revision,
-            workspace,
-            &paginate_opts,
-            &sort_opts,
-            depth,
-        )
+        list_directory_w_workspace_depth(&repo, resource, &paginate_opts, &sort_opts, depth)
     })
     .await?
 }
@@ -295,11 +226,12 @@ mod tests {
 
     use crate::constants::DEFAULT_BRANCH_NAME;
     use crate::error::OxenError;
-    use crate::model::MerkleHash;
+    use crate::model::{LocalRepository, MerkleHash, ParsedResource};
     use crate::opts::{PaginateOpts, RmOpts, SortBy, SortOpts};
     use crate::repositories;
     use crate::repositories::workspaces::{self, data_frames};
     use crate::repositories::{commits, tree};
+    use crate::resource;
     use crate::test;
     use crate::util;
     use crate::util::fs;
@@ -307,9 +239,16 @@ mod tests {
 
     use super::{
         count_for_commit, get_directory, get_directory_async, get_meta_entry, get_meta_entry_async,
-        list_directory, list_directory_w_workspace_depth, list_directory_w_workspace_depth_async,
-        list_for_commit, list_missing_files_in_commit_range,
+        list_directory_w_workspace_depth, list_directory_w_workspace_depth_async, list_for_commit,
+        list_missing_files_in_commit_range,
     };
+
+    /// `revision_path` (a revision, then a directory), as a request for it parses
+    fn resource_at(repo: &LocalRepository, revision_path: &str) -> ParsedResource {
+        resource::parse_resource_from_path(repo, Path::new(revision_path))
+            .expect("parsing a resource reads the repository")
+            .expect("the resource has a revision")
+    }
 
     #[tokio::test]
     async fn test_list_get_and_count_training_data_entries() -> Result<(), OxenError> {
@@ -329,14 +268,15 @@ mod tests {
             );
 
             let page_of = |path: &str, page_num, page_size| {
-                list_directory(
+                list_directory_w_workspace_depth(
                     &repo,
-                    Path::new(path),
-                    &commit.id,
+                    resource_at(&repo, &format!("{}/{path}", commit.id)),
                     &PaginateOpts {
                         page_num,
                         page_size,
                     },
+                    &SortOpts::default(),
+                    0,
                 )
             };
             let top = page_of("", 1, 10)?;
@@ -405,18 +345,14 @@ mod tests {
             };
             let sync = list_directory_w_workspace_depth(
                 &repo,
-                Path::new(""),
-                &commit.id,
-                None,
+                resource_at(&repo, &commit.id),
                 &paginate_opts,
                 &SortOpts::default(),
                 1,
             )?;
             let async_ = list_directory_w_workspace_depth_async(
                 &repo,
-                Path::new(""),
-                &commit.id,
-                None,
+                resource_at(&repo, &commit.id),
                 &paginate_opts,
                 &SortOpts::default(),
                 1,
@@ -451,14 +387,15 @@ mod tests {
             let total = num_dirs + num_files;
 
             let page = |page_num, page_size| {
-                list_directory(
+                list_directory_w_workspace_depth(
                     &repo,
-                    Path::new(""),
-                    &commit.id,
+                    resource_at(&repo, &commit.id),
                     &PaginateOpts {
                         page_num,
                         page_size,
                     },
+                    &SortOpts::default(),
+                    0,
                 )
             };
 
@@ -521,9 +458,7 @@ mod tests {
                     let page = |page_num, page_size| {
                         list_directory_w_workspace_depth(
                             &repo,
-                            Path::new(""),
-                            &newer.id,
-                            None,
+                            resource_at(&repo, &newer.id),
                             &PaginateOpts {
                                 page_num,
                                 page_size,
@@ -611,9 +546,7 @@ mod tests {
             // Test depth=0 (default) - no children populated
             let paginated = repositories::entries::list_directory_w_workspace_depth(
                 &repo,
-                Path::new(""),
-                &commit.id,
-                None,
+                resource_at(&repo, &commit.id),
                 &paginate_opts,
                 &SortOpts::default(),
                 0,
@@ -636,9 +569,7 @@ mod tests {
             // Test depth=1 - immediate children populated
             let paginated = repositories::entries::list_directory_w_workspace_depth(
                 &repo,
-                Path::new(""),
-                &commit.id,
-                None,
+                resource_at(&repo, &commit.id),
                 &paginate_opts,
                 &SortOpts::default(),
                 1,
@@ -672,9 +603,7 @@ mod tests {
             // Test non-default sorting is applied to nested children as well
             let paginated = repositories::entries::list_directory_w_workspace_depth(
                 &repo,
-                Path::new(""),
-                &commit.id,
-                None,
+                resource_at(&repo, &commit.id),
                 &paginate_opts,
                 &SortOpts {
                     sort_by: SortBy::Date,
@@ -694,9 +623,7 @@ mod tests {
             // Test depth=2 - nested children populated
             let paginated = repositories::entries::list_directory_w_workspace_depth(
                 &repo,
-                Path::new(""),
-                &commit.id,
-                None,
+                resource_at(&repo, &commit.id),
                 &paginate_opts,
                 &SortOpts::default(),
                 2,
@@ -738,14 +665,15 @@ mod tests {
             repo.merkle_node_store().delete(&absent)?;
             assert!(commits::get_by_hash(&repo, &absent)?.is_none());
 
-            let listed = list_directory(
+            let listed = list_directory_w_workspace_depth(
                 &repo,
-                Path::new("dir_a"),
-                "main",
+                resource_at(&repo, "main/dir_a"),
                 &PaginateOpts {
                     page_num: 1,
                     page_size: 10,
                 },
+                &SortOpts::default(),
+                0,
             )?;
             let named = |name: &str| {
                 listed

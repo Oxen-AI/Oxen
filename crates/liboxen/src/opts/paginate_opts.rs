@@ -6,6 +6,15 @@ pub struct PaginateOpts {
     pub page_size: usize,
 }
 
+impl PaginateOpts {
+    /// How many entries come before this page. A page number past any listing's end saturates.
+    pub(crate) fn skip(&self) -> usize {
+        self.page_num
+            .saturating_sub(1)
+            .saturating_mul(self.page_size)
+    }
+}
+
 // Add default values
 impl Default for PaginateOpts {
     fn default() -> Self {

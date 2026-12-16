@@ -17,6 +17,7 @@ use liboxen::model::merkle_tree::node::FileNode;
 use liboxen::model::{Commit, DataFrameSize, LocalRepository, Schema};
 use liboxen::opts::df_opts::DFOptsView;
 use liboxen::opts::{DFOpts, SliceRange};
+use liboxen::repositories::revisions::parse_base_head;
 use liboxen::view::compare::{
     CommitSide, CompareCommit, CompareCommits, CompareCommitsResponse, CompareDupes,
     CompareEntries, CompareEntryResponse, CompareTabular, CompareTabularResponse,
@@ -35,8 +36,8 @@ use utoipa::IntoParams;
 
 use crate::helpers::get_repo_async;
 use crate::params::{
-    DFOptsQuery, PageNumQuery, app_data, df_opts_query, parse_base_head, path_param,
-    resolve_base_head, resolve_diff_base,
+    DFOptsQuery, PageNumQuery, app_data, df_opts_query, not_a_range, path_param, resolve_base_head,
+    resolve_diff_base,
 };
 
 /// List commits between two revisions
@@ -54,6 +55,7 @@ use crate::params::{
     ),
     responses(
         (status = 200, description = "Commits found successfully", body = CompareCommitsResponse),
+        (status = 400, description = "Not a base..head or base...head range"),
         (status = 404, description = "Repository or one of the revisions not found")
     )
 )]
@@ -74,7 +76,8 @@ pub async fn commits(
     let page_size = query.page_size.unwrap_or(constants::DEFAULT_PAGE_SIZE);
 
     // Parse the base and head from the base..head or base...head string
-    let (base, head, three_dot) = parse_base_head(base_head)?;
+    let (base, head, three_dot) = parse_base_head(base_head)
+        .ok_or_else(|| not_a_range(base_head, "base..head or base...head"))?;
     let (base_commit, head_commit) = resolve_base_head(&repository, &base, &head).await?;
 
     // Three dots (base...head) list the commits on either side of the fork but not both, the way
@@ -140,6 +143,7 @@ pub async fn commits(
     ),
     responses(
         (status = 200, description = "Entries found successfully", body = CompareEntriesResponse),
+        (status = 400, description = "Not a base..head or base...head range"),
         (status = 404, description = "Repository or one of the revisions not found")
     )
 )]
@@ -165,6 +169,7 @@ pub async fn entries(
     ),
     responses(
         (status = 200, description = "Directory diff tree found successfully", body = DirTreeDiffResponse),
+        (status = 400, description = "Not a base..head or base...head range"),
         (status = 404, description = "Repository or one of the revisions not found")
     )
 )]
@@ -178,7 +183,8 @@ pub async fn dir_tree(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenH
     let repository = get_repo_async(app_data, namespace, name).await?;
 
     // Parse the base and head from the base..head or base...head string
-    let (base, head, three_dot) = parse_base_head(base_head)?;
+    let (base, head, three_dot) = parse_base_head(base_head)
+        .ok_or_else(|| not_a_range(base_head, "base..head or base...head"))?;
     let (base_commit, head_commit) = resolve_base_head(&repository, &base, &head).await?;
 
     let base_commit = resolve_diff_base(&repository, base_commit, &head_commit, three_dot).await?;
@@ -213,6 +219,7 @@ pub async fn dir_tree(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenH
     ),
     responses(
         (status = 200, description = "Entries found successfully", body = CompareEntriesResponse),
+        (status = 400, description = "Not a base..head or base...head range"),
         (status = 404, description = "Repository, revision, or directory not found")
     )
 )]
@@ -252,6 +259,7 @@ pub struct DirQuery {
     ),
     responses(
         (status = 200, description = "Entries found successfully", body = CompareEntriesResponse),
+        (status = 400, description = "Not a base..head or base...head range"),
         (status = 404, description = "Repository, revision, or directory not found")
     )
 )]
@@ -274,7 +282,8 @@ pub async fn list_dir_entries(
     let page_size = page.page_size.unwrap_or(constants::DEFAULT_PAGE_SIZE);
 
     // Parse the base and head from the base..head or base...head string
-    let (base, head, three_dot) = parse_base_head(base_head)?;
+    let (base, head, three_dot) = parse_base_head(base_head)
+        .ok_or_else(|| not_a_range(base_head, "base..head or base...head"))?;
     let (base_commit, head_commit) = resolve_base_head(&repository, &base, &head).await?;
 
     let base_commit = resolve_diff_base(&repository, base_commit, &head_commit, three_dot).await?;
@@ -768,7 +777,7 @@ async fn parse_base_head_resource(
     // An unparseable range stays a missing resource, since head carries the resource path as well
     // as the revision.
     let (base, head, three_dot) =
-        parse_base_head(base_head).map_err(|_| OxenError::resource_not_found(base_head))?;
+        parse_base_head(base_head).ok_or_else(|| OxenError::resource_not_found(base_head))?;
     let base = base.as_str();
     let head = head.as_str();
 
@@ -906,7 +915,10 @@ mod tests {
     use liboxen::test::write_txt_file_to_path;
     use liboxen::util::fs::write_to_path;
     use liboxen::view::compare::CompareEntryResponse;
-    use liboxen::view::{CompareEntriesResponse, PaginatedEntryVersionsResponse, PathHistoryPage};
+    use liboxen::view::{
+        CompareEntriesResponse, ListSchemaResponse, PaginatedCommits,
+        PaginatedEntryVersionsResponse, PathHistoryPage,
+    };
     use liboxen::{error::OxenError, repositories};
     use tar::Archive;
 
@@ -1079,6 +1091,50 @@ mod tests {
         repositories::add(&repo, &repo.path).await?;
         let later = repositories::commit(&repo, "commit 2")?;
         branches::create(&repo, id, &later.id)?;
+        // main points at that commit, so its history and its versions of a file are the
+        // commit's own, not those of the branch named like its id.
+        let (status, body, uri) = get("commits/history/main").await;
+        assert_eq!(status, StatusCode::OK, "{uri} answered {body}");
+        let history: PaginatedCommits = serde_json::from_str(&body)?;
+        let history_ids: Vec<&str> = history.commits.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(history_ids, [id.as_str()], "{uri}");
+        assert_eq!(history.pagination.total_entries, 1, "{uri}");
+        let (status, body, uri) = get("file_versions/a..b.txt?branch=main").await;
+        assert_eq!(status, StatusCode::OK, "{uri} answered {body}");
+        let versions: PaginatedEntryVersionsResponse = serde_json::from_str(&body)?;
+        assert_eq!(
+            versions.versions.versions.len(),
+            1,
+            "{uri}: feature's change to the file is not on main"
+        );
+        // The commit history and dir hashes routes refuse a three-dot range alike.
+        let three_dot = format!("{id}...{}", later.id);
+        let (status, refusal, uri) = get(&format!("commits/history/{three_dot}")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} answered {refusal}");
+        assert!(
+            refusal.contains(&format!("use {id}..{}", later.id)),
+            "{refusal}"
+        );
+        let (status, body, uri) = get(&format!("commits/{three_dot}/download_dir_hashes_db")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} answered {body}");
+        assert_eq!(body, refusal, "{uri}");
+        for path in ["compare/commits/main", "merge/main"] {
+            let (status, body, uri) = get(path).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{uri} answered {body}");
+        }
+        // The schemas are those of the commit the id names. HEAD is the later commit on feature,
+        // whatever a branch named HEAD points at.
+        branches::create(&repo, "HEAD", id)?;
+        for (revision, commit_id) in [(id, id), (&"HEAD".to_string(), &later.id)] {
+            let (status, body, uri) = get(&format!("schemas/{revision}")).await;
+            assert_eq!(status, StatusCode::OK, "{uri} answered {body}");
+            let schemas: ListSchemaResponse = serde_json::from_str(&body)?;
+            assert_eq!(
+                schemas.commit.map(|c| c.id).as_ref(),
+                Some(commit_id),
+                "{uri}"
+            );
+        }
         let archive_hashes = async |uri: String, hash_components: Range<usize>| {
             let resp = call_service(app, TestRequest::get().uri(&uri).to_request()).await;
             assert_eq!(resp.status(), StatusCode::OK, "{uri}");

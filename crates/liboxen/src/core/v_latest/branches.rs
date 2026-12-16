@@ -1,5 +1,6 @@
 use indicatif::{ProgressBar, ProgressStyle};
 
+use crate::core::v_latest::commits::list_from;
 use crate::core::v_latest::fetch;
 use crate::core::v_latest::index::restore::{self, FileToRestore};
 use crate::error::OxenError;
@@ -129,11 +130,15 @@ impl CheckoutHashes {
 
 pub fn list_entry_versions_for_commit(
     repo: &LocalRepository,
-    commit_id: &str,
+    commit: &Commit,
     path: &Path,
 ) -> Result<Vec<(Commit, CommitEntry)>, OxenError> {
-    log::debug!("list_entry_versions_for_commit {commit_id} for file: {path:?}");
-    let mut branch_commits = repositories::commits::list_from(repo, commit_id)?;
+    tracing::debug!(
+        oxen.commit_id = %commit.id,
+        oxen.file_path = %path.display(),
+        "Listing a file's versions in a commit's history"
+    );
+    let mut branch_commits = list_from(repo, commit)?;
 
     // Sort on timestamp oldest to newest
     branch_commits.sort_by_key(|a| a.timestamp);

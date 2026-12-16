@@ -48,25 +48,8 @@ pub fn get_file(
     Ok(file_node)
 }
 
-pub fn list_directory(
-    repo: &LocalRepository,
-    directory: &Path,
-    parsed_resource: &ParsedResource,
-    paginate_opts: &PaginateOpts,
-) -> Result<PaginatedDirEntries, OxenError> {
-    list_directory_with_depth(
-        repo,
-        directory,
-        parsed_resource,
-        paginate_opts,
-        &SortOpts::default(),
-        0,
-    )
-}
-
 pub fn list_directory_with_depth(
     repo: &LocalRepository,
-    directory: &Path,
     parsed_resource: &ParsedResource,
     paginate_opts: &PaginateOpts,
     sort_opts: &SortOpts,
@@ -74,6 +57,7 @@ pub fn list_directory_with_depth(
 ) -> Result<PaginatedDirEntries, OxenError> {
     let _perf = crate::perf_guard!("core::entries::list_directory");
 
+    let directory = parsed_resource.path.as_path();
     let revision = parsed_resource.version.to_str().unwrap_or("").to_string();
     let page = paginate_opts.page_num;
     let page_size = paginate_opts.page_size;

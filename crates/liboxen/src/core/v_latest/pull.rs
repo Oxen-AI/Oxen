@@ -4,6 +4,7 @@ use crate::model::LocalRepository;
 use crate::repositories;
 
 use crate::core::v_latest::fetch;
+use crate::core::v_latest::workspaces::commit::branch_head;
 use crate::opts::fetch_opts::FetchOpts;
 
 #[tracing::instrument(skip_all, fields(oxen.repository_path = %repo.path.display()))]
@@ -50,8 +51,7 @@ pub async fn pull_remote_branch(
     fetch_opts.should_update_branch_head = false;
     let remote_branch = fetch::fetch_remote_branch(repo, &remote_repo, &fetch_opts).await?;
 
-    let new_head_commit = repositories::revisions::get(repo, &remote_branch.commit_id)?
-        .ok_or_else(|| OxenError::RevisionNotFound(remote_branch.commit_id.to_owned().into()))?;
+    let new_head_commit = branch_head(repo, &remote_branch)?;
 
     match previous_head_commit {
         Some(previous_head_commit) => {
