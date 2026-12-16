@@ -216,7 +216,11 @@ impl StagedChanges {
             if let Some(oxen_dir) = staged_dir.parent() {
                 sync_path(oxen_dir)?;
             }
-            // After the staged entries are durable, so no crash leaves a resolution unstaged
+            // After the staged entries are durable, so no crash leaves a resolution unstaged. On
+            // macOS that takes a filesystem-wide sync, which only an add with resolutions needs.
+            if !resolved.is_empty() {
+                sync_filesystem(&staged_dir)?;
+            }
             mark_conflicts_as_resolved_in_db(&repo, &resolved)?;
             drop(guard);
             // On macOS RocksDB's synced writes are a plain `fsync(2)`, which this makes durable
