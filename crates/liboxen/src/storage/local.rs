@@ -135,12 +135,13 @@ impl VersionStore for LocalVersionStore {
     ) -> Result<Vec<(MerkleHash, OxenError)>, OxenError> {
         let store = LocalVersionStore::new(&self.root_path);
         tasks::spawn_blocking(move || {
-            let batch = AtomicFileBatch::default();
+            let batch = AtomicFileBatch::new(&store.root_path);
             let failed = files
                 .into_par_iter()
                 .filter_map(|(hash, path)| {
                     let target = store.version_path(hash);
                     if target.exists() {
+                        batch.keep(&target);
                         return None;
                     }
                     let file = AtomicFile::new(&target).with_hash(hash);

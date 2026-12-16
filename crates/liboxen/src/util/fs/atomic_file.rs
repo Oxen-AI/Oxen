@@ -8,7 +8,6 @@
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use rayon::prelude::*;
-#[cfg(target_os = "linux")]
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Write};
@@ -159,7 +158,7 @@ impl AtomicTempFile {
 /// failure is only logged, since Windows cannot fsync a directory at all.
 fn sync_parent_best_effort(target: &Path) {
     let parent = parent_or_cwd(target);
-    if let Err(err) = sync_dir(parent) {
+    if let Err(err) = sync_path(parent) {
         log::debug!("Atomic publish: parent fsync failed for {parent:?}: {err}");
     }
 }
@@ -171,11 +170,11 @@ fn parent_or_cwd(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-/// Sync directory `dir`, making its entries durable.
-pub(crate) fn sync_dir(dir: &Path) -> Result<(), OxenError> {
-    File::open(dir)
-        .and_then(|dir_file| dir_file.sync_all())
-        .map_err(|err| OxenError::file_error(dir, err))
+/// Sync the file or directory at `path`, making its bytes or its entries durable.
+pub(crate) fn sync_path(path: &Path) -> Result<(), OxenError> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| OxenError::file_error(path, err))
 }
 
 /// On macOS, make durable every write on `dir`'s volume that a file sync handed to the device before
@@ -184,22 +183,9 @@ pub(crate) fn sync_filesystem(dir: &Path) -> Result<(), OxenError> {
     // `sync_all` is `F_FULLFSYNC` on macOS, and on APFS one, even on a directory, commits every
     // earlier rename on the volume and drains the drive's cache of every earlier `fsync(2)`.
     #[cfg(target_os = "macos")]
-    sync_dir(dir)?;
+    sync_path(dir)?;
     #[cfg(not(target_os = "macos"))]
     let _ = dir;
-    Ok(())
-}
-
-/// Hand a batched temp file's bytes toward the device: a plain `fsync(2)` on macOS, which the
-/// batch's [`sync_filesystem`] then makes durable, nothing on Linux, where
-/// [`AtomicFileBatch::publish`] syncs every file in parallel, and a full sync elsewhere.
-fn sync_for_batch(file: &File) -> Result<(), OxenError> {
-    #[cfg(target_os = "macos")]
-    rustix::fs::fsync(file).map_err(std::io::Error::from)?;
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    file.sync_all()?;
-    #[cfg(target_os = "linux")]
-    let _ = file;
     Ok(())
 }
 
@@ -644,16 +630,20 @@ impl AtomicPartsFile {
     }
 }
 
-/// Atomic publishes of many files at once, made durable together by [`publish`][Self::publish]:
-/// on macOS with two filesystem-wide syncs rather than two per file, and on Linux by syncing every
-/// file and every directory the batch changes in parallel. Every target must be on one filesystem.
+/// Atomic publishes of many files under one directory, made durable together by
+/// [`publish`][Self::publish]: on macOS with two filesystem-wide syncs rather than two per file,
+/// and on Linux by syncing every file, and every directory from the batch's root down to each
+/// file, in parallel. The path to a file already in place is made durable too when the batch is
+/// told of it, since an earlier batch that failed or was interrupted can leave a file, or a
+/// directory above it, in place but not yet synced. Every target must be on one filesystem.
 /// Dropping the batch unpublished removes every temp file it wrote.
-#[derive(Default)]
 pub(crate) struct AtomicFileBatch {
     pending: Mutex<Vec<PendingRename>>,
-    /// Every directory whose entries the publish changes, synced once its renames finish.
-    #[cfg(target_os = "linux")]
-    changed_dirs: Mutex<HashSet<PathBuf>>,
+    /// The directory every target is under.
+    root: PathBuf,
+    /// Each directory from `root`'s parent down to each target's own, synced on Linux once the
+    /// renames finish.
+    dirs_to_sync: Mutex<HashSet<PathBuf>>,
 }
 
 /// A temp file written for an [`AtomicFileBatch`], closed and waiting to be renamed over `target`.
@@ -663,12 +653,19 @@ struct PendingRename {
 }
 
 impl AtomicFileBatch {
+    /// A batch whose targets are all under directory `root`.
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            pending: Mutex::default(),
+            root: root.to_path_buf(),
+            dirs_to_sync: Mutex::default(),
+        }
+    }
+
     /// Write the contents of file `src` to a temp file beside `file`'s target, honoring its
     /// [`with_hash`][AtomicFile::with_hash] and [`with_mtime`][AtomicFile::with_mtime], to publish
     /// with the rest of the batch. Safe to call from many threads at once.
     pub(crate) fn copy_from(&self, file: AtomicFile, src: &Path) -> Result<(), OxenError> {
-        #[cfg(target_os = "linux")]
-        self.create_parent_dirs(&file.target)?;
         self.add(file.fill_from_file(src)?)
     }
 
@@ -676,16 +673,25 @@ impl AtomicFileBatch {
     /// [`with_hash`][AtomicFile::with_hash] and [`with_mtime`][AtomicFile::with_mtime], to publish
     /// with the rest of the batch. Safe to call from many threads at once.
     pub(crate) fn write(&self, file: AtomicFile, contents: &[u8]) -> Result<(), OxenError> {
-        #[cfg(target_os = "linux")]
-        self.create_parent_dirs(&file.target)?;
         self.add(file.fill_from_bytes(contents)?)
     }
 
-    /// Hand `tmp`'s bytes toward the device, and keep it to rename over its target at
-    /// [`publish`][Self::publish].
+    /// Have the publish make `target`, a file already in place, durable with the batch's own
+    /// files. Safe to call from many threads at once.
+    pub(crate) fn keep(&self, target: &Path) {
+        self.record_path(target);
+    }
+
+    /// Keep `tmp` to rename over its target at [`publish`][Self::publish]. On macOS its bytes go
+    /// toward the device now, with a plain `fsync(2)` that the publish's filesystem-wide syncs make
+    /// durable. On Linux the publish syncs them, and elsewhere they are synced now.
     fn add(&self, tmp: AtomicTempFile) -> Result<(), OxenError> {
-        sync_for_batch(tmp.tmp.as_file())?;
+        #[cfg(target_os = "macos")]
+        rustix::fs::fsync(tmp.tmp.as_file()).map_err(std::io::Error::from)?;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        tmp.tmp.as_file().sync_all()?;
         let AtomicTempFile { tmp, target } = tmp;
+        self.record_path(&target);
         self.pending.lock().push(PendingRename {
             temp: tmp.into_temp_path(),
             target,
@@ -693,42 +699,37 @@ impl AtomicFileBatch {
         Ok(())
     }
 
-    /// Create `target`'s missing parent directories, and record the directories whose entries
-    /// publishing it changes: its parent, and the parent of each directory created here, whether or
-    /// not the file then publishes.
-    #[cfg(target_os = "linux")]
-    fn create_parent_dirs(&self, target: &Path) -> Result<(), OxenError> {
-        let dir = parent_or_cwd(target);
-        let missing: Vec<&Path> = dir
-            .ancestors()
-            .take_while(|ancestor| !ancestor.as_os_str().is_empty() && !ancestor.exists())
-            .collect();
-        for missing_dir in missing.into_iter().rev() {
-            match std::fs::create_dir(missing_dir) {
-                Ok(()) => {
-                    let parent = parent_or_cwd(missing_dir).to_path_buf();
-                    self.changed_dirs.lock().insert(parent);
-                }
-                // Another file of the batch, which records it, or another process, made it first
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(err) => return Err(OxenError::file_create_error(missing_dir, err)),
-            }
-        }
-        self.changed_dirs.lock().insert(dir.to_path_buf());
-        Ok(())
+    /// Record each directory from the root's parent down to `target`'s own for the publish to sync.
+    fn record_path(&self, target: &Path) {
+        // A relative root with no parent stops at the root
+        let top = self
+            .root
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(&self.root);
+        self.dirs_to_sync.lock().extend(
+            target
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(top))
+                .map(Path::to_path_buf),
+        );
     }
 
-    /// Rename every file written into place, in parallel, durably on macOS and Linux. A failed
-    /// rename fails the publish: renames already underway finish, so which of the other files got
+    /// Rename every file written into place, in parallel, then make the batch's files, and those
+    /// it was told of with [`keep`][Self::keep], durable on macOS and Linux. A failed rename or
+    /// sync fails the publish: renames already underway finish, so which of the other files got
     /// published varies, and every temp file not renamed is removed.
     pub(crate) fn publish(self) -> Result<(), OxenError> {
         let pending = self.pending.into_inner();
-        let Some(first) = pending.first() else {
+        let dirs = self.dirs_to_sync.into_inner();
+        if pending.is_empty() && dirs.is_empty() {
             return Ok(());
-        };
-        let dir = parent_or_cwd(&first.target).to_path_buf();
+        }
         // So the temp files' bytes reach the device before any rename does
-        sync_filesystem(&dir)?;
+        if !pending.is_empty() {
+            sync_filesystem(&self.root)?;
+        }
         #[cfg(target_os = "linux")]
         pending.par_iter().try_for_each(PendingRename::sync)?;
         // Concurrent renames finish sooner than one at a time on APFS. A temp file whose rename
@@ -736,12 +737,11 @@ impl AtomicFileBatch {
         pending
             .into_par_iter()
             .try_for_each(PendingRename::rename)?;
-        sync_filesystem(&dir)?;
+        sync_filesystem(&self.root)?;
         #[cfg(target_os = "linux")]
-        self.changed_dirs
-            .into_inner()
-            .into_par_iter()
-            .try_for_each(|dir| sync_dir(&dir))?;
+        dirs.into_par_iter().try_for_each(|dir| sync_path(&dir))?;
+        #[cfg(not(target_os = "linux"))]
+        drop(dirs);
         Ok(())
     }
 }
@@ -750,9 +750,7 @@ impl PendingRename {
     /// Make the temp file's bytes durable.
     #[cfg(target_os = "linux")]
     fn sync(&self) -> Result<(), OxenError> {
-        File::open(&self.temp)
-            .and_then(|file| file.sync_all())
-            .map_err(|err| OxenError::file_error(&self.temp, err))
+        sync_path(&self.temp)
     }
 
     /// Rename the temp file over its target, removing the temp file when the rename fails.
@@ -779,6 +777,7 @@ mod tests {
     use crate::model::MerkleHash;
     use crate::tasks;
     use crate::test;
+    use std::collections::HashSet;
     use std::io::Write;
     use std::time::{Duration, SystemTime};
     use xxhash_rust::xxh3::xxh3_128;
@@ -1631,20 +1630,24 @@ mod tests {
                     .collect())
             };
 
-            let batch = AtomicFileBatch::default();
+            let batch = AtomicFileBatch::new(&out);
             for (i, src) in srcs.iter().enumerate() {
                 batch.copy_from(AtomicFile::new(out.join(format!("ok-{i}.bin"))), src)?;
             }
             let nested = out.join("new").join("deeper").join("nested.bin");
             batch.copy_from(AtomicFile::new(&nested), &srcs[0])?;
-            #[cfg(target_os = "linux")]
-            for dir in [out.join("new").join("deeper"), out.join("new"), out.clone()] {
-                assert!(
-                    batch.changed_dirs.lock().contains(&dir),
-                    "a publish syncs its target's directory and the parent of each one it creates: \
-                     {dir:?}"
-                );
-            }
+            let path_to_nested: HashSet<_> = [
+                out.join("new").join("deeper"),
+                out.join("new"),
+                out.clone(),
+                dir.to_path_buf(),
+            ]
+            .into();
+            assert_eq!(
+                *batch.dirs_to_sync.lock(),
+                path_to_nested,
+                "a publish syncs each directory from the root's parent to each target's own"
+            );
             batch.publish()?;
             assert_eq!(
                 std::fs::read_to_string(&nested)?,
@@ -1664,24 +1667,36 @@ mod tests {
                 "a publish leaves no temp files"
             );
 
+            // With no file to rename, a publish still syncs the path to a file already in place.
+            let batch = AtomicFileBatch::new(&out);
+            batch.keep(&nested);
+            assert_eq!(
+                *batch.dirs_to_sync.lock(),
+                path_to_nested,
+                "a file already in place gets its whole path synced"
+            );
+            batch.publish()?;
+            let batch = AtomicFileBatch::new(&out);
+            batch.keep(&out.join("missing").join("file.bin"));
+            assert_eq!(
+                batch.publish().is_err(),
+                cfg!(target_os = "linux"),
+                "a publish with no renames reports a directory it can't sync"
+            );
+
             // A non-empty directory at one target makes its rename fail on every platform.
             let blocked = out.join("fail-0.bin");
             std::fs::create_dir_all(blocked.join("inner"))?;
-            let batch = AtomicFileBatch::default();
+            let batch = AtomicFileBatch::new(&out);
             for (i, src) in srcs.iter().enumerate() {
                 batch.copy_from(AtomicFile::new(out.join(format!("fail-{i}.bin"))), src)?;
             }
-            // A file whose bytes miss its hash fails after creating its directories
+            // A file whose bytes miss its hash is refused, and the rest of the batch goes on
             let mismatched = out.join("mismatched").join("file.bin");
             let wrong_hash = AtomicFile::new(&mismatched).with_hash(MerkleHash::new(0));
             assert!(
                 batch.copy_from(wrong_hash, &srcs[0]).is_err(),
                 "a file whose bytes miss its hash is refused"
-            );
-            #[cfg(target_os = "linux")]
-            assert!(
-                batch.changed_dirs.lock().contains(&out),
-                "a publish syncs the parent of a directory a refused file created"
             );
             assert!(
                 batch.publish().is_err(),

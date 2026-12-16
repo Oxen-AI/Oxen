@@ -43,7 +43,7 @@ use crate::model::merkle_tree::node::{
     EMerkleTreeNode, FileNode, MerkleTreeNode, StagedMerkleTreeNode,
 };
 #[cfg(target_os = "linux")]
-use crate::util::fs::sync_dir;
+use crate::util::fs::sync_path;
 use crate::util::fs::{self, NodeComparison, path_relative_to_dir, sync_filesystem};
 use crate::util::hasher;
 
@@ -214,7 +214,7 @@ impl StagedChanges {
             // A first add creates the staged db's directory, whose entry RocksDB leaves unsynced
             #[cfg(target_os = "linux")]
             if let Some(oxen_dir) = staged_dir.parent() {
-                sync_dir(oxen_dir)?;
+                sync_path(oxen_dir)?;
             }
             // After the staged entries are durable, so no crash leaves a resolution unstaged
             mark_conflicts_as_resolved_in_db(&repo, &resolved)?;
