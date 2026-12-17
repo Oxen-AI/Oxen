@@ -467,11 +467,8 @@ impl Drop for TemporaryWorkspace {
         // An edit that still holds the lock, such as a commit whose caller stopped waiting, or a
         // caller that still has the staged db open, leaves the delete to a thread that waits.
         if let Some(guard) = repo_locks::try_lock_workspace(&self.workspace)
-            && close_staged_db(&self.workspace.workspace_repo.path, Duration::ZERO).is_ok()
+            && delete_locked_with_close_wait(&self.workspace, &guard, Duration::ZERO).is_ok()
         {
-            if let Err(e) = delete_locked(&self.workspace, &guard) {
-                log::error!("Failed to delete temporary workspace: {e}");
-            }
             return;
         }
         let workspace = self.workspace.clone();
