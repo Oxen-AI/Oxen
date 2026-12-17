@@ -118,7 +118,8 @@ impl error::ResponseError for OxenHttpError {
     /// request the client got wrong, `debug!` only when there is no identifying detail worth
     /// recording. `error!` is what reaches Sentry as an issue and `debug!` is filtered out in
     /// production, so a 4xx arm at `error!` turns ordinary client traffic into alerts, and a
-    /// named-resource miss at `debug!` leaves nothing to debug from.
+    /// named-resource miss at `debug!` leaves nothing to debug from. A server-side defect a retry
+    /// cannot get past, such as a lost version file, is a 4xx and still logged at `error!`.
     fn error_response(&self) -> HttpResponse {
         log::debug!("OxenHttpError: {self:?}");
         match self {
@@ -759,7 +760,8 @@ impl error::ResponseError for OxenHttpError {
                             "status": STATUS_ERROR,
                             "status_message": MSG_RESOURCE_GONE,
                         });
-                        // Pushing the file again repairs it, so no cache may keep this answer
+                        // `oxen push --missing-files` can bring the file back, so no cache may keep
+                        // this answer
                         HttpResponse::Gone()
                             .insert_header((CACHE_CONTROL, "no-store"))
                             .json(error_json)

@@ -88,7 +88,9 @@ and always formats into the message.
 **9. Match the log level to who is at fault.** `error_response` documents the convention: `error!`
 for a server-side defect, `warn!` for a request the caller got wrong, `debug!` when there is no
 identifying detail worth keeping. `error!` is what becomes a reported incident, so a 4xx logged at
-`error!` turns ordinary client traffic into alerts.
+`error!` turns ordinary client traffic into alerts. The exception is a server-side defect that a
+retry cannot get past, which gets a 4xx so clients stop asking and is still logged at `error!`, as
+`VersionStoreBlobMissing` is with its 410.
 
 **10. Every 5xx is logged at `error!` exactly once, by whoever holds the detail.** Nothing else
 reports one: `tracing-actix-web`'s `emit_event_on_error` is disabled (see the workspace

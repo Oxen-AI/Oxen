@@ -145,6 +145,7 @@ impl<'t> FieldReader<'t> for MultipartTempFileNew {
         ),
         (status = 400, description = "Width or height out of range"),
         (status = 404, description = "File not found, or staged for removal in the workspace"),
+        (status = 410, description = "The server has lost the file's contents"),
         (status = 415, description = "The file's image format is not supported for resizing")
     )
 )]
@@ -1453,10 +1454,10 @@ mod tests {
             let (status, headers, body) =
                 call_file_route(&sync_dir, method.clone(), &uri, sent).await;
             assert_eq!(status, StatusCode::GONE, "{method} after blob loss");
-            let cache_control = headers.get(header::CACHE_CONTROL);
-            assert!(
-                cache_control.is_some_and(|value| value == "no-store"),
-                "{method}: {cache_control:?}"
+            assert_eq!(
+                headers.get(header::CACHE_CONTROL).map(|v| v.as_bytes()),
+                Some(&b"no-store"[..]),
+                "{method}"
             );
             let body: serde_json::Value =
                 serde_json::from_slice(&body).expect("an error response should carry a JSON body");
