@@ -266,7 +266,10 @@ mod tests {
                 answer.assert_async().await;
             }
             assert!(
-                matches!(&err, OxenError::HttpStatusError { message, .. } if message == "no such chunk"),
+                matches!(
+                    &err,
+                    OxenError::HttpStatusError { message, .. } if message == "no such chunk"
+                ),
                 "the error carries the server's answer: {err:?}"
             );
             assert!(!chunks_dir.exists(), "the first chunk is removed");

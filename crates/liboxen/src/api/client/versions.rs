@@ -310,8 +310,8 @@ pub(crate) struct DownloadedBatch {
 /// `max_retries` attempts (at least one) with a growing wait between them until one succeeds or
 /// fails in a way retrying cannot fix. `entries` pairs each hash with the path it is for, which a
 /// directory destination writes to and errors report. A file the server has no version file for is
-/// returned in [`DownloadedBatch::missing`], with the rest stored. Each file bound for a directory is
-/// read whole into memory, and the batch's are published together once it ends.
+/// returned in [`DownloadedBatch::missing`], with the rest stored. Each file bound for a directory
+/// is read whole into memory, and the batch's are published together once it ends.
 #[tracing::instrument(skip_all)]
 pub(crate) async fn download_batch(
     remote_repo: &RemoteRepository,
