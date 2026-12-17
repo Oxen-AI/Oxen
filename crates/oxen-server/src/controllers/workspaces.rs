@@ -108,26 +108,14 @@ pub async fn get_or_create(
     };
 
     // Return workspace if it already exists
-    let workspace_id = data.workspace_id.clone();
-    let workspace_name = data.name.clone();
-    let workspace_identifier;
-    if let Some(workspace_name) = workspace_name {
-        workspace_identifier = workspace_name;
-    } else {
-        workspace_identifier = workspace_id.clone();
-    }
-    log::debug!("get_or_create workspace_id {workspace_id:?}");
+    let workspace_identifier = data.name.as_deref().unwrap_or(&data.workspace_id);
+    log::debug!("get_or_create workspace_id {:?}", data.workspace_id);
     if let Ok(Some(workspace)) =
-        repositories::workspaces::get_async(&repo, &workspace_identifier).await
+        repositories::workspaces::get_async(&repo, workspace_identifier).await
     {
         return Ok(HttpResponse::Ok().json(WorkspaceResponseView {
             status: StatusMessage::resource_found(),
-            workspace: WorkspaceResponse {
-                id: workspace_id,
-                name: workspace.name.clone(),
-                commit: workspace.commit,
-                created_at: workspace.created_at,
-            },
+            workspace: workspace.into(),
         }));
     }
 
@@ -139,20 +127,15 @@ pub async fn get_or_create(
     let workspace = repositories::workspaces::create_with_name(
         &repo,
         &commit,
-        &workspace_id,
-        data.name.clone(),
+        &data.workspace_id,
+        data.name,
         true,
     )
     .await?;
 
     Ok(HttpResponse::Ok().json(WorkspaceResponseView {
         status: StatusMessage::resource_created(),
-        workspace: WorkspaceResponse {
-            id: workspace_id,
-            name: data.name.clone(),
-            commit,
-            created_at: workspace.created_at,
-        },
+        workspace: workspace.into(),
     }))
 }
 
@@ -160,12 +143,12 @@ pub async fn get_or_create(
 #[utoipa::path(
     get,
     path = "/api/repos/{namespace}/{repo_name}/workspaces/{workspace_id}",
-    description = "Get an existing workspace by ID",
+    description = "Get an existing workspace by ID or name",
     tag = "Workspaces",
     params(
         ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
-        ("workspace_id" = String, Path, description = "ID of the workspace", example = "b3f27f05-0955-4076-805f-39575853b27b"),
+        ("workspace_id" = String, Path, description = "ID or name of the workspace", example = "b3f27f05-0955-4076-805f-39575853b27b"),
     ),
     responses(
         (status = 200, description = "Workspace found", body = WorkspaceResponseView),
@@ -186,12 +169,7 @@ pub async fn get(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttpEr
 
     Ok(HttpResponse::Ok().json(WorkspaceResponseView {
         status: StatusMessage::resource_found(),
-        workspace: WorkspaceResponse {
-            id: workspace.id,
-            name: workspace.name,
-            commit: workspace.commit,
-            created_at: workspace.created_at,
-        },
+        workspace: workspace.into(),
     }))
 }
 
@@ -236,32 +214,21 @@ pub async fn list(
     log::debug!("workspaces::list got repo: {:?}", repo.path);
 
     // When filtering by name, use the indexed O(1) lookup instead of loading all workspaces
-    let workspace_views: Vec<WorkspaceResponse> = if let Some(name) = &params.name {
-        match repositories::workspaces::get_by_name_async(&repo, name).await? {
-            Some(workspace) => vec![WorkspaceResponse {
-                id: workspace.id,
-                name: workspace.name,
-                commit: workspace.commit,
-                created_at: workspace.created_at,
-            }],
-            None => vec![],
-        }
-    } else {
-        repositories::workspaces::list(&repo)
+    let workspaces = if let Some(name) = &params.name {
+        repositories::workspaces::get_by_name_async(&repo, name)
             .await?
             .into_iter()
-            .map(|workspace| WorkspaceResponse {
-                id: workspace.id,
-                name: workspace.name,
-                commit: workspace.commit,
-                created_at: workspace.created_at,
-            })
             .collect()
+    } else {
+        repositories::workspaces::list(&repo).await?
     };
 
     Ok(HttpResponse::Ok().json(ListWorkspaceResponseView {
         status: StatusMessage::resource_created(),
-        workspaces: workspace_views,
+        workspaces: workspaces
+            .into_iter()
+            .map(WorkspaceResponse::from)
+            .collect(),
     }))
 }
 
@@ -301,12 +268,12 @@ pub async fn clear(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHttp
 #[utoipa::path(
     delete,
     path = "/api/repos/{namespace}/{repo_name}/workspaces/{workspace_id}",
-    description = "Delete a workspace by ID",
+    description = "Delete a workspace by ID or name",
     tag = "Workspaces",
     params(
         ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
-        ("workspace_id" = String, Path, description = "ID of the workspace", example = "b3f27f05-0955-4076-805f-39575853b27b"),
+        ("workspace_id" = String, Path, description = "ID or name of the workspace", example = "b3f27f05-0955-4076-805f-39575853b27b"),
     ),
     responses(
         (status = 200, description = "Workspace deleted", body = WorkspaceResponseView),
@@ -330,12 +297,7 @@ pub async fn delete(req: HttpRequest) -> actix_web::Result<HttpResponse, OxenHtt
 
     Ok(HttpResponse::Ok().json(WorkspaceResponseView {
         status: StatusMessage::resource_created(),
-        workspace: WorkspaceResponse {
-            id: workspace_id,
-            name: workspace.name,
-            commit: workspace.commit,
-            created_at: workspace.created_at,
-        },
+        workspace: workspace.into(),
     }))
 }
 
