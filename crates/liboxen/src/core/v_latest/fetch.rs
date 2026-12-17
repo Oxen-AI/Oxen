@@ -798,6 +798,33 @@ async fn download_large_entries(
     Ok(missing)
 }
 
+/// The most files one batch download carries, so a directory of many small files spreads over the
+/// download workers instead of riding on one.
+const MAX_FILES_PER_BATCH: usize = 100;
+
+/// How many files go in each batch download when `file_count` files totaling `total_bytes` are
+/// split evenly into batches averaging at most `segment_size` bytes and holding at most
+/// [`MAX_FILES_PER_BATCH`] files, for `worker_count` workers to download. More batches than workers
+/// come in a multiple of the worker count, so the last round keeps every worker busy. Never zero.
+fn files_per_batch(
+    file_count: usize,
+    total_bytes: u64,
+    segment_size: u64,
+    worker_count: usize,
+) -> usize {
+    let file_count = file_count.max(1);
+    let worker_count = worker_count.max(1);
+    let batches_by_bytes =
+        usize::try_from(total_bytes.div_ceil(segment_size)).unwrap_or(usize::MAX);
+    let mut batch_count = batches_by_bytes
+        .max(file_count.div_ceil(MAX_FILES_PER_BATCH))
+        .min(file_count);
+    if batch_count > worker_count {
+        batch_count = batch_count.next_multiple_of(worker_count);
+    }
+    file_count.div_ceil(batch_count)
+}
+
 /// Download `entries`, each at most the streamed-transfer segment size, into `destination` in
 /// batches, and return the `(hash, path)` pairs of those the server has no version file for.
 async fn download_small_entries(
@@ -811,26 +838,24 @@ async fn download_small_entries(
     }
 
     let total_size = repositories::entries::compute_entries_size(&entries)?;
-
-    // Never zero: `chunk_size` below divides by `num_chunks`.
-    let num_chunks = total_size.div_ceil(stream_segment_size()).max(1) as usize;
-
-    let mut chunk_size = entries.len().div_ceil(num_chunks);
-    if num_chunks > entries.len() {
-        chunk_size = entries.len();
-    }
-
-    log::debug!(
-        "download_small_entries creating {num_chunks} chunks of {} entries from {total_size} \
-         bytes with size {chunk_size}",
-        entries.len()
+    let batch_len = files_per_batch(
+        entries.len(),
+        total_size,
+        stream_segment_size(),
+        concurrency::default_num_threads(),
+    );
+    let batch_count = entries.len().div_ceil(batch_len);
+    tracing::debug!(
+        oxen.entry_count = entries.len(),
+        oxen.batch_count = batch_count,
+        "Splitting small files into batch downloads"
     );
 
     // Each batch pairs a file's hash with its path, which a directory destination writes to and
     // errors report, since paths are far more recognizable to users than hashes.
     let batches: Arc<Queue<Vec<(String, PathBuf)>>> = Arc::new(
         entries
-            .chunks(chunk_size)
+            .chunks(batch_len)
             .map(|chunk| {
                 chunk
                     .iter()
@@ -840,7 +865,7 @@ async fn download_small_entries(
             .collect(),
     );
 
-    let worker_count = concurrency::num_threads_for_items(entries.len());
+    let worker_count = concurrency::num_threads_for_items(batch_count);
     let mut handles = vec![];
     for worker in 0..worker_count {
         let batches = Arc::clone(&batches);
@@ -943,8 +968,34 @@ mod tests {
     use std::future::ready;
     use std::path::PathBuf;
 
-    use super::join_download_workers;
+    use super::{files_per_batch, join_download_workers};
     use crate::tasks;
+
+    #[test]
+    fn test_files_per_batch_caps_bytes_and_file_count() {
+        const MIB: u64 = 1024 * 1024;
+        assert_eq!(
+            files_per_batch(1_000, 1_000 * 1024, 10 * MIB, 8),
+            63,
+            "1,000 files of 1 KiB split by count into 16 batches, two full rounds of 8 workers"
+        );
+        assert_eq!(
+            files_per_batch(150, 150 * 1024, 10 * MIB, 8),
+            75,
+            "a count over the cap splits into even batches, one round when workers are free"
+        );
+        assert_eq!(
+            files_per_batch(40, 40 * MIB, 10 * MIB, 8),
+            10,
+            "40 files of 1 MiB split by bytes into four batches"
+        );
+        assert_eq!(
+            files_per_batch(3, 30, 10 * MIB, 8),
+            3,
+            "a few small files stay one batch"
+        );
+        assert_eq!(files_per_batch(0, 0, 10 * MIB, 8), 1, "never zero");
+    }
 
     #[tokio::test]
     async fn test_join_download_workers_lists_every_workers_missing_files() {

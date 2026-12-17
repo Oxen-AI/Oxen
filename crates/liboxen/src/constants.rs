@@ -190,7 +190,7 @@ pub const EVAL_DURATION_COL: &str = "_oxen_eval_duration";
 
 // Data transfer
 /// Threshold and segment size for the streamed-transfer path. Files at-or-below this size
-/// are grouped, zipped, and transferred as one batch; files above it are split into
+/// are grouped into batches, each transferred in one request; files above it are split into
 /// fixed-size segments of this many bytes and transferred in parallel. The same value
 /// also sizes each parallel-transfer segment, so it serves a dual role (threshold + unit).
 ///
