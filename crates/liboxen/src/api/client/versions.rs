@@ -406,8 +406,9 @@ impl<'a> DirectoryWriter<'a> {
     fn start(dst: &'a Path) -> Self {
         let (files, mut received) =
             mpsc::channel::<(AtomicFile, Bytes)>(DIRECTORY_WRITES_IN_FLIGHT);
+        let root = dst.to_path_buf();
         let writer = tasks::spawn_blocking(move || {
-            let batch = AtomicFileBatch::default();
+            let batch = AtomicFileBatch::new(&root);
             while let Some((file, contents)) = received.blocking_recv() {
                 batch.write(file, &contents)?;
             }

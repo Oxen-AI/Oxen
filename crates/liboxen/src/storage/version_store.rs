@@ -317,7 +317,8 @@ pub trait VersionStore: Debug + Send + Sync + 'static {
     /// Store the file at each path in `files` as the version file for the hash it is keyed by,
     /// which its bytes must hash to. Returns each hash whose file could not be read or did not
     /// match, with its error, and an `Err` only when the version files read cannot be published. On
-    /// macOS and Linux the local store makes every version file durable before returning.
+    /// macOS and Linux the local store makes each version file it stores durable before returning,
+    /// and the path to each one it already had.
     ///
     /// The default implementation stores each file with `store_version_from_reader` in parallel.
     async fn store_versions_from_paths(

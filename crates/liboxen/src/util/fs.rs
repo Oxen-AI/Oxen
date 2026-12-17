@@ -4,6 +4,8 @@
 
 mod atomic_file;
 pub use atomic_file::AtomicFile;
+#[cfg(target_os = "linux")]
+pub(crate) use atomic_file::sync_path;
 pub(crate) use atomic_file::{AtomicFileBatch, AtomicPartsFile, sync_filesystem};
 
 use futures::StreamExt;
