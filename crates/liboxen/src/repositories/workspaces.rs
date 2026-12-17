@@ -463,10 +463,12 @@ impl std::ops::Deref for TemporaryWorkspace {
 
 impl Drop for TemporaryWorkspace {
     fn drop(&mut self) {
-        // A drop can run on an async worker, which must not wait for the lock. An edit that still
-        // holds it, such as a commit whose caller stopped waiting, leaves the delete to a thread
-        // that waits for the edit to finish.
-        if let Some(guard) = repo_locks::try_lock_workspace(&self.workspace) {
+        // A drop can run on an async worker, which must not wait for the lock or the staged db.
+        // An edit that still holds the lock, such as a commit whose caller stopped waiting, or a
+        // caller that still has the staged db open, leaves the delete to a thread that waits.
+        if let Some(guard) = repo_locks::try_lock_workspace(&self.workspace)
+            && close_staged_db(&self.workspace.workspace_repo.path, Duration::ZERO).is_ok()
+        {
             if let Err(e) = delete_locked(&self.workspace, &guard) {
                 log::error!("Failed to delete temporary workspace: {e}");
             }
@@ -1419,6 +1421,22 @@ mod tests {
             assert!(
                 Instant::now() < deadline,
                 "the workspace should be deleted once its lock is released"
+            );
+            tokio::time::sleep(StdDuration::from_millis(2)).await;
+        }
+
+        // One dropped while a caller has its staged db open is likewise deleted once that caller
+        // lets go, rather than refused after the drop waits out the close.
+        let temp_workspace = create_temporary(repo, &commit).await?;
+        let temp_dir = temp_workspace.dir();
+        let reader = get_staged_db_manager(&temp_workspace.workspace_repo)?;
+        drop(temp_workspace);
+        drop(reader);
+        let deadline = Instant::now() + StdDuration::from_secs(10);
+        while temp_dir.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the workspace should be deleted once its staged db is let go"
             );
             tokio::time::sleep(StdDuration::from_millis(2)).await;
         }
