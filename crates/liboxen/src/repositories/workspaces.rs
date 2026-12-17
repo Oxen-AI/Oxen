@@ -34,6 +34,7 @@ pub use upload::upload;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
 use uuid::Uuid;
 
@@ -600,10 +601,23 @@ pub async fn delete(workspace: &Workspace) -> Result<(), OxenError> {
     .await?
 }
 
+/// How long a workspace delete waits for other callers to drop the staged db. A deadline rather
+/// than a count of polls, so the wait does not stretch with how long each sleep runs.
+const STAGED_DB_CLOSE_WAIT: Duration = Duration::from_millis(200);
+
 /// [`delete`] for a caller that holds `workspace`'s lock.
 pub(crate) fn delete_locked(
     workspace: &Workspace,
+    guard: &WorkspaceGuard,
+) -> Result<(), OxenError> {
+    delete_locked_with_close_wait(workspace, guard, STAGED_DB_CLOSE_WAIT)
+}
+
+/// [`delete_locked`], waiting up to `close_wait` for the staged db to close.
+fn delete_locked_with_close_wait(
+    workspace: &Workspace,
     _guard: &WorkspaceGuard,
+    close_wait: Duration,
 ) -> Result<(), OxenError> {
     let workspace_id = workspace.id.to_string();
     let workspace_dir = workspace.dir();
@@ -615,7 +629,7 @@ pub(crate) fn delete_locked(
 
     // Close the staged db before anything else is mutated: a refusal here leaves the whole
     // workspace intact for the caller to retry.
-    close_staged_db(&workspace.workspace_repo.path)?;
+    close_staged_db(&workspace.workspace_repo.path, close_wait)?;
 
     // Remove from name index before deleting the workspace directory
     if let Some(ref name) = workspace.name
@@ -896,6 +910,7 @@ mod tests {
     use super::*;
     use crate::api;
     use crate::constants::DEFAULT_BRANCH_NAME;
+    use crate::core::db;
     use crate::model::{NewCommitBody, RemoteRepository};
     use crate::repositories;
     use crate::repositories::branches;
@@ -1488,7 +1503,7 @@ mod tests {
         drop(pinned);
 
         // With the staged db closed, the unstage leaves the check to the locked pass, which waits.
-        close_staged_db(&locked_workspace.workspace_repo.path)?;
+        close_staged_db(&locked_workspace.workspace_repo.path, STAGED_DB_CLOSE_WAIT)?;
         let lock = repo_locks::lock_workspace(&locked_workspace).await?;
         let waiting_unstage = {
             let (workspace, path) = (locked_workspace.clone(), path.clone());
@@ -1624,7 +1639,14 @@ mod tests {
 
         let reader = get_staged_db_manager(&workspace.workspace_repo)?;
 
-        assert!(repositories::workspaces::delete(&workspace).await.is_err());
+        // One poll interval rather than none, so the refusal still runs the close's sleep without
+        // waiting out the default budget.
+        {
+            let guard = repo_locks::take_workspace_lock(&workspace).await;
+            let refused =
+                delete_locked_with_close_wait(&workspace, &guard, db::OPEN_RETRY_INTERVAL);
+            assert!(refused.is_err(), "a staged db in use refuses the delete");
+        }
         assert!(workspace.dir().exists());
         assert!(
             repositories::workspaces::get_by_name(repo, "named-held-delete")?.is_some(),
