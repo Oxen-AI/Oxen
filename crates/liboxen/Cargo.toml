@@ -85,7 +85,6 @@ ignore = { workspace = true }
 image = { workspace = true }
 indicatif = { workspace = true }
 infer = { workspace = true }
-itertools = { workspace = true }
 jwalk = { workspace = true }
 lazy_static = { workspace = true }
 libduckdb-sys = { workspace = true, optional = true }
@@ -160,6 +159,7 @@ rustix = { workspace = true }
 criterion = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
+itertools = { workspace = true }
 mockito = { workspace = true }
 s3s = { workspace = true }
 s3s-fs = { workspace = true }
