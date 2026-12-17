@@ -603,8 +603,7 @@ pub async fn delete(workspace: &Workspace) -> Result<(), OxenError> {
     .await?
 }
 
-/// How long a workspace delete waits for other callers to drop the staged db. A deadline rather
-/// than a count of polls, so the wait does not stretch with how long each sleep runs.
+/// How long, in wall-clock time, a workspace delete waits for other callers to drop the staged db.
 const STAGED_DB_CLOSE_WAIT: Duration = Duration::from_millis(200);
 
 /// [`delete`] for a caller that holds `workspace`'s lock.
@@ -1426,7 +1425,7 @@ mod tests {
         }
 
         // One dropped while a caller has its staged db open is likewise deleted once that caller
-        // lets go, rather than refused after the drop waits out the close.
+        // lets go.
         let temp_workspace = create_temporary(repo, &commit).await?;
         let temp_dir = temp_workspace.dir();
         let reader = get_staged_db_manager(&temp_workspace.workspace_repo)?;
