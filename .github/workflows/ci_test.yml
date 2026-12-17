@@ -177,14 +177,19 @@ jobs:
           - os: ubuntu-latest
             platform: linux
             shell: bash -leo pipefail {0}
+            workspace-build-args: --workspace --exclude oxen-py
           - os: macos-latest
             platform: macos
             # Non-login shell on macOS; see rust-test job for the rustup-init
             # dispatch bug this avoids.
             shell: bash -eo pipefail {0}
+            workspace-build-args: --workspace --exclude oxen-py
           - os: windows-x64-8cpu-32ram-300ssd
             platform: windows
             shell: powershell
+            # oxen-server is unsupported on Windows: build only the client crates
+            # (the oxen CLI backs the CLI tests). Server tests skip via each conftest.
+            workspace-build-args: --workspace --exclude oxen-server --exclude oxen-py
       fail-fast: false
 
     steps:
@@ -254,15 +259,9 @@ jobs:
           mkdir .\data\test\runs
 
       # maturin builds oxen-py below, so this build skips it.
-      - name: Build oxen rust project (Linux/macOS)
-        if: steps.changes.outputs.code == 'true' && matrix.platform != 'windows'
-        run: cargo build --workspace --exclude oxen-py
-
-      # oxen-server is unsupported on Windows: build only the client crates
-      # (the oxen CLI backs the CLI tests). Server tests skip via each conftest.
-      - name: Build oxen rust project (Windows)
-        if: steps.changes.outputs.code == 'true' && matrix.platform == 'windows'
-        run: cargo build --workspace --exclude oxen-server --exclude oxen-py
+      - name: Build oxen rust project
+        if: steps.changes.outputs.code == 'true'
+        run: cargo build ${{ matrix.workspace-build-args }}
 
       - name: Start oxen-server (Linux/macOS)
         if: steps.changes.outputs.code == 'true' && matrix.platform != 'windows'
@@ -350,6 +349,11 @@ jobs:
           cd ${{ github.workspace }}\oxen-python
           .venv\Scripts\Activate.ps1
           pytest -s tests --ignore=tests/test_data_frame.py --ignore=tests/test_embeddings.py --ignore=tests/test_fsspec_backend.py
+
+      # Last, and run even when a test fails, so neither result hides the other.
+      - name: Check that maturin reuses the workspace build
+        if: ${{ !cancelled() && steps.changes.outputs.code == 'true' }}
+        run: uv run --no-project bin/check-oxen-py-features.py ${{ matrix.workspace-build-args }}
 
       - name: Record the pass
         if: steps.changes.outputs.code == 'true'

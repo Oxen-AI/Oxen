@@ -5653,6 +5653,7 @@ version = "0.71.0"
 dependencies = [
  "chrono",
  "console",
+ "hyper-util",
  "liboxen",
  "log",
  "mime_guess",

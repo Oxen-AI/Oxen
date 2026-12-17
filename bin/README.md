@@ -85,6 +85,18 @@ Installs every development prerequisite for building Oxen from source (system pa
 
 
 
+## CI Checks
+
+### `check-oxen-py-features`
+
+Fails when maturin's build of `oxen-py` would compile a crate the workspace build already compiled, because the two ask for it with different features. CI runs it at the end of the jobs that do both builds.
+
+- Takes the workspace build's `cargo build` arguments: `bin/check-oxen-py-features.py --workspace --exclude oxen-py`.
+- `--maturin-features` adds to the features `oxen-python/pyproject.toml` gives maturin.
+- Lists the features `oxen-py` lacks or adds for each crate at the root of the difference, and compiles nothing.
+
+
+
 ## Recommended Workflows
 
 ### Testing Large-Scale Upload to `oxen-server`
