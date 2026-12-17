@@ -465,15 +465,20 @@ impl Drop for TemporaryWorkspace {
     fn drop(&mut self) {
         // A drop can run on an async worker, which must not wait for the lock or the staged db.
         // An edit that still holds the lock, such as a commit whose caller stopped waiting, or a
-        // caller that still has the staged db open, leaves the delete to a thread that waits.
-        if let Some(guard) = repo_locks::try_lock_workspace(&self.workspace)
-            && delete_locked_with_close_wait(&self.workspace, &guard, Duration::ZERO).is_ok()
+        // caller that still has the staged db open, leaves the delete to a thread that waits. A
+        // lock the drop took goes to that thread, so no edit starts on the workspace before the
+        // delete.
+        let guard = repo_locks::try_lock_workspace(&self.workspace);
+        if let Some(guard) = &guard
+            && delete_locked_with_close_wait(&self.workspace, guard, Duration::ZERO).is_ok()
         {
             return;
         }
         let workspace = self.workspace.clone();
         std::thread::spawn(move || {
-            let guard = futures::executor::block_on(repo_locks::take_workspace_lock(&workspace));
+            let guard = guard.unwrap_or_else(|| {
+                futures::executor::block_on(repo_locks::take_workspace_lock(&workspace))
+            });
             if let Err(e) = delete_locked(&workspace, &guard) {
                 log::error!("Failed to delete temporary workspace: {e}");
             }
@@ -1425,8 +1430,13 @@ mod tests {
         // lets go.
         let temp_workspace = create_temporary(repo, &commit).await?;
         let temp_dir = temp_workspace.dir();
+        let workspace = temp_workspace.workspace().clone();
         let reader = get_staged_db_manager(&temp_workspace.workspace_repo)?;
         drop(temp_workspace);
+        assert!(
+            repo_locks::try_lock_workspace(&workspace).is_none(),
+            "the drop should keep the workspace locked until its delete"
+        );
         drop(reader);
         let deadline = Instant::now() + StdDuration::from_secs(10);
         while temp_dir.exists() {
