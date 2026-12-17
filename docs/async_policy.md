@@ -152,7 +152,7 @@ let uploader = async {
 let (hash, _) = tokio::try_join!(reader, uploader)?;
 ```
 
-`tokio::sync::mpsc::Sender::blocking_send` and `Receiver::blocking_recv` exist for exactly this case — calling them from inside `spawn_blocking` is correct and does not deadlock the runtime. The bound is what produces backpressure on the producer: when the channel is full, `blocking_send` blocks until the consumer drains. (The consumer waiting when the channel is empty happens with any channel, bounded or not — that part isn't a consequence of the bound.)
+`tokio::sync::mpsc::Sender::blocking_send` and `Receiver::blocking_recv` exist for exactly this case. Calling them from inside `spawn_blocking` is correct and does not deadlock the runtime, as long as the async side never needs the blocking pool itself. A `tokio::fs::File` reader does, so a blocking writer waiting on one needs two of the pool's threads at once and stalls when only one is free: publish a local file with `AtomicFile::copy_from` inside one `spawn_blocking` instead, or store one with `VersionStore::store_version_from_path`. The bound is what produces backpressure on the producer: when the channel is full, `blocking_send` blocks until the consumer drains. (The consumer waiting when the channel is empty happens with any channel, bounded or not, so that part isn't a consequence of the bound.)
 
 `S3VersionStore::store_version_from_reader` in `crates/liboxen/src/storage/s3.rs` is the canonical example of the multipart-upload variant of this pattern (bounded concurrency via `FuturesUnordered`, one upload task per part).
 
