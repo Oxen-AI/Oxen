@@ -1,5 +1,6 @@
 use actix_multipart::MultipartError;
 use actix_web::http::StatusCode;
+use actix_web::http::header::CACHE_CONTROL;
 use actix_web::{HttpResponse, error};
 use derive_more::{Display, Error};
 use liboxen::constants;
@@ -9,7 +10,8 @@ use liboxen::error::{OxenError, PathBufError, StringError};
 use liboxen::model::{Branch, Workspace};
 use liboxen::view::http::{
     ERROR_VERSION_BLOB_MISSING, MSG_BAD_REQUEST, MSG_CONFLICT, MSG_INTERNAL_SERVER_ERROR,
-    MSG_RESOURCE_ALREADY_EXISTS, MSG_RESOURCE_NOT_FOUND, MSG_UPDATE_REQUIRED, STATUS_ERROR,
+    MSG_RESOURCE_ALREADY_EXISTS, MSG_RESOURCE_GONE, MSG_RESOURCE_NOT_FOUND, MSG_UPDATE_REQUIRED,
+    STATUS_ERROR,
 };
 use liboxen::view::{SQLParseError, StatusMessage, StatusMessageDescription};
 
@@ -740,9 +742,9 @@ impl error::ResponseError for OxenHttpError {
                         HttpResponse::BadRequest().json(error_json)
                     }
                     OxenError::VersionStoreBlobMissing { hash } => {
-                        // Not a 404: the commit still lists this file, so the resource exists and
-                        // the server cannot produce its bytes. Reported separately from generic
-                        // IO so it is visible as data loss rather than lost among read failures.
+                        // Not a 404: the commit still lists this file. Not a 5xx either: clients
+                        // retry those, and asking again never brings the bytes back. It is still
+                        // the server losing data, so it is logged as an error.
                         tracing::error!(
                             oxen.file_hash = %hash,
                             "Version store is missing data for a hash the tree references"
@@ -755,9 +757,12 @@ impl error::ResponseError for OxenHttpError {
                                 "hash": hash,
                             },
                             "status": STATUS_ERROR,
-                            "status_message": MSG_INTERNAL_SERVER_ERROR,
+                            "status_message": MSG_RESOURCE_GONE,
                         });
-                        HttpResponse::InternalServerError().json(error_json)
+                        // Pushing the file again repairs it, so no cache may keep this answer
+                        HttpResponse::Gone()
+                            .insert_header((CACHE_CONTROL, "no-store"))
+                            .json(error_json)
                     }
                     OxenError::WorkspaceNotFound(workspace) => {
                         log::warn!("Workspace not found: {workspace}");
