@@ -11,7 +11,16 @@ publish = false
 
 [package.metadata.cargo-machete]
 # Listed only for the features they turn on: see the comment on `chrono` below.
-ignored = ["chrono", "console", "hyper-util", "mime_guess", "regex", "reqwest", "url"]
+ignored = [
+    "chrono",
+    "console",
+    "hyper-util",
+    "mime_guess",
+    "regex",
+    "reqwest",
+    "tokio-util",
+    "url",
+]
 
 [lib]
 name = "oxen_py" # The native extension module. Users still `import oxen` via the Python package wrapper.
@@ -60,6 +69,7 @@ uuid = { workspace = true }
 mime_guess = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 time = { workspace = true, features = ["macros"] }
+tokio-util = { workspace = true, features = ["time"] }
 tracing = { workspace = true, features = ["log"] }
 url = { workspace = true, features = ["serde"] }
 
