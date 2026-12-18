@@ -807,7 +807,7 @@ pub enum OxenError {
         last_error: String,
     },
 
-    /// A bulk download's server has no version file for each of `files`, as `(hash, path)` pairs.
+    /// A download's server has no version file for each of `files`, as `(hash, path)` pairs.
     #[error(
         "The server has no version file for {} of the files asked for:{}",
         files.len(),

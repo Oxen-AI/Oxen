@@ -145,6 +145,7 @@ impl<'t> FieldReader<'t> for MultipartTempFileNew {
         ),
         (status = 400, description = "Width or height out of range"),
         (status = 404, description = "File not found, or staged for removal in the workspace"),
+        (status = 410, description = "The server has lost the file's contents"),
         (status = 415, description = "The file's image format is not supported for resizing")
     )
 )]
@@ -1472,10 +1473,10 @@ mod tests {
         );
 
         // A blob the tree still references is server-side data loss, not an absent resource, so
-        // GET and HEAD both answer 5xx and report the hash instead of a bare NotFound. This drops
-        // the blob, so it runs last.
+        // GET and HEAD both answer 410 and report the hash instead of a bare NotFound, with nothing
+        // left in a cache to outlive a repair. This drops the blob, so it runs last.
         repo.version_store().delete_version(&hash).await?;
-        // A copy the client revalidates gets the same 5xx, never a 304 that hides the loss.
+        // A copy the client revalidates gets the same 410, never a 304 that hides the loss.
         let uri = file_uri("data/hello.txt");
         let revalidate = [(header::IF_NONE_MATCH, "*")];
         for (method, sent) in [
@@ -1483,11 +1484,13 @@ mod tests {
             (Method::HEAD, &[][..]),
             (Method::GET, &revalidate[..]),
         ] {
-            let (status, _, body) = call_file_route(&sync_dir, method.clone(), &uri, sent).await;
+            let (status, headers, body) =
+                call_file_route(&sync_dir, method.clone(), &uri, sent).await;
+            assert_eq!(status, StatusCode::GONE, "{method} after blob loss");
             assert_eq!(
-                status,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "{method} after blob loss"
+                headers.get(header::CACHE_CONTROL).map(|v| v.as_bytes()),
+                Some(&b"no-store"[..]),
+                "{method}"
             );
             let body: serde_json::Value =
                 serde_json::from_slice(&body).expect("an error response should carry a JSON body");
@@ -1503,11 +1506,7 @@ mod tests {
         repo.version_store().delete_version(&pixel).await?;
         let uri = file_uri("data/pixel.png?width=2");
         let (status, _, body) = call_file_route(&sync_dir, Method::HEAD, &uri, &[]).await;
-        assert_eq!(
-            status,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "HEAD after source loss"
-        );
+        assert_eq!(status, StatusCode::GONE, "HEAD after source loss");
         let body: serde_json::Value =
             serde_json::from_slice(&body).expect("an error response should carry a JSON body");
         assert_eq!(body["error"]["hash"], pixel);

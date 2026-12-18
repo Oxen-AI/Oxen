@@ -1,5 +1,6 @@
 use actix_multipart::MultipartError;
 use actix_web::http::StatusCode;
+use actix_web::http::header::CACHE_CONTROL;
 use actix_web::{HttpResponse, error};
 use derive_more::{Display, Error};
 use liboxen::constants;
@@ -8,8 +9,9 @@ use liboxen::core::db::merkle_node::merkle_node_db::MerkleDbError;
 use liboxen::error::{OxenError, PathBufError, StringError};
 use liboxen::model::{Branch, Workspace};
 use liboxen::view::http::{
-    MSG_BAD_REQUEST, MSG_CONFLICT, MSG_INTERNAL_SERVER_ERROR, MSG_RESOURCE_ALREADY_EXISTS,
-    MSG_RESOURCE_NOT_FOUND, MSG_UPDATE_REQUIRED, STATUS_ERROR,
+    ERROR_VERSION_BLOB_MISSING, MSG_BAD_REQUEST, MSG_CONFLICT, MSG_INTERNAL_SERVER_ERROR,
+    MSG_RESOURCE_ALREADY_EXISTS, MSG_RESOURCE_GONE, MSG_RESOURCE_NOT_FOUND, MSG_UPDATE_REQUIRED,
+    STATUS_ERROR,
 };
 use liboxen::view::{SQLParseError, StatusMessage, StatusMessageDescription};
 
@@ -116,7 +118,8 @@ impl error::ResponseError for OxenHttpError {
     /// request the client got wrong, `debug!` only when there is no identifying detail worth
     /// recording. `error!` is what reaches Sentry as an issue and `debug!` is filtered out in
     /// production, so a 4xx arm at `error!` turns ordinary client traffic into alerts, and a
-    /// named-resource miss at `debug!` leaves nothing to debug from.
+    /// named-resource miss at `debug!` leaves nothing to debug from. A server-side defect a retry
+    /// cannot get past, such as a lost version file, is a 4xx and still logged at `error!`.
     fn error_response(&self) -> HttpResponse {
         log::debug!("OxenHttpError: {self:?}");
         match self {
@@ -744,24 +747,28 @@ impl error::ResponseError for OxenHttpError {
                         HttpResponse::BadRequest().json(error_json)
                     }
                     OxenError::VersionStoreBlobMissing { hash } => {
-                        // Not a 404: the commit still lists this file, so the resource exists and
-                        // the server cannot produce its bytes. Reported separately from generic
-                        // IO so it is visible as data loss rather than lost among read failures.
+                        // Not a 404: the commit still lists this file. Not a 5xx either: clients
+                        // retry those, and asking again never brings the bytes back. It is still
+                        // the server losing data, so it is logged as an error.
                         tracing::error!(
                             oxen.file_hash = %hash,
                             "Version store is missing data for a hash the tree references"
                         );
                         let error_json = json!({
                             "error": {
-                                "type": "version_blob_missing",
+                                "type": ERROR_VERSION_BLOB_MISSING,
                                 "title": "Version data missing",
                                 "detail": format!("No stored data for hash {hash}"),
                                 "hash": hash,
                             },
                             "status": STATUS_ERROR,
-                            "status_message": MSG_INTERNAL_SERVER_ERROR,
+                            "status_message": MSG_RESOURCE_GONE,
                         });
-                        HttpResponse::InternalServerError().json(error_json)
+                        // `oxen push --missing-files` can bring the file back, so no cache may keep
+                        // this answer
+                        HttpResponse::Gone()
+                            .insert_header((CACHE_CONTROL, "no-store"))
+                            .json(error_json)
                     }
                     OxenError::WorkspaceNotFound(workspace) => {
                         log::warn!("Workspace not found: {workspace}");

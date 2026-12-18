@@ -81,6 +81,7 @@ pub struct FileUpload {
             )
         ),
         (status = 404, description = "Workspace or file not found, or the file is staged for removal"),
+        (status = 410, description = "The server has lost the file's contents"),
         (status = 400, description = "Invalid parameters"),
         (status = 415, description = "The file's image format is not supported for resizing")
     )
