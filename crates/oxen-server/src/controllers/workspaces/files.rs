@@ -567,7 +567,7 @@ mod tests {
     use crate::services;
     use crate::test;
     use actix_web::http::{Method, StatusCode, header};
-    use actix_web::test::{TestRequest, call_service, read_body};
+    use actix_web::test::{TestRequest, call_service, read_body, read_body_json};
     use actix_web::{App, web};
     use liboxen::constants::stream_segment_size;
     use liboxen::core::staged::get_staged_db_manager;
@@ -585,6 +585,7 @@ mod tests {
     };
     use liboxen::view::workspaces::RenameRequest;
     use liboxen::view::{FilePathsResponse, FilesNotStagedResponse, StatusMessageDescription};
+    use serde_json::json;
     use std::path::{Path, PathBuf};
 
     use crate::test::gzip;
@@ -612,6 +613,7 @@ mod tests {
             r#"[{"id":1},{"id":2}]"#,
         )?;
         write_to_path(repo.path.join("frames/rows.csv"), rows)?;
+        write_to_path(repo.path.join("notes/note.txt"), "a note")?;
         // JPEG data under a PNG name, which is resized to a PNG.
         image::RgbImage::new(1, 1)
             .save_with_format(repo.path.join("jpeg-named.png"), image::ImageFormat::Jpeg)?;
@@ -1396,7 +1398,7 @@ mod tests {
                 .to_request();
             let resp = call_service(&app, req).await;
             assert_eq!(resp.status(), status, "moving {path} to {new_path}");
-            let body: serde_json::Value = actix_web::test::read_body_json(resp).await;
+            let body: serde_json::Value = read_body_json(resp).await;
             assert_eq!(
                 body["error"]["type"], error_type,
                 "moving {path} to {new_path} is refused as such: {body}"
@@ -1427,6 +1429,147 @@ mod tests {
                 Some(expected.clone()),
                 "{path} should be staged as {expected:?}"
             );
+        }
+
+        // The listing below also covers a file uploaded over HTTP, which the workspace's directory
+        // has no copy of, a data frame edited through its index, and a removed directory.
+        let uploaded = "uploaded through the files route";
+        let (body, headers) = create_form_data_payload_and_headers(
+            "file[]",
+            Some("new.txt".to_string()),
+            Some(mime::TEXT_PLAIN),
+            Bytes::from(uploaded),
+        );
+        let req = TestRequest::post().uri(&format!(
+            "/oxen/{namespace}/{repo_name}/workspaces/{workspace_id}/files/uploads"
+        ));
+        let req = headers
+            .into_iter()
+            .fold(req, |req, hdr| req.insert_header(hdr))
+            .set_payload(body)
+            .to_request();
+        let resp = call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "uploading uploads/new.txt");
+        let table = Path::new("tables/rows.csv");
+        workspaces::data_frames::index(&repo, &workspace, table).await?;
+        workspaces::data_frames::rows::add(
+            &workspace,
+            table,
+            json!({"id": 3, "label": "a label longer than the file it is added to"}),
+        )
+        .await?;
+        let req = TestRequest::delete()
+            .uri(&format!(
+                "/oxen/{namespace}/{repo_name}/workspaces/{workspace_id}/files"
+            ))
+            .set_json(vec![PathBuf::from("notes")])
+            .to_request();
+        let resp = call_service(&routed, req).await;
+        assert_eq!(resp.status(), StatusCode::OK, "removing notes");
+
+        // With `paths_only`, the changes routes answer the same paths, page fields, and totals as
+        // without it, and nothing else about the files.
+        let changes_uri =
+            format!("/oxen/{namespace}/{repo_name}/workspaces/{workspace_id}/changes");
+        for (uri, removed) in [
+            (changes_uri.clone(), 5),
+            (format!("{changes_uri}/frames"), 2),
+        ] {
+            let mut answers = Vec::new();
+            for query in ["", "&paths_only=false", "&paths_only=true"] {
+                let req = TestRequest::get()
+                    .uri(&format!("{uri}?page=1&page_size=100000{query}"))
+                    .to_request();
+                let resp = call_service(&routed, req).await;
+                assert_eq!(resp.status(), StatusCode::OK, "{uri} {query}");
+                let answer: serde_json::Value = read_body_json(resp).await;
+                answers.push(answer);
+            }
+            let [full, paths_only_false, by_path] = &answers[..] else {
+                panic!("one answer per query");
+            };
+            assert_eq!(full, paths_only_false, "entries are the default");
+            assert_eq!(full["staged"]["removed_files"]["total_entries"], removed);
+
+            // An entry carries the size and type its staged node records. For a moved file, the
+            // removal of its source, and each file of a removed directory, those are the committed
+            // file's, though none of these paths has a copy in the workspace. A data frame edited
+            // through its index keeps the committed file's until a commit exports the edits.
+            // The source is the committed file whose node the entry's is, and the upload has none.
+            for (key, path, source) in [
+                ("added_files", "renamed/b.csv", Some("exports.csv/b.csv")),
+                (
+                    "removed_files",
+                    "exports.csv/b.csv",
+                    Some("exports.csv/b.csv"),
+                ),
+                ("added_files", "frames/moved.csv", Some("frames/rows.csv")),
+                ("removed_files", "frames/rows.csv", Some("frames/rows.csv")),
+                ("modified_files", "tables/rows.csv", Some("tables/rows.csv")),
+                ("removed_files", "notes/note.txt", Some("notes/note.txt")),
+                ("added_files", "uploads/new.txt", None),
+            ] {
+                // A directory's listing holds only the files under it.
+                if uri != changes_uri && !path.starts_with("frames/") {
+                    continue;
+                }
+                let entry = full["staged"][key]["entries"]
+                    .as_array()
+                    .expect("a list has entries")
+                    .iter()
+                    .find(|entry| entry["filename"] == path)
+                    .unwrap_or_else(|| panic!("{uri} lists {path} in {key}"));
+                let expected = match source {
+                    Some(source) => {
+                        let file = repositories::tree::get_file_by_path(&repo, &commit, source)?
+                            .expect("the commit has the file");
+                        (
+                            json!(file.num_bytes()),
+                            json!(file.data_type()),
+                            json!(file.mime_type()),
+                        )
+                    }
+                    None => (json!(uploaded.len()), json!("text"), json!("text/plain")),
+                };
+                assert_eq!(
+                    (
+                        entry["size"].clone(),
+                        entry["data_type"].clone(),
+                        entry["mime_type"].clone()
+                    ),
+                    expected,
+                    "{path} is listed with the size and type its staged node records"
+                );
+                assert_eq!(
+                    entry["extension"],
+                    json!(Path::new(path).extension().and_then(|ext| ext.to_str())),
+                    "{path} is listed with its own extension"
+                );
+            }
+
+            let list = |key: &str| {
+                let list = &full["staged"][key];
+                let entries: Vec<_> = list["entries"]
+                    .as_array()
+                    .expect("a list has entries")
+                    .iter()
+                    .map(|entry| json!({"filename": entry["filename"]}))
+                    .collect();
+                json!({
+                    "entries": entries,
+                    "page_number": list["page_number"],
+                    "page_size": list["page_size"],
+                    "total_pages": list["total_pages"],
+                    "total_entries": list["total_entries"],
+                })
+            };
+            let mut expected = full.clone();
+            expected["staged"] = json!({
+                "added_files": list("added_files"),
+                "modified_files": list("modified_files"),
+                "removed_files": list("removed_files"),
+            });
+            assert_eq!(by_path, &expected, "{uri}");
         }
 
         drop((app, workspace));

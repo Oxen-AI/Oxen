@@ -8,7 +8,7 @@ use crate::model::merkle_tree::node::StagedMerkleTreeNode;
 use crate::model::metadata::generic_metadata::GenericMetadata;
 use crate::model::staged_data::StagedDataOpts;
 use crate::model::{
-    Commit, LocalRepository, MerkleHash, StagedData, StagedDirStats, StagedEntry,
+    Commit, LocalRepository, MerkleHash, StagedContent, StagedData, StagedDirStats, StagedEntry,
     StagedEntryStatus, StagedSchema, SummarizedStagedDirStats,
 };
 use crate::storage::VersionStore;
@@ -103,7 +103,7 @@ pub async fn status_from_opts(
     }
     read_progress.finish_and_clear();
 
-    status_from_dir_entries(&mut staged_data, dir_entries)
+    status_from_dir_entries(staged_data, dir_entries)
 }
 
 // Get status with pre-existing staged data
@@ -168,7 +168,7 @@ pub async fn status_from_opts_and_staged_data(
 }
 
 pub fn status_from_dir_entries(
-    staged_data: &mut StagedData,
+    mut staged_data: StagedData,
     dir_entries: HashMap<PathBuf, Vec<StagedMerkleTreeNode>>,
 ) -> Result<StagedData, OxenError> {
     let mut summarized_dir_stats = SummarizedStagedDirStats {
@@ -222,12 +222,17 @@ pub fn status_from_dir_entries(
                     let staged_entry = StagedEntry {
                         hash: node.hash().to_string(),
                         status: entry.status.clone(),
+                        content: Some(StagedContent {
+                            num_bytes: node.num_bytes(),
+                            data_type: node.data_type().clone(),
+                            mime_type: node.mime_type().to_string(),
+                        }),
                     };
 
                     // Cannot be removed if it's staged
                     staged_data.removed_files.remove(&file_path);
                     staged_data.staged_files.insert(file_path, staged_entry);
-                    maybe_add_schemas(node, staged_data)?;
+                    maybe_add_schemas(node, &mut staged_data)?;
 
                     if entry.status == StagedEntryStatus::Removed {
                         removed_stats.num_files_staged += 1;
@@ -263,30 +268,24 @@ pub fn status_from_dir_entries(
     }
 
     staged_data.staged_dirs = summarized_dir_stats;
-    find_moved_files(staged_data)?;
+    find_moved_files(&mut staged_data)?;
 
-    Ok(staged_data.clone())
+    Ok(staged_data)
 }
 
 fn find_moved_files(staged_data: &mut StagedData) -> Result<(), OxenError> {
-    let files = staged_data.staged_files.clone();
-    let files_vec: Vec<(&PathBuf, &StagedEntry)> = files.iter().collect();
-
     // Find pairs of added-removed with same hash and add them to moved.
     // We won't mutate StagedEntries here, the "moved" property is read-only
-    let mut added_map: HashMap<String, Vec<&PathBuf>> = HashMap::new();
-    let mut removed_map: HashMap<String, Vec<&PathBuf>> = HashMap::new();
+    let mut added_map: HashMap<&str, Vec<&PathBuf>> = HashMap::new();
+    let mut removed_map: HashMap<&str, Vec<&PathBuf>> = HashMap::new();
 
-    for (path, entry) in files_vec.iter() {
+    for (path, entry) in &staged_data.staged_files {
         match entry.status {
             StagedEntryStatus::Added => {
-                added_map.entry(entry.hash.clone()).or_default().push(path);
+                added_map.entry(&entry.hash).or_default().push(path);
             }
             StagedEntryStatus::Removed => {
-                removed_map
-                    .entry(entry.hash.clone())
-                    .or_default()
-                    .push(path);
+                removed_map.entry(&entry.hash).or_default().push(path);
             }
             _ => continue,
         }

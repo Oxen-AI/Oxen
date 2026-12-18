@@ -1,6 +1,6 @@
 use crate::errors::OxenHttpError;
 use crate::helpers::get_repo_async;
-use crate::params::{PageNumQuery, app_data, path_param};
+use crate::params::{app_data, path_param};
 use crate::tasks;
 
 use liboxen::constants;
@@ -8,37 +8,63 @@ use liboxen::core::repo_locks;
 use liboxen::error::OxenError;
 use liboxen::model::Workspace;
 use liboxen::repositories;
-use liboxen::view::remote_staged_status::RemoteStagedStatus;
 use liboxen::view::{
-    FilePathsResponse, RemoteStagedStatusResponse, StatusMessage, StatusMessageDescription,
+    FilePathsResponse, RemoteStagedStatus, RemoteStagedStatusResponse, StagedPaths,
+    StagedPathsResponse, StatusMessage, StatusMessageDescription,
 };
 
 use actix_web::{HttpRequest, HttpResponse, web};
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
 
 use std::path::{Path, PathBuf};
+
+#[derive(Deserialize, Debug, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct StagedChangesQuery {
+    /// Page number for pagination (default 1)
+    page: Option<usize>,
+    /// Number of entries per page (default 100, must be at least 1)
+    page_size: Option<usize>,
+    /// `true` lists each file by its path alone, and `false` (the default) describes each file.
+    /// With `true`, each list keeps its page fields and totals, each entry holds only `filename`,
+    /// and `added_dirs` is left out.
+    #[serde(default)]
+    paths_only: bool,
+}
+
+/// A workspace's staged changes: an entry describing each file, or its path alone when the request
+/// sets `paths_only`.
+// A request makes one of these and serializes it at once, so the variants' sizes don't matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Serialize, ToSchema)]
+#[serde(untagged)]
+pub enum StagedChanges {
+    Entries(RemoteStagedStatusResponse),
+    Paths(StagedPathsResponse),
+}
 
 /// List staged changes in a workspace
 #[utoipa::path(
     get,
     path = "/api/repos/{namespace}/{repo_name}/workspaces/{workspace_id}/changes",
-    description = "List the staged changes (added, modified, and removed files) in a workspace. The added, modified, and removed lists are each paginated independently, with the same page and page_size applied to each list.",
+    description = "List the staged changes (added, modified, and removed files) in a workspace. The added, modified, and removed lists are each paginated independently, with the same page and page_size applied to each list. Each file is listed with the size and type the workspace staged for it, and a data frame edited through the workspace keeps the size and type it had before the edits until they are committed.",
     tag = "Workspace Files",
     params(
         ("namespace" = String, Path, description = "The namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "The name of the repository", example = "ImageNet-1k"),
         ("workspace_id" = String, Path, description = "The UUID of the workspace", example = "580c0587-c157-417b-9118-8686d63d2745"),
-        ("page" = Option<usize>, Query, description = "Page number for pagination (default 1)"),
-        ("page_size" = Option<usize>, Query, description = "Number of entries per page (default 100, must be at least 1)")
+        StagedChangesQuery
     ),
     responses(
-        (status = 200, description = "Staged changes in the workspace", body = RemoteStagedStatusResponse),
-        (status = 400, description = "Invalid page_size"),
+        (status = 200, description = "Staged changes in the workspace", body = StagedChanges),
+        (status = 400, description = "Invalid page, page_size, or paths_only"),
         (status = 404, description = "Workspace not found")
     )
 )]
 pub async fn list_root(
     req: HttpRequest,
-    query: web::Query<PageNumQuery>,
+    query: web::Query<StagedChangesQuery>,
 ) -> actix_web::Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
     let namespace = path_param(&req, "namespace")?.to_string();
@@ -61,32 +87,38 @@ pub async fn list_root(
         return Ok(HttpResponse::NotFound()
             .json(StatusMessageDescription::workspace_not_found(workspace_id)));
     };
-    staged_status_response(workspace, Path::new("."), page_num, page_size).await
+    staged_status_response(
+        workspace,
+        Path::new("."),
+        page_num,
+        page_size,
+        query.paths_only,
+    )
+    .await
 }
 
 /// List staged changes under a directory in a workspace
 #[utoipa::path(
     get,
     path = "/api/repos/{namespace}/{repo_name}/workspaces/{workspace_id}/changes/{path}",
-    description = "List the staged changes (added, modified, and removed files) under a directory in a workspace. The added, modified, and removed lists are each paginated independently, with the same page and page_size applied to each list.",
+    description = "List the staged changes (added, modified, and removed files) under a directory in a workspace. The added, modified, and removed lists are each paginated independently, with the same page and page_size applied to each list. Each file is listed with the size and type the workspace staged for it, and a data frame edited through the workspace keeps the size and type it had before the edits until they are committed.",
     tag = "Workspace Files",
     params(
         ("namespace" = String, Path, description = "The namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "The name of the repository", example = "ImageNet-1k"),
         ("workspace_id" = String, Path, description = "The UUID of the workspace", example = "580c0587-c157-417b-9118-8686d63d2745"),
         ("path" = String, Path, description = "The directory to list staged changes under", example = "images/train"),
-        ("page" = Option<usize>, Query, description = "Page number for pagination (default 1)"),
-        ("page_size" = Option<usize>, Query, description = "Number of entries per page (default 100, must be at least 1)")
+        StagedChangesQuery
     ),
     responses(
-        (status = 200, description = "Staged changes under the directory", body = RemoteStagedStatusResponse),
-        (status = 400, description = "Invalid page_size"),
+        (status = 200, description = "Staged changes under the directory", body = StagedChanges),
+        (status = 400, description = "Invalid page, page_size, or paths_only"),
         (status = 404, description = "Workspace not found")
     )
 )]
 pub async fn list(
     req: HttpRequest,
-    query: web::Query<PageNumQuery>,
+    query: web::Query<StagedChangesQuery>,
 ) -> actix_web::Result<HttpResponse, OxenHttpError> {
     let app_data = app_data(&req)?;
     let namespace = path_param(&req, "namespace")?.to_string();
@@ -110,7 +142,7 @@ pub async fn list(
         return Ok(HttpResponse::NotFound()
             .json(StatusMessageDescription::workspace_not_found(workspace_id)));
     };
-    staged_status_response(workspace, &path, page_num, page_size).await
+    staged_status_response(workspace, &path, page_num, page_size, query.paths_only).await
 }
 
 /// The page of `workspace`'s staged changes under `path`, as the changes endpoints answer it.
@@ -119,21 +151,27 @@ async fn staged_status_response(
     path: &Path,
     page_num: usize,
     page_size: usize,
+    paths_only: bool,
 ) -> actix_web::Result<HttpResponse, OxenHttpError> {
     let staged = repositories::workspaces::status::status_from_dir_async(&workspace, path).await?;
 
-    staged.print();
-
-    let staged = tasks::spawn_blocking(move || {
-        RemoteStagedStatus::from_staged(&workspace.workspace_repo, &staged, page_num, page_size)
+    let changes = tasks::spawn_blocking(move || {
+        let status = StatusMessage::resource_found();
+        if paths_only {
+            StagedChanges::Paths(StagedPathsResponse {
+                status,
+                staged: StagedPaths::from_staged(&staged, page_num, page_size),
+            })
+        } else {
+            StagedChanges::Entries(RemoteStagedStatusResponse {
+                status,
+                staged: RemoteStagedStatus::from_staged(&staged, page_num, page_size),
+            })
+        }
     })
     .await
     .map_err(OxenError::from)?;
-    let response = RemoteStagedStatusResponse {
-        status: StatusMessage::resource_found(),
-        staged,
-    };
-    Ok(HttpResponse::Ok().json(response))
+    Ok(HttpResponse::Ok().json(changes))
 }
 
 /// Unstage a file from the workspace

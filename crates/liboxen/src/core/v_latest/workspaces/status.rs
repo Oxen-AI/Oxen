@@ -35,8 +35,7 @@ pub fn status(workspace: &Workspace, directory: impl AsRef<Path>) -> Result<Stag
             &read_progress,
         )
         .and_then(|(dir_entries, _)| {
-            let mut staged_data = StagedData::empty();
-            core::v_latest::status::status_from_dir_entries(&mut staged_data, dir_entries)
+            core::v_latest::status::status_from_dir_entries(StagedData::empty(), dir_entries)
         });
 
     match read_result {
