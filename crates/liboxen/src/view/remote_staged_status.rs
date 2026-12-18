@@ -1,16 +1,17 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use crate::{
     model::{
-        LocalRepository, MetadataEntry, StagedData, StagedEntryStatus, SummarizedStagedDirStats,
+        EntryDataType, MetadataEntry, StagedData, StagedEntry, StagedEntryStatus,
+        SummarizedStagedDirStats,
     },
     util,
 };
 
-use super::{PaginatedDirEntries, StatusMessage, entries::EMetadataEntry};
+use super::{PaginatedDirEntries, Pagination, StatusMessage, entries::EMetadataEntry};
 
 // TODO: Removed dirs
 #[derive(Deserialize, Serialize, Debug, ToSchema)]
@@ -28,24 +29,75 @@ pub struct RemoteStagedStatusResponse {
     pub staged: RemoteStagedStatus,
 }
 
+/// A workspace's staged files by path alone. Every field here is also in the full listing of staged
+/// files, with the same name, place, and value, so a client that reads only these fields can read
+/// either.
+#[derive(Serialize, Debug, ToSchema)]
+pub struct StagedPaths {
+    added_files: PaginatedStagedPaths,
+    modified_files: PaginatedStagedPaths,
+    removed_files: PaginatedStagedPaths,
+}
+
+#[derive(Serialize, Debug, ToSchema)]
+struct PaginatedStagedPaths {
+    entries: Vec<StagedPath>,
+    #[serde(flatten)]
+    pagination: Pagination,
+}
+
+#[derive(Serialize, Debug, ToSchema)]
+struct StagedPath {
+    /// The file's path in the repository
+    #[schema(example = "images/train/dog_1.jpg")]
+    filename: String,
+}
+
+#[derive(Serialize, Debug, ToSchema)]
+pub struct StagedPathsResponse {
+    #[serde(flatten)]
+    pub status: StatusMessage,
+    pub staged: StagedPaths,
+}
+
+impl StagedPaths {
+    /// Lists the same files, in the same order and with the same totals, as
+    /// [`RemoteStagedStatus::from_staged`] does for the same page.
+    pub fn from_staged(staged: &StagedData, page_num: usize, page_size: usize) -> StagedPaths {
+        let list = |status| {
+            let (page, pagination) = page_with_status(staged, status, page_num, page_size);
+            PaginatedStagedPaths {
+                entries: page
+                    .into_iter()
+                    .map(|(path, _)| StagedPath {
+                        filename: path.to_string_lossy().to_string(),
+                    })
+                    .collect(),
+                pagination,
+            }
+        };
+
+        StagedPaths {
+            added_files: list(StagedEntryStatus::Added),
+            modified_files: list(StagedEntryStatus::Modified),
+            removed_files: list(StagedEntryStatus::Removed),
+        }
+    }
+}
+
 impl RemoteStagedStatus {
     pub fn from_staged(
-        repo: &LocalRepository,
         staged: &StagedData,
         page_num: usize,
         page_size: usize,
     ) -> RemoteStagedStatus {
-        let page_with_status = |status| {
-            // In path order, so a page lists the same paths on every request: the staged files
-            // are in a hash map, whose order differs from one `StagedData` to the next.
-            let mut paths: Vec<_> = staged.paths_with_status(status).collect();
-            paths.sort();
-            let (page, pagination) = util::paginate(paths, page_num, page_size);
+        let list = |status| {
+            let (page, pagination) = page_with_status(staged, status, page_num, page_size);
             PaginatedDirEntries {
                 dir: None,
                 entries: page
                     .into_iter()
-                    .map(|path| EMetadataEntry::MetadataEntry(metadata_entry(repo, path)))
+                    .map(|(path, entry)| EMetadataEntry::MetadataEntry(metadata_entry(path, entry)))
                     .collect(),
                 page_number: pagination.page_number,
                 page_size: pagination.page_size,
@@ -58,29 +110,51 @@ impl RemoteStagedStatus {
 
         RemoteStagedStatus {
             added_dirs: staged.staged_dirs.to_owned(),
-            added_files: page_with_status(StagedEntryStatus::Added),
-            modified_files: page_with_status(StagedEntryStatus::Modified),
-            removed_files: page_with_status(StagedEntryStatus::Removed),
+            added_files: list(StagedEntryStatus::Added),
+            modified_files: list(StagedEntryStatus::Modified),
+            removed_files: list(StagedEntryStatus::Removed),
         }
     }
 }
 
-/// The entry listing `path`, a file staged in `repo`, read from its working copy.
-fn metadata_entry(repo: &LocalRepository, path: &Path) -> MetadataEntry {
-    let full_path = repo.path.join(path);
-    let len = match util::fs::metadata(&full_path) {
-        Ok(m) => m.len(),
-        Err(_) => 0,
+/// A page of `staged`'s files whose entry carries `status`, in path order, so a page holds the same
+/// files for every `StagedData` read from the same staged files.
+fn page_with_status(
+    staged: &StagedData,
+    status: StagedEntryStatus,
+    page_num: usize,
+    page_size: usize,
+) -> (Vec<(&PathBuf, &StagedEntry)>, Pagination) {
+    // The staged files are in a hash map, whose order differs from one `StagedData` to the next.
+    let mut files: Vec<_> = staged.files_with_status(status).collect();
+    files.sort_unstable_by_key(|(path, _)| *path);
+    util::paginate(files, page_num, page_size)
+}
+
+/// The entry listing `path`, a file staged with `entry`, from what its staged node records.
+fn metadata_entry(path: &Path, entry: &StagedEntry) -> MetadataEntry {
+    let (size, data_type, mime_type) = match &entry.content {
+        Some(content) => (
+            content.num_bytes,
+            content.data_type.clone(),
+            content.mime_type.clone(),
+        ),
+        None => (
+            0,
+            EntryDataType::Binary,
+            String::from("application/octet-stream"),
+        ),
     };
     MetadataEntry {
         filename: path.to_string_lossy().to_string(),
         hash: "".to_string(),
         is_dir: false,
-        size: len,
+        size,
         latest_commit: None,
-        data_type: util::fs::file_data_type(&full_path),
-        mime_type: util::fs::file_mime_type(&full_path),
-        extension: util::fs::file_extension(&full_path),
+        data_type,
+        mime_type,
+        // From the path, since a move to another extension keeps the source's node (ENG-3664)
+        extension: util::fs::file_extension(path),
         // not committed so does not have a resource or meta data computed
         resource: None,
         metadata: None,
@@ -91,50 +165,95 @@ fn metadata_entry(repo: &LocalRepository, path: &Path) -> MetadataEntry {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
-    use super::RemoteStagedStatus;
-    use crate::config::RepositoryConfig;
-    use crate::error::OxenError;
-    use crate::model::{LocalRepository, StagedData, StagedEntry, StagedEntryStatus};
-    use crate::test;
+    use super::{RemoteStagedStatus, StagedPaths};
+    use crate::model::{StagedData, StagedEntry, StagedEntryStatus};
     use crate::view::entries::EMetadataEntry;
 
     /// Pages of staged files, each read from its own `StagedData` as each request reads one, list
-    /// the staged paths in path order.
+    /// the staged paths in path order, and a listing by path alone pages through the same paths.
     #[test]
-    fn test_staged_files_page_in_path_order() -> Result<(), OxenError> {
-        test::run_empty_dir_test(|dir: &Path| {
-            let repo = LocalRepository::new(dir, RepositoryConfig::default())?;
-            let paths: Vec<PathBuf> = (0..11)
-                .map(|i| PathBuf::from(format!("file_{i:02}.txt")))
-                .collect();
-            let staged = || {
-                let mut staged = StagedData::empty();
-                for path in &paths {
-                    let entry = StagedEntry::empty_status(StagedEntryStatus::Added);
+    fn test_staged_files_page_in_path_order() {
+        let paths_in = |list: &str, count: usize| -> Vec<PathBuf> {
+            (0..count)
+                .map(|i| PathBuf::from(format!("{list}_{i:02}.txt")))
+                .collect()
+        };
+        let added = paths_in("added", 11);
+        let modified = paths_in("modified", 5);
+        let removed = paths_in("removed", 2);
+        let staged = || {
+            let mut staged = StagedData::empty();
+            for (status, paths) in [
+                (StagedEntryStatus::Added, &added),
+                (StagedEntryStatus::Modified, &modified),
+                (StagedEntryStatus::Removed, &removed),
+            ] {
+                for path in paths {
+                    let entry = StagedEntry::empty_status(status.clone());
                     staged.staged_files.insert(path.clone(), entry);
                 }
-                staged
-            };
+            }
+            staged
+        };
 
-            for (page, expected) in (1..).zip(paths.chunks(4)) {
-                let added = RemoteStagedStatus::from_staged(&repo, &staged(), page, 4).added_files;
-                assert_eq!((added.total_entries, added.total_pages), (11, 3));
-                let listed: Vec<PathBuf> = added
+        for page in 1..=3 {
+            let full = RemoteStagedStatus::from_staged(&staged(), page, 4);
+            let by_path = StagedPaths::from_staged(&staged(), page, 4);
+            for (paths, total_pages, full, by_path) in [
+                (&added, 3, full.added_files, by_path.added_files),
+                (&modified, 2, full.modified_files, by_path.modified_files),
+                (&removed, 1, full.removed_files, by_path.removed_files),
+            ] {
+                let expected: Vec<PathBuf> =
+                    paths.iter().skip((page - 1) * 4).take(4).cloned().collect();
+                let listed: Vec<PathBuf> = full
                     .entries
                     .into_iter()
                     .map(|entry| match entry {
                         EMetadataEntry::MetadataEntry(entry) => PathBuf::from(entry.filename),
-                        other => panic!("a staged file should be a metadata entry, got {other:?}"),
+                        other => {
+                            panic!("a staged file should be a metadata entry, got {other:?}")
+                        }
                     })
                     .collect();
                 assert_eq!(
                     listed, expected,
                     "page {page} should hold the next paths in order"
                 );
+                let listed: Vec<PathBuf> = by_path
+                    .entries
+                    .into_iter()
+                    .map(|entry| PathBuf::from(entry.filename))
+                    .collect();
+                assert_eq!(
+                    listed, expected,
+                    "page {page} by path alone should hold the same paths in order"
+                );
+
+                let totals = (page, 4, total_pages, paths.len());
+                assert_eq!(
+                    (
+                        full.page_number,
+                        full.page_size,
+                        full.total_pages,
+                        full.total_entries
+                    ),
+                    totals
+                );
+                let by_path = by_path.pagination;
+                assert_eq!(
+                    (
+                        by_path.page_number,
+                        by_path.page_size,
+                        by_path.total_pages,
+                        by_path.total_entries
+                    ),
+                    totals,
+                    "page {page} by path alone should carry the same totals"
+                );
             }
-            Ok(())
-        })
+        }
     }
 }

@@ -241,6 +241,7 @@ const START_SERVER_USAGE: &str = "Usage: `oxen-server start -i 0.0.0.0 -p 3000`"
             CommitStatsResponse, CommitStats, CommitTreeValidationResponse,
             // Workspace Schemas
             ListWorkspaceResponseView, NewWorkspace, WorkspaceResponse, MergeableResponse,
+            crate::controllers::workspaces::changes::StagedChanges,
             // Merge Schemas
             MergeSuccessResponse, MergeResult, Mergeable, MergeConflictFile,
             // Compare Schemas

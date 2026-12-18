@@ -73,7 +73,9 @@ pub use crate::view::pagination::Pagination;
 pub use crate::view::health::HealthResponse;
 pub use crate::view::oxen_response::OxenResponse;
 
-pub use crate::view::remote_staged_status::{RemoteStagedStatus, RemoteStagedStatusResponse};
+pub use crate::view::remote_staged_status::{
+    RemoteStagedStatus, RemoteStagedStatusResponse, StagedPaths, StagedPathsResponse,
+};
 
 pub use crate::view::sql_parse_error::SQLParseError;
 

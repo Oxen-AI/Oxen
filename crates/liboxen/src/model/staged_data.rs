@@ -143,10 +143,17 @@ impl StagedData {
 
     /// Paths in the staged set whose entry carries this status.
     pub fn paths_with_status(&self, status: StagedEntryStatus) -> impl Iterator<Item = &PathBuf> {
+        self.files_with_status(status).map(|(path, _)| path)
+    }
+
+    /// The staged files whose entry carries this status, with their entries.
+    pub(crate) fn files_with_status(
+        &self,
+        status: StagedEntryStatus,
+    ) -> impl Iterator<Item = (&PathBuf, &StagedEntry)> {
         self.staged_files
             .iter()
             .filter(move |(_, entry)| entry.status == status)
-            .map(|(path, _)| path)
     }
 
     pub fn has_modified_entries(&self) -> bool {
