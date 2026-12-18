@@ -34,6 +34,7 @@ pub use upload::upload;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex as StdMutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::Mutex as TokioMutex;
 use uuid::Uuid;
 
@@ -462,18 +463,22 @@ impl std::ops::Deref for TemporaryWorkspace {
 
 impl Drop for TemporaryWorkspace {
     fn drop(&mut self) {
-        // A drop can run on an async worker, which must not wait for the lock. An edit that still
-        // holds it, such as a commit whose caller stopped waiting, leaves the delete to a thread
-        // that waits for the edit to finish.
-        if let Some(guard) = repo_locks::try_lock_workspace(&self.workspace) {
-            if let Err(e) = delete_locked(&self.workspace, &guard) {
-                log::error!("Failed to delete temporary workspace: {e}");
-            }
+        // A drop can run on an async worker, which must not wait for the lock or the staged db.
+        // An edit that still holds the lock, such as a commit whose caller stopped waiting, or a
+        // caller that still has the staged db open, leaves the delete to a thread that waits. A
+        // lock the drop took goes to that thread, so no edit starts on the workspace before the
+        // delete.
+        let guard = repo_locks::try_lock_workspace(&self.workspace);
+        if let Some(guard) = &guard
+            && delete_locked_with_close_wait(&self.workspace, guard, Duration::ZERO).is_ok()
+        {
             return;
         }
         let workspace = self.workspace.clone();
         std::thread::spawn(move || {
-            let guard = futures::executor::block_on(repo_locks::take_workspace_lock(&workspace));
+            let guard = guard.unwrap_or_else(|| {
+                futures::executor::block_on(repo_locks::take_workspace_lock(&workspace))
+            });
             if let Err(e) = delete_locked(&workspace, &guard) {
                 log::error!("Failed to delete temporary workspace: {e}");
             }
@@ -600,10 +605,22 @@ pub async fn delete(workspace: &Workspace) -> Result<(), OxenError> {
     .await?
 }
 
+/// How long, in wall-clock time, a workspace delete waits for other callers to drop the staged db.
+const STAGED_DB_CLOSE_WAIT: Duration = Duration::from_millis(200);
+
 /// [`delete`] for a caller that holds `workspace`'s lock.
 pub(crate) fn delete_locked(
     workspace: &Workspace,
+    guard: &WorkspaceGuard,
+) -> Result<(), OxenError> {
+    delete_locked_with_close_wait(workspace, guard, STAGED_DB_CLOSE_WAIT)
+}
+
+/// [`delete_locked`], waiting up to `close_wait` for the staged db to close.
+fn delete_locked_with_close_wait(
+    workspace: &Workspace,
     _guard: &WorkspaceGuard,
+    close_wait: Duration,
 ) -> Result<(), OxenError> {
     let workspace_id = workspace.id.to_string();
     let workspace_dir = workspace.dir();
@@ -615,7 +632,7 @@ pub(crate) fn delete_locked(
 
     // Close the staged db before anything else is mutated: a refusal here leaves the whole
     // workspace intact for the caller to retry.
-    close_staged_db(&workspace.workspace_repo.path)?;
+    close_staged_db(&workspace.workspace_repo.path, close_wait)?;
 
     // Remove from name index before deleting the workspace directory
     if let Some(ref name) = workspace.name
@@ -896,6 +913,7 @@ mod tests {
     use super::*;
     use crate::api;
     use crate::constants::DEFAULT_BRANCH_NAME;
+    use crate::core::db;
     use crate::model::{NewCommitBody, RemoteRepository};
     use crate::repositories;
     use crate::repositories::branches;
@@ -1408,6 +1426,27 @@ mod tests {
             tokio::time::sleep(StdDuration::from_millis(2)).await;
         }
 
+        // One dropped while a caller has its staged db open is likewise deleted once that caller
+        // lets go.
+        let temp_workspace = create_temporary(repo, &commit).await?;
+        let temp_dir = temp_workspace.dir();
+        let workspace = temp_workspace.workspace().clone();
+        let reader = get_staged_db_manager(&temp_workspace.workspace_repo)?;
+        drop(temp_workspace);
+        assert!(
+            repo_locks::try_lock_workspace(&workspace).is_none(),
+            "the drop should keep the workspace locked until its delete"
+        );
+        drop(reader);
+        let deadline = Instant::now() + StdDuration::from_secs(10);
+        while temp_dir.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the workspace should be deleted once its staged db is let go"
+            );
+            tokio::time::sleep(StdDuration::from_millis(2)).await;
+        }
+
         Ok(())
     }
 
@@ -1488,7 +1527,7 @@ mod tests {
         drop(pinned);
 
         // With the staged db closed, the unstage leaves the check to the locked pass, which waits.
-        close_staged_db(&locked_workspace.workspace_repo.path)?;
+        close_staged_db(&locked_workspace.workspace_repo.path, STAGED_DB_CLOSE_WAIT)?;
         let lock = repo_locks::lock_workspace(&locked_workspace).await?;
         let waiting_unstage = {
             let (workspace, path) = (locked_workspace.clone(), path.clone());
@@ -1624,7 +1663,14 @@ mod tests {
 
         let reader = get_staged_db_manager(&workspace.workspace_repo)?;
 
-        assert!(repositories::workspaces::delete(&workspace).await.is_err());
+        // One poll interval rather than none, so the refusal still runs the close's sleep without
+        // waiting out the default budget.
+        {
+            let guard = repo_locks::take_workspace_lock(&workspace).await;
+            let refused =
+                delete_locked_with_close_wait(&workspace, &guard, db::OPEN_RETRY_INTERVAL);
+            assert!(refused.is_err(), "a staged db in use refuses the delete");
+        }
         assert!(workspace.dir().exists());
         assert!(
             repositories::workspaces::get_by_name(repo, "named-held-delete")?.is_some(),

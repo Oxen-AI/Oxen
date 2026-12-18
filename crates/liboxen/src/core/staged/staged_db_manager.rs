@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::str;
 use std::sync::{Arc, LazyLock};
 use std::thread::sleep;
+use std::time::{Duration, Instant};
 
 use indicatif::ProgressBar;
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
@@ -37,28 +38,28 @@ const WARM_STAGED_DBS: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 static STAGED_DBS: LazyLock<WeakDbCache<RwLock<DB>>> =
     LazyLock::new(|| WeakDbCache::new(WARM_STAGED_DBS));
 
-/// Closes this repository's staged DB so its directory can be removed, blocking briefly while
-/// other callers drop their handles. Callers that only want the entries gone want
+/// Closes this repository's staged DB so its directory can be removed, blocking for up to `wait`
+/// while other callers drop their handles. Callers that only want the entries gone want
 /// [`StagedDBManager::clear`] or [`StagedDBManager::remove_unchanged`], which keep the shared
 /// handle open.
 ///
 /// Errors when a handle is still open once the wait runs out, keeping the registry entry so later
 /// callers go on sharing that handle. Leave the directory in place until a later close succeeds.
-pub(crate) fn close_staged_db(repository_path: impl AsRef<Path>) -> Result<(), OxenError> {
+pub(crate) fn close_staged_db(repository_path: &Path, wait: Duration) -> Result<(), OxenError> {
     let staged_dir = util::fs::oxen_hidden_dir(repository_path).join(STAGED_DIR);
-    let mut attempts = 0;
+    let deadline = Instant::now() + wait;
     loop {
         if STAGED_DBS.close(&staged_dir) {
             return Ok(());
         }
-        attempts += 1;
-        if attempts >= db::OPEN_RETRIES {
+        let now = Instant::now();
+        if now >= deadline {
             return Err(OxenError::internal_error(format!(
                 "Staged db {} is still open elsewhere after waiting to close it",
                 staged_dir.display()
             )));
         }
-        sleep(db::OPEN_RETRY_INTERVAL);
+        sleep(db::OPEN_RETRY_INTERVAL.min(deadline - now));
     }
 }
 
