@@ -795,6 +795,40 @@ async fn download_large_entries(
     Ok(missing)
 }
 
+/// The most files one batch download carries, so a directory of many small files spreads over the
+/// download workers instead of riding on one.
+const MAX_FILES_PER_BATCH: usize = 100;
+
+/// The lengths, in order, of the batch downloads that `file_count` files totaling `total_bytes`
+/// split into for `worker_count` workers to download: batches averaging at most `segment_size`
+/// bytes, holding at most [`MAX_FILES_PER_BATCH`] files, and differing in length by at most one.
+/// More batches than workers come in a multiple of the worker count where there are files enough.
+fn batch_lengths(
+    file_count: usize,
+    total_bytes: u64,
+    segment_size: u64,
+    worker_count: usize,
+) -> Vec<usize> {
+    let worker_count = worker_count.max(1);
+    let batches_by_bytes =
+        usize::try_from(total_bytes.div_ceil(segment_size)).unwrap_or(usize::MAX);
+    let mut batch_count = batches_by_bytes
+        .max(file_count.div_ceil(MAX_FILES_PER_BATCH))
+        .min(file_count);
+    // A partial last round would leave some workers idle while the others finish it.
+    if batch_count > worker_count {
+        batch_count = batch_count.next_multiple_of(worker_count).min(file_count);
+    }
+    if batch_count == 0 {
+        return Vec::new();
+    }
+    let shortest = file_count / batch_count;
+    let longer_count = file_count % batch_count;
+    (0..batch_count)
+        .map(|batch| shortest + usize::from(batch < longer_count))
+        .collect()
+}
+
 /// Download `entries`, each at most the streamed-transfer segment size, into `destination` in
 /// batches, and return the `(hash, path)` pairs of those the server has no version file for.
 async fn download_small_entries(
@@ -808,36 +842,36 @@ async fn download_small_entries(
     }
 
     let total_size = repositories::entries::compute_entries_size(&entries)?;
-
-    // Never zero: `chunk_size` below divides by `num_chunks`.
-    let num_chunks = total_size.div_ceil(stream_segment_size()).max(1) as usize;
-
-    let mut chunk_size = entries.len().div_ceil(num_chunks);
-    if num_chunks > entries.len() {
-        chunk_size = entries.len();
-    }
-
-    log::debug!(
-        "download_small_entries creating {num_chunks} chunks of {} entries from {total_size} \
-         bytes with size {chunk_size}",
-        entries.len()
+    let lengths = batch_lengths(
+        entries.len(),
+        total_size,
+        stream_segment_size(),
+        concurrency::default_num_threads(),
+    );
+    let batch_count = lengths.len();
+    tracing::debug!(
+        oxen.entry_count = entries.len(),
+        oxen.batch_count = batch_count,
+        "Splitting small files into batch downloads"
     );
 
     // Each batch pairs a file's hash with its path, which a directory destination writes to and
     // errors report, since paths are far more recognizable to users than hashes.
+    let mut remaining = entries.into_iter();
     let batches: Arc<Queue<Vec<(String, PathBuf)>>> = Arc::new(
-        entries
-            .chunks(chunk_size)
-            .map(|chunk| {
-                chunk
-                    .iter()
-                    .map(|entry| (entry.hash.clone(), entry.path.clone()))
+        lengths
+            .into_iter()
+            .map(|len| {
+                remaining
+                    .by_ref()
+                    .take(len)
+                    .map(|entry| (entry.hash, entry.path))
                     .collect()
             })
             .collect(),
     );
 
-    let worker_count = concurrency::num_threads_for_items(entries.len());
+    let worker_count = concurrency::num_threads_for_items(batch_count);
     let mut handles = vec![];
     for worker in 0..worker_count {
         let batches = Arc::clone(&batches);
@@ -940,8 +974,75 @@ mod tests {
     use std::future::ready;
     use std::path::PathBuf;
 
-    use super::join_download_workers;
+    use super::{MAX_FILES_PER_BATCH, batch_lengths, join_download_workers};
     use crate::tasks;
+
+    #[test]
+    fn test_batch_lengths_cap_bytes_and_file_count() {
+        const MIB: u64 = 1024 * 1024;
+        let lengths = batch_lengths(1_000, 1_000 * 1024, 10 * MIB, 8);
+        assert_eq!(
+            lengths,
+            [vec![63; 8], vec![62; 8]].concat(),
+            "1,000 files of 1 KiB split by count into 16 batches, two full rounds of 8 workers"
+        );
+        let lengths = batch_lengths(100_001, 100_001 * 1024, 10 * MIB, 8);
+        assert_eq!(
+            (lengths.len(), lengths.iter().sum::<usize>()),
+            (1_008, 100_001),
+            "1,001 batches by count round up to 1,008, which every file is in"
+        );
+        assert_eq!(lengths.iter().max(), Some(&100), "no batch is over the cap");
+        assert_eq!(
+            batch_lengths(150, 150 * 1024, 10 * MIB, 8),
+            [75, 75],
+            "a count over the cap splits into even batches, one round when workers are free"
+        );
+        assert_eq!(
+            batch_lengths(40, 40 * MIB, 10 * MIB, 8),
+            [10; 4],
+            "40 files of 1 MiB split by bytes into four batches"
+        );
+        assert_eq!(
+            batch_lengths(10, 90 * MIB, 10 * MIB, 8),
+            [1; 10],
+            "rounding up to a multiple of the workers stops at one file per batch"
+        );
+        assert_eq!(
+            batch_lengths(3, 30, 10 * MIB, 8),
+            [3],
+            "a few small files stay one batch"
+        );
+        assert!(
+            batch_lengths(0, 0, 10 * MIB, 8).is_empty(),
+            "no files, no batches"
+        );
+
+        for worker_count in 1..=16 {
+            for file_count in 1..=1_200 {
+                for file_size in [1024, MIB, 8 * MIB] {
+                    let total_bytes = file_count as u64 * file_size;
+                    let lengths = batch_lengths(file_count, total_bytes, 10 * MIB, worker_count);
+                    let case =
+                        format!("{file_count} files of {file_size} B, {worker_count} workers");
+                    assert_eq!(
+                        lengths.iter().sum::<usize>(),
+                        file_count,
+                        "{case}: every file"
+                    );
+                    let (shortest, longest) = (lengths.iter().min(), lengths.iter().max());
+                    assert!(
+                        shortest >= Some(&1) && longest <= Some(&MAX_FILES_PER_BATCH),
+                        "{case}: 1 to {MAX_FILES_PER_BATCH} files per batch"
+                    );
+                    assert!(
+                        longest.zip(shortest).is_some_and(|(l, s)| l - s <= 1),
+                        "{case}: lengths differ by at most one"
+                    );
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn test_join_download_workers_lists_every_workers_missing_files() {
