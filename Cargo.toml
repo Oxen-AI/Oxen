@@ -96,7 +96,6 @@ mime = "0.3.17"
 mime_guess = "2"
 minus = { version = "5.4.0", features = ["static_output", "search"] }
 mockito = "1.1.0"
-mp4 = "0.14.0"
 num_cpus = "1.16.0"
 opentelemetry = "0.32"
 # Bridges `tracing` events to OTLP log records. Its minor tracks the `opentelemetry` family's, so
