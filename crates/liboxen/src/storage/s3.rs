@@ -2524,10 +2524,8 @@ pub(crate) mod tests {
             MIN_FETCH, StoredVersion, inspect_bytes, inspect_stored,
         };
         use crate::test;
-        use mp4::{BoxHeader, BoxType, HEADER_SIZE};
         use polars::prelude::*;
         use std::fs;
-        use std::io::Cursor;
         use std::path::{Path, PathBuf};
 
         /// Make the s3s fixture credentials discoverable by Polars' `from_env` cloud-scan path
@@ -2694,19 +2692,14 @@ pub(crate) mod tests {
             // `moov`, which the video extractor then reads past that fetch.
             let late_moov = {
                 let mp4 = fs::read(test::test_video_file_with_name("basketball.mp4")).unwrap();
-                let mut boxes = Cursor::new(&mp4);
-                let moov_at = loop {
-                    let at = boxes.position();
-                    let header = BoxHeader::read(&mut boxes).unwrap();
-                    if header.name == BoxType::MoovBox {
-                        break at as usize;
-                    }
-                    boxes.set_position(at + header.size);
-                };
+                let mut moov_at = 0;
+                while mp4[moov_at + 4..moov_at + 8] != *b"moov" {
+                    let size = mp4[moov_at..moov_at + 4].try_into().unwrap();
+                    moov_at += u32::from_be_bytes(size) as usize;
+                }
                 let mut bytes = mp4[..moov_at].to_vec();
-                BoxHeader::new(BoxType::FreeBox, HEADER_SIZE + MIN_FETCH)
-                    .write(&mut bytes)
-                    .unwrap();
+                bytes.extend_from_slice(&u32::try_from(8 + MIN_FETCH).unwrap().to_be_bytes());
+                bytes.extend_from_slice(b"free");
                 bytes.resize(bytes.len() + MIN_FETCH as usize, 0);
                 bytes.extend_from_slice(&mp4[moov_at..]);
                 bytes
