@@ -96,13 +96,14 @@ fn video_track(
     let minf = find_box(data, &mdia.body, b"minf")?;
     let stbl = find_box(data, &minf.body, b"stbl")?;
     let stsd = find_box(data, &stbl.body, b"stsd")?;
-    let stsd = read_start(data, &stsd, 44)?;
-    let mut fields = stsd.as_slice();
-    // Version, flags, entry count, and the first entry's size
-    take::<12>(&mut fields)?;
-    if take::<4>(&mut fields)? != *b"avc1" {
+    // Version, flags, and the entry count come before the first entry
+    let entry = box_at(data, stsd.body.start + 8, stsd.body.end)?
+        .ok_or_else(|| OxenError::internal_error("Could not find a sample description"))?;
+    if entry.kind != *b"avc1" {
         return Ok(Some((id, width, height)));
     }
+    let avc1 = read_start(data, &entry, 28)?;
+    let mut fields = avc1.as_slice();
     // Reserved fields, data reference index, and predefined fields
     take::<24>(&mut fields)?;
     let width = u16::from_be_bytes(take(&mut fields)?);
@@ -288,6 +289,40 @@ mod tests {
         let metadata = super::get_metadata(Cursor::new(bytes))
             .expect("the copy described as HEVC has video metadata");
         assert_eq!(metadata.video.width, 200, "the track header's width");
+
+        // A sample description entry can give its size in the 64 bits after its type, which
+        // pushes its dimensions back by 8 bytes. Every box holding the entry grows by those 8.
+        let mut bytes = std::fs::read(test::test_video_file_with_name("basketball.mp4"))
+            .expect("basketball.mp4 is readable");
+        let moov = (bytes.windows(4))
+            .position(|fourcc| fourcc == b"moov")
+            .expect("basketball.mp4 has a movie box")
+            - 4;
+        let box_start = |bytes: &[u8], kind: &[u8]| {
+            moov + (bytes[moov..].windows(4))
+                .position(|fourcc| fourcc == kind)
+                .expect("basketball.mp4's movie box holds the box")
+                - 4
+        };
+        for kind in [b"moov", b"trak", b"mdia", b"minf", b"stbl", b"stsd"] {
+            let at = box_start(&bytes, kind);
+            let size = u32::from_be_bytes(bytes[at..at + 4].try_into().expect("4 bytes"));
+            bytes[at..at + 4].copy_from_slice(&(size + 8).to_be_bytes());
+        }
+        let entry = box_start(&bytes, b"stsd") + 16;
+        let entry_size = u32::from_be_bytes(bytes[entry..entry + 4].try_into().expect("4 bytes"));
+        bytes[entry..entry + 4].copy_from_slice(&1u32.to_be_bytes());
+        bytes.splice(
+            entry + 8..entry + 8,
+            u64::from(entry_size + 8).to_be_bytes(),
+        );
+        let metadata = super::get_metadata(Cursor::new(bytes))
+            .expect("the copy with a 64-bit entry size has video metadata");
+        assert_eq!(
+            (metadata.video.width, metadata.video.height),
+            (128, 176),
+            "the H.264 sample description's size"
+        );
     }
 
     #[test]
