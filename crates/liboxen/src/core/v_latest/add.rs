@@ -1118,16 +1118,23 @@ pub(super) async fn stage_version_files(
         {
             let db = staged_db_manager.lock_for_write();
             let repo = &workspace.base_repo;
-            let paths = files
-                .iter()
-                .map(|file| {
-                    let path = path_relative_to_dir(file.dst_path(), &repo.path)?;
-                    fs::validate_and_normalize_path(fs::to_unix_str(path))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut is_file = paths.iter().map(|path| (path.as_path(), true)).collect();
             let mut refused = vec![];
-            for (file, path) in files.iter().zip(&paths) {
+            let mut paths = vec![];
+            for file in &files {
+                let path = path_relative_to_dir(file.dst_path(), &repo.path)?;
+                // A name whose backslashes hide a `..` would commit with it in its path.
+                match fs::validate_and_normalize_path(fs::to_unix_str(path)) {
+                    Ok(path) => paths.push((file, path)),
+                    Err(err) => {
+                        refused.push((file.dst_path().to_path_buf(), file.hash(), Err(err)))
+                    }
+                }
+            }
+            let mut is_file = paths
+                .iter()
+                .map(|(_, path)| (path.as_path(), true))
+                .collect();
+            for (file, path) in &paths {
                 let result = check_file_path(repo, &db, path, &committed.dir_hashes, &mut is_file);
                 if result.is_err() {
                     refused.push((file.dst_path().to_path_buf(), file.hash(), result));

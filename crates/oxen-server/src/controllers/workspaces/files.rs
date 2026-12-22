@@ -1301,6 +1301,26 @@ mod tests {
             }
         }
 
+        // On Windows the backslash already separates folders, so the name is refused before staging.
+        #[cfg(unix)]
+        {
+            // The header escapes each backslash, so the part names the file a\..\b.
+            let parts = [("ok", more.as_slice()), (r"a\\..\\b", &more)];
+            let resp = call_service(&app, gzip_request(gzip_body(&parts))).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let refused: FilesNotStagedResponse = read_body_json(resp).await;
+            assert!(refused.paths.is_empty());
+            let [err] = refused.err_files.as_slice() else {
+                panic!("{:?}", refused.err_files);
+            };
+            assert_eq!(err.path.as_deref(), Some(Path::new(r"a\..\b")));
+            assert_eq!(
+                err.error,
+                "a/../b is outside the working tree: it has a `..` component"
+            );
+            assert_eq!(staged()?, before);
+        }
+
         for (name, conflict) in [("notes", "notes"), (r"hello.txt\child", "hello.txt")] {
             let path = workspace.workspace_repo.path.join(name);
             write_to_path(&path, "new")?;

@@ -400,8 +400,9 @@ impl InspectedVersionFile {
 /// version store must already hold every file. A file is checked again against the commit the
 /// workspace is on when it stages, for a commit that lands after the files were prepared.
 ///
-/// Returns staged paths, failures, and refusals. A path conflict or an earlier refusal in
-/// `refused` prevents the entire batch from staging.
+/// Returns staged paths, failures, and refusals. A path conflict, a path that turns invalid once its
+/// backslashes become slashes, or an earlier refusal in `refused` prevents the entire batch from
+/// staging.
 pub async fn add_version_files(
     workspace: &Workspace,
     prepared_against: Arc<CommittedFiles>,
@@ -447,7 +448,11 @@ async fn add_version_files_locked(
     for (dst_path, hash, staged) in staged {
         match staged {
             Ok(()) => staged_paths.push(dst_path),
-            Err(e @ OxenError::FileFolderConflict(_)) => refused.push(ErrorFileInfo {
+            Err(
+                e @ (OxenError::FileFolderConflict(_)
+                | OxenError::PathOutsideWorkingTree { .. }
+                | OxenError::EmptyPath),
+            ) => refused.push(ErrorFileInfo {
                 hash: hash.to_string(),
                 path: Some(dst_path),
                 error: e.to_string(),
