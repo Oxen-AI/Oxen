@@ -141,7 +141,7 @@ pub async fn get(
     responses(
         (status = 200, description = "Every file staged", body = FilePathsResponse),
         (status = 404, description = "Workspace not found"),
-        (status = 400, description = "A part labeled gzip is not gzip data, so no file staged", body = FilesNotStagedResponse),
+        (status = 400, description = "Invalid gzip data or a file and folder conflict. No files staged", body = FilesNotStagedResponse),
         (status = 413, description = "A file part is larger than 10 MiB"),
         (status = 500, description = "A file failed to store or stage. `paths` lists the files that staged", body = FilesNotStagedResponse)
     )
@@ -153,7 +153,7 @@ pub async fn add(req: HttpRequest, payload: Multipart) -> Result<HttpResponse, O
     let workspace_id = path_param(&req, "workspace_id")?.to_string();
     let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
     let _write = repo_locks::begin_write(&repo)?;
-    let directory = path_param(&req, "path")?.to_string();
+    let directory = util::fs::linux_path_str(path_param(&req, "path")?);
 
     let Some(workspace) = repositories::workspaces::get_async(&repo, &workspace_id).await? else {
         return Ok(HttpResponse::NotFound()
@@ -166,8 +166,12 @@ pub async fn add(req: HttpRequest, payload: Multipart) -> Result<HttpResponse, O
         refused,
         failed,
     } = save_parts(payload, &workspace, &committed, &directory).await?;
-    // A file that fails before staging leaves every file in the request unstaged, so this error
-    // answer means the workspace is unchanged.
+    let (paths, failed, refused) = if failed.is_empty() {
+        add_version_files(&workspace, committed, files, refused).await?
+    } else {
+        (vec![], failed, refused)
+    };
+    // A 400 guarantees the workspace is unchanged. A 500 can leave a partial batch.
     if !failed.is_empty() || !refused.is_empty() {
         let (mut response, status) = if failed.is_empty() {
             (HttpResponse::BadRequest(), StatusMessage::bad_request())
@@ -179,20 +183,9 @@ pub async fn add(req: HttpRequest, payload: Multipart) -> Result<HttpResponse, O
         };
         return Ok(response.json(FilesNotStagedResponse {
             status,
-            paths: vec![],
+            paths,
             err_files: failed.into_iter().chain(refused).collect(),
         }));
-    }
-
-    let (paths, err_files) = add_version_files(&workspace, &committed, files).await?;
-    if !err_files.is_empty() {
-        return Ok(
-            HttpResponse::InternalServerError().json(FilesNotStagedResponse {
-                status: StatusMessage::internal_server_error(),
-                paths,
-                err_files,
-            }),
-        );
     }
 
     Ok(HttpResponse::Ok().json(FilePathsResponse {
@@ -432,6 +425,7 @@ async fn save_parts(
         // absolute paths and `..` traversal from either the untrusted `directory` or the filename,
         // and collapsing an empty or `.` directory to the workspace root. The client reconciles
         // against the same helper.
+        let filename = &util::fs::linux_path_str(filename);
         let dst_path =
             util::fs::workspace_staged_path(directory, Path::new(filename)).map_err(|e| {
                 OxenHttpError::BadRequest(
@@ -997,7 +991,7 @@ mod tests {
             "rows.csv uploaded with its committed content restores the copy the store lost"
         );
         drop(staged_db_manager);
-        drop(workspace);
+        let uploads_workspace = workspace;
 
         // A version upload's parts may arrive out of order, and the part that completes the file
         // stages it in the workspace.
@@ -1006,6 +1000,41 @@ mod tests {
             .collect();
         let hash = util::hasher::hash_buffer(&data);
         let uploads = format!("/oxen/{namespace}/{repo_name}/versions/uploads");
+        let staged = || -> Result<_, OxenError> {
+            let files = workspaces::status::status(&uploads_workspace)?.staged_files;
+            Ok(serde_json::to_value(files)?)
+        };
+        let before = staged()?;
+        let collision = BeginVersionUploadRequest {
+            hash: util::hasher::hash_buffer(b"collision"),
+            size: 9,
+            destination: Some(WorkspaceDestination {
+                workspace_id: workspace_id.clone(),
+                path: r"hello.txt\child".into(),
+            }),
+        };
+        let begin = || TestRequest::post().uri(&uploads).set_json(&collision);
+        let resp = call_service(&app, begin().to_request()).await;
+        let begun: VersionUploadResponse = read_body_json(resp).await;
+        let VersionUploadStart::AwaitingParts { upload_id, .. } = begun.file else {
+            panic!("the file has not been uploaded yet");
+        };
+        let part = TestRequest::put()
+            .uri(&format!("{uploads}/{upload_id}/parts/1"))
+            .set_payload("collision")
+            .to_request();
+        for req in [part, begin().to_request()] {
+            let resp = call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::CONFLICT);
+            let body: serde_json::Value = read_body_json(resp).await;
+            assert_eq!(body["error"]["type"], "file_folder_conflict");
+            assert_eq!(
+                body["error"]["detail"],
+                "hello.txt would be both a file and a folder. Choose another destination."
+            );
+            assert_eq!(staged()?, before);
+        }
+
         let req = TestRequest::post()
             .uri(&uploads)
             .set_json(BeginVersionUploadRequest {
@@ -1234,6 +1263,54 @@ mod tests {
                 .to_request()
         };
 
+        let workspace = &uploads_workspace;
+        workspaces::files::rm(workspace, &["jpeg-named.png".into()]).await?;
+        assert!(workspaces::files::unstage(workspace, Path::new("data/nested")).await?);
+        let before = staged()?;
+        assert_eq!(before["jpeg-named.png"]["status"], "Removed");
+        let conflicts = [
+            ("notes", "notes"),
+            ("root.txt/child", "root.txt"),
+            ("hello.txt/child", "hello.txt"),
+            ("data/nested", "data/nested"),
+            ("jpeg-named.png/c", "jpeg-named.png"),
+            ("new/child", "new"),
+        ];
+        let mut batch = vec![("ok", more.as_slice())];
+        batch.extend(conflicts.map(|(path, _)| (path, more.as_slice())));
+        batch.push(("new", &more));
+        for malformed in [false, true] {
+            if malformed {
+                batch.insert(0, with_corrupt[0]);
+            }
+            let resp = call_service(&app, gzip_request(gzip_body(&batch))).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+            let refused: FilesNotStagedResponse = read_body_json(resp).await;
+            assert!(refused.paths.is_empty());
+            assert_eq!(staged()?, before);
+            let mut errors = refused.err_files.iter();
+            if malformed {
+                let bad = errors.next().expect("the malformed part is reported first");
+                assert_eq!(bad.path.as_deref(), Some(Path::new("data/corrupt.bin")));
+                assert!(bad.error.starts_with("Failed to decompress gzipped data:"));
+            }
+            assert_eq!(errors.len(), conflicts.len());
+            for (err, (path, conflict)) in errors.zip(conflicts) {
+                assert_eq!(err.path.as_deref(), Some(Path::new(path)));
+                let expected = format!("{conflict} would be both a file and a folder.");
+                assert_eq!(err.error, expected, "{path}");
+            }
+        }
+
+        let path = workspace.workspace_repo.path.join("notes");
+        write_to_path(&path, "new")?;
+        let added = workspaces::files::add(workspace, path).await;
+        assert!(
+            matches!(&added, Err(OxenError::FileFolderConflict(path)) if path.to_string() == "notes"),
+            "{added:?}"
+        );
+        assert_eq!(staged()?, before);
+
         let resp = call_service(&app, gzip_request(gzip_body(&with_corrupt))).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let response: FilesNotStagedResponse = serde_json::from_slice(&read_body(resp).await)?;
@@ -1250,6 +1327,12 @@ mod tests {
             vec![Some(PathBuf::from("data/corrupt.bin"))],
             "the refusal lists the part that is not gzip data"
         );
+        let error = &response.err_files[0].error;
+        assert!(
+            error.starts_with("Failed to decompress gzipped data:"),
+            "{error}"
+        );
+        assert_eq!(staged()?, before);
         {
             let workspace =
                 repositories::workspaces::get(&repo, &workspace_id)?.expect("the workspace exists");
@@ -1261,6 +1344,15 @@ mod tests {
                 "a file sent beside a refused part is not staged"
             );
         }
+
+        let siblings = [("notes/b.txt", more.as_slice()), ("notes.txt", &more)];
+        let resp = call_service(&app, gzip_request(gzip_body(&siblings))).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let files = workspaces::status::status(workspace)?.staged_files;
+        for (path, _) in siblings {
+            assert_eq!(files[Path::new(path)].status, StagedEntryStatus::Added);
+        }
+        drop(uploads_workspace);
 
         let body = gzip_body(&valid_parts);
         let resp = call_service(&app, gzip_request(body.clone())).await;
