@@ -363,6 +363,9 @@ pub enum OxenError {
     #[error("Destination already exists: {0}")]
     DestinationExists(PathBufError),
 
+    #[error("{0} would be both a file and a folder.")]
+    FileFolderConflict(PathBufError),
+
     #[error("No paths to add!")]
     NoPathsToAdd,
 
@@ -1026,6 +1029,7 @@ impl OxenError {
             PathStagedForRemoval(_) => {
                 "Unstage the removal with `oxen workspace rm --staged <path>`, then retry the edit."
             }
+            FileFolderConflict(_) => "Choose another destination or commit the removal first.",
             RemovalAlreadyStaged(_) => {
                 "The path is no longer tracked. Delete it with your shell, or track it again with `oxen restore --staged <path>`."
             }
@@ -1205,6 +1209,7 @@ impl OxenError {
             OxenError::RemovalAlreadyStaged(_) => true,
             OxenError::WorkspaceNotEditable(_) => true,
             OxenError::DestinationExists(_) => true,
+            OxenError::FileFolderConflict(_) => true,
             OxenError::RmWouldLoseChanges(_) => true,
             OxenError::RmWouldLoseStagedContent(_) => true,
             OxenError::ReachableObjectsMissing { .. } => true,

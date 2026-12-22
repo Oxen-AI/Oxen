@@ -637,6 +637,18 @@ impl error::ResponseError for OxenHttpError {
                         });
                         HttpResponse::Conflict().json(error_json)
                     }
+                    OxenError::FileFolderConflict(path) => {
+                        tracing::warn!(oxen.file_path = %path, "Workspace file and folder conflict");
+                        HttpResponse::Conflict().json(json!({
+                            "error": {
+                                "type": "file_folder_conflict",
+                                "title": "File and folder conflict",
+                                "detail": format!("{error} Choose another destination."),
+                            },
+                            "status": STATUS_ERROR,
+                            "status_message": MSG_CONFLICT,
+                        }))
+                    }
                     OxenError::DestinationExists(path) => {
                         tracing::warn!(
                             oxen.file_path = %path,

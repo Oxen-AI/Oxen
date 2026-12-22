@@ -2,7 +2,8 @@ use filetime::FileTime;
 use futures::stream::{self, Stream, StreamExt};
 use par_stream::prelude::*;
 use parking_lot::Mutex;
-use rocksdb::WriteBatch;
+use rocksdb::{DB, Direction, IteratorMode, WriteBatch};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -17,7 +18,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use crate::constants::OXEN_HIDDEN_DIR;
 use crate::core::oxenignore;
 use crate::core::staged::staged_db_manager::{
-    StagedDBManager, delete_empty_staged_ancestors, get_staged_db_manager,
+    StagedDBManager, delete_empty_staged_ancestors, get_staged_db_manager, read_from_db,
 };
 use crate::error::{OxenError, PathBufError};
 use crate::model::LocalRepository;
@@ -37,7 +38,7 @@ use crate::core::merge::node_merge_conflict_writer::mark_conflicts_as_resolved_i
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::core::v_latest::rm;
 use crate::core::v_latest::workspaces::files::{
-    InspectedVersionFile, VersionFileToStage, unindex_if_staged_table,
+    CommittedFiles, InspectedVersionFile, VersionFileToStage, unindex_if_staged_table,
 };
 use crate::model::merkle_tree::node::{
     EMerkleTreeNode, FileNode, MerkleTreeNode, StagedMerkleTreeNode,
@@ -958,6 +959,7 @@ pub(super) fn process_add_file_with_staged_db_manager(
     workspace: &Workspace,
     mut file_status: FileStatus, // All the metadata including if the file is added, modified, or deleted
     path: &Path,                 // Path to the file in the repository, or path defined by the user
+    dirs: &HashMap<PathBuf, MerkleHash>,
 ) -> Result<(), OxenError> {
     log::debug!("process_add_file {path:?}");
     let repo = &workspace.workspace_repo;
@@ -976,6 +978,11 @@ pub(super) fn process_add_file_with_staged_db_manager(
         .collect();
     let seen_dirs = &Arc::new(Mutex::new(HashSet::new()));
     let staged_db_manager = &get_staged_db_manager(repo)?;
+    let db = staged_db_manager.lock_for_write();
+    let base = &workspace.base_repo;
+    let check_path = util::fs::validate_and_normalize_path(util::fs::to_unix_str(&relative_path))?;
+    check_file_path(base, &db, &check_path, dirs, &mut HashMap::new())?;
+    drop(db);
     if let Some(metadata) = staged_file_metadata(staged_db_manager, &relative_path)? {
         file_status.previous_metadata = Some(metadata);
     }
@@ -1050,12 +1057,57 @@ pub(super) fn process_add_file_with_staged_db_manager(
     )
 }
 
-/// Stage each of `files` in `workspace`, returning each one's destination path, hash, and result.
+/// Refuse a file at `new_path` when the workspace's commit or staged changes hold a folder there
+/// or a file at any parent. A path staged for removal still counts as what it was, since the
+/// staged db holds one entry per path. `is_file` remembers each parent's answer across a batch.
+/// Call under the workspace lock, with `new_path` normalized and its backslashes turned to slashes,
+/// since that is how the staged db keys it and so where the commit will put the file.
+fn check_file_path<'a>(
+    repo: &LocalRepository,
+    db: &DB,
+    new_path: &'a Path,
+    dirs: &HashMap<PathBuf, MerkleHash>,
+    is_file: &mut HashMap<&'a Path, bool>,
+) -> Result<(), OxenError> {
+    let prefix = format!("{}/", fs::to_unix_str(new_path));
+    if dirs.contains_key(new_path)
+        || read_from_db(db, new_path)?.is_some_and(|entry| entry.node.is_dir())
+        || db
+            .iterator(IteratorMode::From(prefix.as_bytes(), Direction::Forward))
+            .next()
+            .transpose()?
+            .is_some_and(|(key, _)| key.starts_with(prefix.as_bytes()))
+    {
+        return Err(OxenError::FileFolderConflict(new_path.into()));
+    }
+    for ancestor in new_path.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        let blocked = match is_file.entry(ancestor) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(
+                read_from_db(db, ancestor)?.is_some_and(|entry| !entry.node.is_dir())
+                    || (!dirs.contains_key(ancestor)
+                        && CommitMerkleTree::read_file(repo, dirs, ancestor)?.is_some()),
+            ),
+        };
+        if blocked {
+            return Err(OxenError::FileFolderConflict(ancestor.into()));
+        }
+    }
+    Ok(())
+}
+
+/// Return only the conflicting files if any conflict or `check_only` is set.
+/// Otherwise stage each file and return its destination path, hash, and result.
 /// Fails as a whole when the workspace's staged db can't be opened or the staging panics, either of
 /// which may leave earlier files staged.
 pub(super) async fn stage_version_files(
     workspace: &Workspace,
+    committed: Arc<CommittedFiles>,
     files: Vec<VersionFileToStage>,
+    check_only: bool,
 ) -> Result<Vec<(PathBuf, MerkleHash, Result<(), OxenError>)>, OxenError> {
     if files.is_empty() {
         return Ok(vec![]);
@@ -1063,6 +1115,35 @@ pub(super) async fn stage_version_files(
     let workspace = workspace.clone();
     tasks::spawn_blocking(move || {
         let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+        {
+            let db = staged_db_manager.lock_for_write();
+            let repo = &workspace.base_repo;
+            let mut refused = vec![];
+            let mut paths = vec![];
+            for file in &files {
+                let path = path_relative_to_dir(file.dst_path(), &repo.path)?;
+                // A name whose backslashes hide a `..` would commit with it in its path.
+                match fs::validate_and_normalize_path(fs::to_unix_str(path)) {
+                    Ok(path) => paths.push((file, path)),
+                    Err(err) => {
+                        refused.push((file.dst_path().to_path_buf(), file.hash(), Err(err)))
+                    }
+                }
+            }
+            let mut is_file = paths
+                .iter()
+                .map(|(_, path)| (path.as_path(), true))
+                .collect();
+            for (file, path) in &paths {
+                let result = check_file_path(repo, &db, path, &committed.dir_hashes, &mut is_file);
+                if result.is_err() {
+                    refused.push((file.dst_path().to_path_buf(), file.hash(), result));
+                }
+            }
+            if check_only || !refused.is_empty() {
+                return Ok(refused);
+            }
+        }
         let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
         Ok(files
             .into_iter()
