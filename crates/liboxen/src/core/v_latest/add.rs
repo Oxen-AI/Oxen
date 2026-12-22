@@ -972,8 +972,6 @@ pub(super) fn process_add_file_with_staged_db_manager(
         return Ok(());
     }
 
-    let relative_path =
-        util::fs::validate_and_normalize_path(util::fs::to_unix_str(relative_path))?;
     let merge_conflicts: HashSet<PathBuf> = repositories::merge::list_conflicts(repo)?
         .into_iter()
         .map(|conflict| conflict.merge_entry.path)
@@ -982,7 +980,8 @@ pub(super) fn process_add_file_with_staged_db_manager(
     let staged_db_manager = &get_staged_db_manager(repo)?;
     let db = staged_db_manager.lock_for_write();
     let base = &workspace.base_repo;
-    check_file_path(base, &db, &relative_path, dirs, &mut HashMap::new())?;
+    let check_path = util::fs::validate_and_normalize_path(util::fs::to_unix_str(&relative_path))?;
+    check_file_path(base, &db, &check_path, dirs, &mut HashMap::new())?;
     drop(db);
     if let Some(metadata) = staged_file_metadata(staged_db_manager, &relative_path)? {
         file_status.previous_metadata = Some(metadata);
@@ -1061,7 +1060,8 @@ pub(super) fn process_add_file_with_staged_db_manager(
 /// Refuse a file at `new_path` when the workspace's commit or staged changes hold a folder there
 /// or a file at any parent. A path staged for removal still counts as what it was, since the
 /// staged db holds one entry per path. `is_file` remembers each parent's answer across a batch.
-/// Call under the workspace lock.
+/// Call under the workspace lock, with `new_path` normalized and its backslashes turned to slashes,
+/// since that is how the staged db keys it and so where the commit will put the file.
 fn check_file_path<'a>(
     repo: &LocalRepository,
     db: &DB,
@@ -1120,7 +1120,10 @@ pub(super) async fn stage_version_files(
             let repo = &workspace.base_repo;
             let paths = files
                 .iter()
-                .map(|file| path_relative_to_dir(file.dst_path(), &repo.path))
+                .map(|file| {
+                    let path = path_relative_to_dir(file.dst_path(), &repo.path)?;
+                    fs::validate_and_normalize_path(fs::to_unix_str(path))
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut is_file = paths.iter().map(|path| (path.as_path(), true)).collect();
             let mut refused = vec![];

@@ -47,10 +47,7 @@ use crate::repositories::tree::get_dir_with_children;
 use crate::storage::VersionLocation;
 use crate::tasks;
 use crate::util;
-use crate::util::fs::{
-    LineCounts, metadata as fs_metadata, path_relative_to_dir, to_unix_str,
-    validate_and_normalize_path,
-};
+use crate::util::fs::{LineCounts, metadata as fs_metadata, path_relative_to_dir};
 use crate::view::ErrorFileInfo;
 
 const BUFFER_SIZE_THRESHOLD: usize = 262144; // 256kb
@@ -120,7 +117,7 @@ pub(crate) async fn add_stored_version_file(
     size: u64,
     lines: Option<LineCounts>,
 ) -> Result<PathBuf, OxenError> {
-    let dst_path = validate_and_normalize_path(to_unix_str(dst_path))?;
+    let dst_path = dst_path.to_path_buf();
     repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
         add_stored_version_file_locked(&workspace, &dst_path, file_hash, size, lines, &guard).await
     })
@@ -250,7 +247,6 @@ impl VersionFileToStage {
     where
         F: Future<Output = Result<InspectedVersionFile, OxenError>>,
     {
-        let dst_path = validate_and_normalize_path(to_unix_str(dst_path))?;
         let node = CommittedFiles::get(committed, &dst_path).await?;
         if node.as_ref().is_some_and(|node| *node.hash() == hash) {
             // The upload restores a committed version file the store has lost.
@@ -1283,8 +1279,7 @@ async fn p_add_file(workspace: &Workspace, path: &Path) -> Result<(), OxenError>
             );
             return Ok(None);
         }
-        let file_path = validate_and_normalize_path(to_unix_str(relative_path))?;
-        let parent_path = file_path.parent().unwrap_or(Path::new(""));
+        let parent_path = relative_path.parent().unwrap_or(Path::new(""));
         let dirs = CommitMerkleTree::dir_hashes(&ws.base_repo, &ws.commit)?;
         let maybe_dir_node =
             get_dir_with_children(&ws.base_repo, &ws.commit, parent_path, Some(&dirs))?;

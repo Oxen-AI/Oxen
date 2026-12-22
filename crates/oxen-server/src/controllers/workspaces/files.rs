@@ -153,7 +153,7 @@ pub async fn add(req: HttpRequest, payload: Multipart) -> Result<HttpResponse, O
     let workspace_id = path_param(&req, "workspace_id")?.to_string();
     let repo = get_repo_async(app_data, &namespace, &repo_name).await?;
     let _write = repo_locks::begin_write(&repo)?;
-    let directory = util::fs::linux_path_str(path_param(&req, "path")?);
+    let directory = path_param(&req, "path")?.to_string();
 
     let Some(workspace) = repositories::workspaces::get_async(&repo, &workspace_id).await? else {
         return Ok(HttpResponse::NotFound()
@@ -425,7 +425,6 @@ async fn save_parts(
         // absolute paths and `..` traversal from either the untrusted `directory` or the filename,
         // and collapsing an empty or `.` directory to the workspace root. The client reconciles
         // against the same helper.
-        let filename = &util::fs::linux_path_str(filename);
         let dst_path =
             util::fs::workspace_staged_path(directory, Path::new(filename)).map_err(|e| {
                 OxenHttpError::BadRequest(
@@ -1302,14 +1301,16 @@ mod tests {
             }
         }
 
-        let path = workspace.workspace_repo.path.join("notes");
-        write_to_path(&path, "new")?;
-        let added = workspaces::files::add(workspace, path).await;
-        assert!(
-            matches!(&added, Err(OxenError::FileFolderConflict(path)) if path.to_string() == "notes"),
-            "{added:?}"
-        );
-        assert_eq!(staged()?, before);
+        for (name, conflict) in [("notes", "notes"), (r"hello.txt\child", "hello.txt")] {
+            let path = workspace.workspace_repo.path.join(name);
+            write_to_path(&path, "new")?;
+            let added = workspaces::files::add(workspace, path).await;
+            assert!(
+                matches!(&added, Err(OxenError::FileFolderConflict(path)) if path.to_string() == conflict),
+                "{added:?}"
+            );
+            assert_eq!(staged()?, before);
+        }
 
         let resp = call_service(&app, gzip_request(gzip_body(&with_corrupt))).await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
