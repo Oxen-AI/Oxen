@@ -100,7 +100,7 @@ pub use crate::core::v_latest::data_frames::schemas::add_column_metadata;
 #[cfg(test)]
 mod tests {
     use crate::error::OxenError;
-    use crate::model::Schema;
+    use crate::model::{Commit, Schema};
     use crate::test;
     use crate::util;
     use crate::{command, repositories};
@@ -238,6 +238,13 @@ mod tests {
                 .join("train")
                 .join("bounding_box.csv");
             let bbox_path = repo.path.join(&bbox_file);
+            // Reads through `list`, which walks down from the commit's root, so a commit that left the
+            // csv unreachable fails here.
+            let committed = |commit: &Commit| -> Result<Schema, OxenError> {
+                Ok(repositories::data_frames::schemas::list(&repo, commit)?
+                    .remove(&bbox_file)
+                    .expect("the commit holds the csv's schema"))
+            };
             let get_staged = || -> Result<Schema, OxenError> {
                 Ok(
                     repositories::data_frames::schemas::get_staged(&repo, &bbox_file)?
@@ -294,7 +301,7 @@ mod tests {
 
             // Adding the unchanged file again keeps its staged schema change
             repositories::add(&repo, &bbox_path).await?;
-            assert_eq!(get_staged()?.metadata, Some(schema_metadata));
+            assert_eq!(get_staged()?.metadata, Some(schema_metadata.to_owned()));
 
             // Update the schema
             let min_x_metadata = json!({
@@ -317,7 +324,12 @@ mod tests {
             assert_eq!(schema.fields[2].metadata, Some(min_x_metadata.to_owned()));
 
             // Commit the schema again
-            repositories::commit(&repo, "Updating the bounding box schema")?;
+            let commit = repositories::commit(&repo, "Updating the bounding box schema")?;
+            assert_eq!(
+                committed(&commit)?.metadata,
+                Some(schema_metadata),
+                "schema metadata added to the committed csv, two directories deep, is committed"
+            );
 
             // Update the schema
             let width_metadata = json!({
@@ -338,10 +350,15 @@ mod tests {
             // these were added in the previous commits, so they should still be there
             assert_eq!(schema.fields[0].metadata, Some(file_metadata.to_owned()));
             assert_eq!(schema.fields[2].metadata, Some(min_x_metadata));
-            assert_eq!(schema.fields[4].metadata, Some(width_metadata));
+            assert_eq!(schema.fields[4].metadata, Some(width_metadata.to_owned()));
 
             // Commit the schema, then add a new column to the data frame
-            repositories::commit(&repo, "Adding metadata to width column")?;
+            let commit = repositories::commit(&repo, "Adding metadata to width column")?;
+            assert_eq!(
+                committed(&commit)?.fields[4].metadata,
+                Some(width_metadata),
+                "column metadata added to the committed csv, two directories deep, is committed"
+            );
             command::df::add_column(&bbox_path, "new_column:0:i32").await?;
             repositories::add(&repo, &bbox_path).await?;
 

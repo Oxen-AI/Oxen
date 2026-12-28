@@ -202,7 +202,6 @@ pub fn add_schema_metadata(
     let key = path.to_string_lossy();
 
     let staged_merkle_tree_node = db.get(key.as_bytes())?;
-    let mut staged_nodes: HashMap<PathBuf, StagedMerkleTreeNode> = HashMap::new();
 
     let mut file_node = if let Some(staged_merkle_tree_node) = staged_merkle_tree_node {
         let staged_merkle_tree_node: StagedMerkleTreeNode =
@@ -215,31 +214,8 @@ pub fn add_schema_metadata(
                 "Cannot add metadata, no commits found.",
             ));
         };
-        let Some(file_node) = repositories::tree::get_file_by_path(repo, &commit, path)? else {
-            return Err(OxenError::path_does_not_exist(path));
-        };
-        let node = repositories::tree::get_node_by_path(repo, &commit, path)?.unwrap();
-        let mut parent_id = node.parent_id;
-        let mut dir_path = path.to_path_buf();
-        while let Some(current_parent_id) = parent_id {
-            if current_parent_id == MerkleHash::new(0) {
-                break;
-            }
-            let mut parent_node = MerkleTreeNode::from_hash(repo, &current_parent_id)?;
-            parent_id = parent_node.parent_id;
-            let EMerkleTreeNode::Directory(mut dir_node) = parent_node.node.clone() else {
-                continue;
-            };
-            dir_path = dir_path.parent().unwrap().to_path_buf();
-            dir_node.set_name(dir_path.to_string_lossy());
-            parent_node.node = EMerkleTreeNode::Directory(dir_node);
-            let staged_parent_node = StagedMerkleTreeNode {
-                status: StagedEntryStatus::Modified,
-                node: parent_node,
-            };
-            staged_nodes.insert(dir_path.clone(), staged_parent_node);
-        }
-        file_node
+        repositories::tree::get_file_by_path(repo, &commit, path)?
+            .ok_or_else(|| OxenError::path_does_not_exist(path))?
     };
 
     // Update the metadata
@@ -257,15 +233,6 @@ pub fn add_schema_metadata(
         status: StagedEntryStatus::Modified,
         node: staged_entry_node.clone(),
     };
-
-    for (path, staged_node) in staged_nodes.iter() {
-        let key = path.to_string_lossy();
-        let mut buf = Vec::new();
-        staged_node
-            .serialize(&mut Serializer::new(&mut buf))
-            .unwrap();
-        db.put(key.as_bytes(), &buf)?;
-    }
 
     let oxen_metadata = &file_node.metadata();
     let oxen_metadata_hash = util::hasher::maybe_get_metadata_hash(oxen_metadata)?;
@@ -307,7 +274,6 @@ pub fn add_column_metadata(
     let key = path.to_string_lossy();
 
     let staged_merkle_tree_node = db.get(key.as_bytes())?;
-    let mut staged_nodes: HashMap<PathBuf, StagedMerkleTreeNode> = HashMap::new();
 
     let mut is_new_file = false;
     let mut file_node = if let Some(staged_merkle_tree_node) = staged_merkle_tree_node {
@@ -323,36 +289,8 @@ pub fn add_column_metadata(
             ));
         };
         log::debug!("add_column_metadata: commit: {commit} path: {path:?}");
-        let Some(node) = repositories::tree::get_node_by_path(repo, &commit, &path)? else {
-            return Err(OxenError::basic_str(format!(
-                "path {path:?} not found in commit {commit:?}"
-            )));
-        };
-        let mut parent_id = node.parent_id;
-        let mut dir_path = path.clone();
-        while let Some(current_parent_id) = parent_id {
-            if current_parent_id == MerkleHash::new(0) {
-                break;
-            }
-            let mut parent_node = MerkleTreeNode::from_hash(repo, &current_parent_id)?;
-            parent_id = parent_node.parent_id;
-            let EMerkleTreeNode::Directory(mut dir_node) = parent_node.node.clone() else {
-                continue;
-            };
-            dir_path = dir_path.parent().unwrap().to_path_buf();
-            dir_node.set_name(dir_path.to_string_lossy());
-            parent_node.node = EMerkleTreeNode::Directory(dir_node);
-            let staged_parent_node = StagedMerkleTreeNode {
-                status: StagedEntryStatus::Modified,
-                node: parent_node,
-            };
-            staged_nodes.insert(dir_path.clone(), staged_parent_node);
-        }
-
-        let Some(file_node) = repositories::tree::get_file_by_path(repo, &commit, &path)? else {
-            return Err(OxenError::path_does_not_exist(&path));
-        };
-        file_node
+        repositories::tree::get_file_by_path(repo, &commit, &path)?
+            .ok_or_else(|| OxenError::path_does_not_exist(&path))?
     };
 
     // Update the column metadata
@@ -383,15 +321,6 @@ pub fn add_column_metadata(
         },
         node: MerkleTreeNode::from_file(file_node.clone()),
     };
-
-    for (path, staged_node) in staged_nodes.iter() {
-        let key = path.to_string_lossy();
-        let mut buf = Vec::new();
-        staged_node
-            .serialize(&mut Serializer::new(&mut buf))
-            .unwrap();
-        db.put(key.as_bytes(), &buf)?;
-    }
 
     let oxen_metadata = &file_node.metadata();
     let oxen_metadata_hash = util::hasher::maybe_get_metadata_hash(oxen_metadata)?;
