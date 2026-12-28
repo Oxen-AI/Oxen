@@ -185,7 +185,7 @@ tasks::spawn_blocking(move || {
 
 This works, but it ties up a blocking-pool worker on a network call — exactly what async exists to avoid. Allowed sparingly when the alternative significantly complicates the code; not allowed as a habit. If you find yourself reaching for it more than once or twice in a module, refactor toward the **Sandwich** or **Channel hand-off** pattern instead.
 
-The cost is much higher on the server (one of 512 shared blocking workers held while waiting on S3, potentially across many concurrent requests) than in the CLI (one request, plenty of slack). Treat it as a code smell in `oxen-server`; treat it as a pragmatic choice in `oxen`.
+The cost is much higher on the server (one of a worker's few blocking threads held while waiting on S3, potentially across many concurrent requests) than in the CLI (one request, plenty of slack). Treat it as a code smell in `oxen-server`; treat it as a pragmatic choice in `oxen`.
 
 ## Specific guidance for sync libraries
 
@@ -222,7 +222,7 @@ The CLI is structurally a request handler with exactly one request. The "don't t
 
 The server uses actix-web 4 with `#[actix_web::main]`, which expands to a current-thread Tokio runtime per worker (one worker per CPU). Consequences:
 
-- The blocking pool is still shared across all workers — `spawn_blocking` works the same way as it does anywhere else.
+- Each worker has a blocking pool of its own, which actix sizes at 512 divided by the CPU count (32 threads on 16 CPUs), so a request's `spawn_blocking` competes only with its own worker's, and a few requests holding threads can leave that worker none. Code that holds a blocking thread while it waits on work needing another can hang far sooner here than under the CLI's 512.
 - Handler futures do not have to be `Send` today (current-thread workers), but **write new code as if they did**. Any future move to a multi-threaded runtime (notably a migration to axum) will require it, and the sync-core / async-edge policy already eliminates the biggest hazard (`!Send` DB handles never crossing `.await` because they live inside `spawn_blocking`).
 - The escape hatch is a real code smell here: holding a blocking-pool worker on a network call can starve other requests' sync work. Use the **Sandwich** or **Channel hand-off** pattern instead.
 - **A request runs to completion even when its client goes away.** See [When the client resets its connection](#when-the-client-resets-its-connection).
