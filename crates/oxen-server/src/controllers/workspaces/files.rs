@@ -1322,9 +1322,12 @@ mod tests {
         }
 
         for (name, conflict) in [("notes", "notes"), (r"hello.txt\child", "hello.txt")] {
-            let path = workspace.workspace_repo.path.join(name);
-            write_to_path(&path, "new")?;
-            let added = workspaces::files::add(workspace, path).await;
+            // Neither is a file added beside the refused one
+            let paths = ["beside.txt", name].map(|name| workspace.workspace_repo.path.join(name));
+            for path in &paths {
+                write_to_path(path, "new")?;
+            }
+            let added = workspaces::files::add_many(workspace, paths.to_vec()).await;
             assert!(
                 matches!(&added, Err(OxenError::FileFolderConflict(path)) if path.to_string() == conflict),
                 "{added:?}"

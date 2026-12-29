@@ -675,14 +675,10 @@ async fn process_and_add_files(
     })
     .await??;
 
-    for filepath in &paths {
-        if let Some(ws) = workspace {
-            repositories::workspaces::files::add(ws, filepath).await?;
-        } else {
-            repositories::add(repo, filepath).await?;
-        }
+    match workspace {
+        Some(ws) => repositories::workspaces::files::add_many(ws, paths).await,
+        None => repositories::add::add_all(repo, paths).await,
     }
-    Ok(())
 }
 
 #[cfg(test)]

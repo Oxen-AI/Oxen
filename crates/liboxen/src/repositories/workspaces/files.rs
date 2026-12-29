@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 pub use crate::core::v_latest::workspaces::files::exists;
 
-pub use crate::core::v_latest::workspaces::files::add;
+pub use crate::core::v_latest::workspaces::files::{add, add_many};
 
 pub use crate::core::v_latest::workspaces::files::rm;
 
