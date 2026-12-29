@@ -126,6 +126,8 @@ mod tests {
                 zip.write_all(b"fake png data 1")?;
                 zip.start_file("image2.png", options).unwrap();
                 zip.write_all(b"fake png data 2")?;
+                zip.start_file("__MACOSX/image1.png", options).unwrap();
+                zip.write_all(b"resource fork")?;
                 zip.finish().unwrap();
             }
 
@@ -163,6 +165,8 @@ mod tests {
                 let options: zip::write::FileOptions<()> = zip::write::FileOptions::default();
                 zip.start_file("image3.png", options).unwrap();
                 zip.write_all(b"fake png data 3")?;
+                zip.start_file("__MACOSX/image1.png", options).unwrap();
+                zip.write_all(b"resource fork")?;
                 zip.finish().unwrap();
             }
             let (result, more) = tokio::join!(
@@ -199,6 +203,9 @@ mod tests {
                 let bytes = test::file_bytes(&remote_repo, branch_name, Path::new(path)).await?;
                 assert_eq!(bytes, contents, "{path}");
             }
+            let path = Path::new("images/__MACOSX/image1.png");
+            let entry = api::client::entries::get_entry(&remote_repo, path, branch_name).await?;
+            assert!(entry.is_none(), "{path:?} should not be committed");
 
             Ok(remote_repo)
         })
@@ -297,6 +304,18 @@ mod tests {
             let commit = result.unwrap();
             assert!(commit.message.contains("Upload test ZIP"));
 
+            // Only the archive's own __MACOSX entries are left out, not a directory it goes into
+            upload_zip(
+                &remote_repo,
+                branch_name,
+                "__MACOSX",
+                &zip_path,
+                "Test User",
+                "test@oxen.ai",
+                Some("Upload into __MACOSX"),
+            )
+            .await?;
+
             // A zip imported by URL is unzipped too
             let _zip_mock = server
                 .mock("GET", "/archives/test.zip")
@@ -318,13 +337,18 @@ mod tests {
                 ("images/image1.png", b"fake png data 1"),
                 ("images/image2.png", b"fake png data 2"),
                 ("images/nested/same_as_image1.png", b"fake png data 1"),
+                ("__MACOSX/image1.png", b"fake png data 1"),
                 ("from-url/image2.png", b"fake png data 2"),
                 ("from-url/nested/same_as_image1.png", b"fake png data 1"),
             ] {
                 let bytes = test::file_bytes(&remote_repo, branch_name, Path::new(path)).await?;
                 assert_eq!(bytes, contents, "{path}");
             }
-            for path in ["images/__MACOSX/image1.png", "images/test.zip"] {
+            for path in [
+                "images/__MACOSX/image1.png",
+                "from-url/__MACOSX/image1.png",
+                "images/test.zip",
+            ] {
                 let entry =
                     api::client::entries::get_entry(&remote_repo, path, branch_name).await?;
                 assert!(entry.is_none(), "{path} should not be committed");

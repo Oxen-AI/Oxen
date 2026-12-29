@@ -832,8 +832,6 @@ pub async fn upload_zip(
         for temp_file in &temp_files {
             files.extend(decompress_zip(&temp_file.temp_file_path)?);
         }
-        // macOS keeps resource forks in an archive's __MACOSX directories
-        files.retain(|file| !file.iter().any(|component| component == "__MACOSX"));
         Ok::<_, OxenError>(files)
     })
     .await??;
@@ -1128,8 +1126,8 @@ pub async fn save_stream(
     Ok(full_dir)
 }
 
-/// Extracts the archive into the directory that holds it, then removes the archive whether or not
-/// extraction succeeded.
+/// Extracts the archive into the directory that holds it, leaving out the `__MACOSX` directories
+/// where macOS keeps resource forks, then removes the archive whether or not extraction succeeded.
 /// Blocks.
 pub fn decompress_zip(zip_filepath: &PathBuf) -> Result<Vec<PathBuf>, OxenError> {
     let extracted = extract_zip(zip_filepath);
@@ -1138,6 +1136,11 @@ pub fn decompress_zip(zip_filepath: &PathBuf) -> Result<Vec<PathBuf>, OxenError>
     let files = extracted?;
     removed?;
     Ok(files)
+}
+
+/// Whether the zip entry `name` is in a `__MACOSX` directory, which is never extracted.
+fn is_macos_metadata(name: &Path) -> bool {
+    name.iter().any(|part| part == "__MACOSX")
 }
 
 fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
@@ -1159,6 +1162,9 @@ fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
         })?;
         // Refuse the whole archive before anything is written if any entry would be refused.
         util::fs::normalize_relative_path(&name)?;
+        if is_macos_metadata(&name) {
+            continue;
+        }
 
         let uncompressed_size = zip_file.size();
         let compressed_size = zip_file.compressed_size();
@@ -1206,6 +1212,9 @@ fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
         let mut zipfile_name = zip_file.mangled_name().map_err(|e| {
             OxenError::basic_str(format!("Failed to read the name of zip entry {i}: {e}"))
         })?;
+        if is_macos_metadata(&zipfile_name) {
+            continue;
+        }
 
         // Sanitize filename
         if let Some(zipfile_name_str) = zipfile_name.to_str()
