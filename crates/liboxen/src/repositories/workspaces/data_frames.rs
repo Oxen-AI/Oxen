@@ -339,17 +339,24 @@ pub(crate) fn retire_indexes(
 
 /// Whether `workspace` has a data frame index [`retire_indexes`] would drop if its file changed.
 fn has_retirable_index(workspace: &Workspace) -> Result<bool, OxenError> {
-    let indexes_dir = duckdb_indexes_dir(&workspace.dir());
-    if !indexes_dir.exists() {
-        return Ok(false);
-    }
-    for index_dir in std::fs::read_dir(&indexes_dir)? {
-        let db_path = index_dir?.path().join("db");
+    for db_path in table_db_paths(&workspace.dir())? {
         if is_retirable(&sources_at(&db_path, false)?.0) {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+/// The DuckDB file of each data frame table in the workspace directory `workspace_dir`.
+pub(crate) fn table_db_paths(workspace_dir: &Path) -> Result<Vec<PathBuf>, OxenError> {
+    let indexes_dir = duckdb_indexes_dir(workspace_dir);
+    if !indexes_dir.exists() {
+        return Ok(Vec::new());
+    }
+    Ok(util::fs::list_dirs_in_dir(&indexes_dir)?
+        .into_iter()
+        .map(|table_dir| table_dir.join("db"))
+        .collect())
 }
 
 /// Whether a table with `sources` counts as indexed from whatever file is at its path: one that

@@ -13,6 +13,7 @@ Find the rows whose versions include the release you are upgrading to. `TBD` mea
 | 0.60.0 to TBD | Server, S3 backend | [Copy an S3-backed repository's objects to its UUID prefix](#copy-an-s3-backed-repositorys-objects-to-its-uuid-prefix) |
 | 0.60.0 to TBD | Server | [Move a namespace called `repo`](#move-a-namespace-called-repo) |
 | 0.61.0 to TBD | Server | [Move repositories to the directory their UUID places them in](#move-repositories-to-the-directory-their-uuid-places-them-in) |
+| 0.73.0 to TBD | CLI, server | [Rebuild workspace data frame tables left in an older format](#rebuild-workspace-data-frame-tables-left-in-an-older-format) |
 
 ## Move a repository's Merkle nodes to LMDB
 
@@ -126,6 +127,27 @@ oxen-server place-repositories-by-uuid
 ```
 
 It moves each repository whose config records its `repo_uuid`, removes a namespace directory once its last repository has moved out, and prints a line for every repository it leaves where it is, saying why and what to do about it. The usual reasons are a repository with no `[identity]` section, which the [identity backfill](#record-identity-for-repositories-that-predate-it) gives one, and a name missing from the name table, which `oxen-server seed-name-table` records. Fix those and run it again until it prints `every_repository_moved=true`. A repository that has moved is left alone, so running it again is safe.
+
+## Rebuild workspace data frame tables left in an older format
+
+**Versions:** 0.73.0 to TBD. **Applies to:** CLI and server.
+
+A workspace keeps an editable table of each data frame indexed in it. Releases before 0.52.0 wrote that table in a format later releases cannot edit, and an interrupted index can leave one unfinished too. Through 0.73.0 a workspace commit that meets such a table rebuilds it, and from 0.74.0 the commit fails instead, so run the required `rebuild_legacy_staged_tables` migration before upgrading to 0.74.0. It rebuilds each such table at a path an editable workspace stages, keeping the staged edits, and removes the rest, which can no longer be edited or exported. It moves a staged table it cannot rebuild to the workspace's `.oxen/mods/duckdb_quarantine/` directory, where nothing reads it but its staged edits can be recovered by hand, and removes every such table of a workspace that does not load. The CLI refuses most commands in a local repository holding one until the migration has run, and prints the command to run from the repository's root:
+
+```bash
+RUST_LOG=warn oxen migrate up rebuild_legacy_staged_tables .
+```
+
+A self-hosted server holds the workspaces made through it, so stop the server and run the migration over every repository in the sync directory, using the `oxen` CLI from the same release:
+
+```bash
+for repo in "$SYNC_DIR"/*/*/ "$SYNC_DIR"/repo/*/*/*/; do
+  [ -d "$repo.oxen" ] || continue
+  RUST_LOG=warn oxen migrate up rebuild_legacy_staged_tables "$repo"
+done
+```
+
+`RUST_LOG=warn` prints a warning for each staged table it quarantines, with where it went. It leaves alone a table it cannot read, and fails, listing each workspace and its error, when it can neither rebuild nor remove a workspace's tables. A repository with nothing left to rebuild is left unchanged, so the loop is safe to rerun.
 
 ## Maintaining this page
 

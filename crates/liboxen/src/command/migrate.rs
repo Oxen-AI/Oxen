@@ -13,6 +13,9 @@ pub use m20260824_backfill_workspace_created_at::BackfillWorkspaceCreatedAtMigra
 
 pub mod m20260930_place_repository_by_uuid;
 pub use m20260930_place_repository_by_uuid::PlaceRepositoryByUuidMigration;
+
+pub mod m20261229_rebuild_legacy_staged_tables;
+pub use m20261229_rebuild_legacy_staged_tables::RebuildLegacyStagedTablesMigration;
 use serde::{Deserialize, Serialize};
 use strum::{Display, EnumString, IntoStaticStr, VariantNames};
 
@@ -90,11 +93,12 @@ pub trait Migrate: Send + Sync {
 /// (`POST /api/repos/:ns/:name/migrations/:migration_name`) to look up a
 /// migration by name at runtime. New migrations **MUST** be listed here
 /// for the [`all_migrations`] function to work properly.
-pub const ALL_MIGRATIONS: [&dyn Migrate; 4] = [
+pub const ALL_MIGRATIONS: [&dyn Migrate; 5] = [
     &AddWorkspaceNameIndexMigration,
     &BackfillRepoIdentityMigration,
     &BackfillWorkspaceCreatedAtMigration,
     &PlaceRepositoryByUuidMigration,
+    &RebuildLegacyStagedTablesMigration,
 ];
 
 /// Maps a registered migration's name to its implementation.
