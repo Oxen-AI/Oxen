@@ -368,10 +368,10 @@ pub async fn mergeability(req: HttpRequest) -> Result<HttpResponse, OxenHttpErro
     ),
     responses(
         (status = 200, description = "Workspace committed successfully", body = CommitResponse),
-        (status = 400, description = "Invalid request body, or a staged data frame would be committed with no columns (error type `empty_data_frame`)"),
+        (status = 400, description = "Invalid request body"),
         (status = 404, description = "Workspace or branch not found"),
         (status = 409, description = "Conflict — a staged file also changed on the target branch since the workspace's base commit"),
-        (status = 422, description = "Unprocessable Entity — the commit failed for another reason"),
+        (status = 422, description = "Unprocessable Entity: a staged data frame would be committed with no columns (error type `empty_data_frame`), or the commit failed for another reason"),
         (status = 429, description = "Too Many Requests: another commit already holds this commit's id, or another write moved the branch while this commit was being written, so retry after the Retry-After delay")
     )
 )]
