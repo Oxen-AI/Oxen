@@ -949,17 +949,12 @@ fn process_add_file(
     })))
 }
 
-/// Stage each of `files`, whose statuses are against `workspace`'s commit, in its staged db as
-/// [`stage_version_file`] does, marking a merge conflict at its path resolved. `dirs` holds that
-/// commit's directories. Every path is checked, and the files are inspected in parallel, before any
-/// is staged, so one that would be both a file and a folder, or that can't be read, leaves nothing
-/// staged. An error while staging one stops the rest, leaving the files before it staged. Blocks.
+/// Stage each of `files`, whose statuses are against `workspace`'s commit and whose paths
+/// [`check_file_paths`] allows, in its staged db as [`stage_version_file`] does, marking a merge
+/// conflict at its path resolved. A file that can't be read fails the call with nothing staged. An
+/// error while staging one stops the rest, leaving the files before it staged. Blocks.
 /// TODO: Migrate all staged db actions to use the manager
-pub(super) fn stage_files(
-    workspace: &Workspace,
-    files: Vec<FileStatus>,
-    dirs: &HashMap<PathBuf, MerkleHash>,
-) -> Result<(), OxenError> {
+pub(super) fn stage_files(workspace: &Workspace, files: Vec<FileStatus>) -> Result<(), OxenError> {
     if files.is_empty() {
         return Ok(());
     }
@@ -968,27 +963,13 @@ pub(super) fn stage_files(
         .into_iter()
         .map(|conflict| conflict.merge_entry.path)
         .collect();
-    let staged_db_manager = get_staged_db_manager(repo)?;
-    {
-        let db = staged_db_manager.lock_for_write();
-        let paths = files
-            .iter()
-            .map(|file| {
-                let path = path_relative_to_dir(&file.data_path, &repo.path)?;
-                fs::validate_and_normalize_path(fs::to_unix_str(&path))
-            })
-            .collect::<Result<Vec<_>, OxenError>>()?;
-        let mut is_file = paths.iter().map(|path| (path.as_path(), true)).collect();
-        for path in &paths {
-            check_file_path(&workspace.base_repo, &db, path, dirs, &mut is_file)?;
-        }
-    }
     let files = files
         .into_par_iter()
         .map(|file| file_to_stage(&repo.path, file, &merge_conflicts))
         .collect::<Result<Vec<_>, OxenError>>()?;
 
     let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
+    let staged_db_manager = get_staged_db_manager(repo)?;
     for (file, resolves_conflict) in files {
         if resolves_conflict {
             log::debug!("merge conflict resolved: {:?}", file.dst_path());
@@ -1077,6 +1058,41 @@ fn check_file_path<'a>(
     Ok(())
 }
 
+/// For each of `paths`, relative to `workspace`'s directory and in order, the error that refuses a
+/// file there, if any: the path is invalid, or would be both a file and a folder given the commit's
+/// directories `dirs`, the staged changes, and the other `paths`. Fails as a whole when the staged
+/// db can't be opened. Call under the workspace lock. Blocks.
+pub(super) fn check_file_paths(
+    workspace: &Workspace,
+    paths: &[PathBuf],
+    dirs: &HashMap<PathBuf, MerkleHash>,
+) -> Result<Vec<Result<(), OxenError>>, OxenError> {
+    // A name whose backslashes hide a `..` would commit with it in its path
+    let paths: Vec<_> = paths
+        .iter()
+        .map(|path| fs::validate_and_normalize_path(fs::to_unix_str(path)))
+        .collect();
+    let mut is_file = paths
+        .iter()
+        .flatten()
+        .map(|path| (path.as_path(), true))
+        .collect();
+    let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
+    let db = staged_db_manager.lock_for_write();
+    let conflicts: Vec<_> = paths
+        .iter()
+        .map(|path| match path {
+            Ok(path) => check_file_path(&workspace.base_repo, &db, path, dirs, &mut is_file),
+            Err(_) => Ok(()),
+        })
+        .collect();
+    Ok(paths
+        .into_iter()
+        .zip(conflicts)
+        .map(|(path, conflict)| path.and(conflict))
+        .collect())
+}
+
 /// Return only the conflicting files if any conflict or `check_only` is set.
 /// Otherwise stage each file and return its destination path, hash, and result.
 /// Fails as a whole when the workspace's staged db can't be opened or the staging panics, either of
@@ -1092,36 +1108,20 @@ pub(super) async fn stage_version_files(
     }
     let workspace = workspace.clone();
     tasks::spawn_blocking(move || {
-        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
-        {
-            let db = staged_db_manager.lock_for_write();
-            let repo = &workspace.base_repo;
-            let mut refused = vec![];
-            let mut paths = vec![];
-            for file in &files {
-                let path = path_relative_to_dir(file.dst_path(), &repo.path)?;
-                // A name whose backslashes hide a `..` would commit with it in its path.
-                match fs::validate_and_normalize_path(fs::to_unix_str(path)) {
-                    Ok(path) => paths.push((file, path)),
-                    Err(err) => {
-                        refused.push((file.dst_path().to_path_buf(), file.hash(), Err(err)))
-                    }
-                }
-            }
-            let mut is_file = paths
-                .iter()
-                .map(|(_, path)| (path.as_path(), true))
-                .collect();
-            for (file, path) in &paths {
-                let result = check_file_path(repo, &db, path, &committed.dir_hashes, &mut is_file);
-                if result.is_err() {
-                    refused.push((file.dst_path().to_path_buf(), file.hash(), result));
-                }
-            }
-            if check_only || !refused.is_empty() {
-                return Ok(refused);
-            }
+        let paths = files
+            .iter()
+            .map(|file| path_relative_to_dir(file.dst_path(), &workspace.base_repo.path))
+            .collect::<Result<Vec<_>, OxenError>>()?;
+        let refused: Vec<_> = files
+            .iter()
+            .zip(check_file_paths(&workspace, &paths, &committed.dir_hashes)?)
+            .filter(|(_, checked)| checked.is_err())
+            .map(|(file, checked)| (file.dst_path().to_path_buf(), file.hash(), checked))
+            .collect();
+        if check_only || !refused.is_empty() {
+            return Ok(refused);
         }
+        let staged_db_manager = get_staged_db_manager(&workspace.workspace_repo)?;
         let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
         Ok(files
             .into_iter()

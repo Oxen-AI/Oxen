@@ -29,8 +29,8 @@ use crate::core::staged::staged_db_manager::{
     live_staged_db_manager, read_from_db, staged_entries_under,
 };
 use crate::core::v_latest::add::{
-    FileStatus, get_file_node, stage_files, stage_version_files, status_against_node,
-    version_file_node,
+    FileStatus, check_file_paths, get_file_node, stage_files, stage_version_files,
+    status_against_node, version_file_node,
 };
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::core::v_latest::workspaces::data_frames::IndexReplacement;
@@ -67,10 +67,11 @@ pub async fn add(workspace: &Workspace, filepath: impl AsRef<Path>) -> Result<Pa
     util::fs::path_relative_to_dir(filepath, &workspace.workspace_repo.path)
 }
 
-/// Store the version files of the files at `paths`, which are in `workspace`'s directory, then stage
-/// them all. A path with no file at it, such as a directory, is skipped. A file that can't be read
-/// or stored, or that would make a path both a file and a folder, fails the call with nothing
-/// staged, while an error once staging has begun can leave some of them staged.
+/// Store the version files of the files at `paths`, which are in `workspace`'s directory, then
+/// stage them all. A path with no file at it, such as a directory, is skipped. A path that is
+/// invalid, or that would be both a file and a folder, fails the call with nothing stored or
+/// staged, and a file that can't be read or stored fails it with nothing staged. An error once
+/// staging has begun can leave some of them staged.
 pub async fn add_many(workspace: &Workspace, paths: Vec<PathBuf>) -> Result<(), OxenError> {
     repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
         add_many_locked(&workspace, paths, &guard).await
@@ -1271,9 +1272,8 @@ async fn add_many_locked(
 ) -> Result<(), OxenError> {
     let mtime_tolerance = workspace.base_repo.mtime_tolerance().await;
     let ws = workspace.clone();
-    let (files, dirs) =
-        tasks::spawn_blocking(move || statuses_against_commit(&ws, &paths, mtime_tolerance))
-            .await??;
+    let files =
+        tasks::spawn_blocking(move || checked_statuses(&ws, &paths, mtime_tolerance)).await??;
 
     // A file the commit has at its path is stored only when the store has lost the commit's copy.
     let version_store = workspace.base_repo.version_store();
@@ -1296,18 +1296,19 @@ async fn add_many_locked(
     store_all_versions_from_paths(&*version_store, to_store).await?;
 
     let workspace = workspace.clone();
-    tasks::spawn_blocking(move || stage_files(&workspace, files, &dirs)).await?
+    tasks::spawn_blocking(move || stage_files(&workspace, files)).await?
 }
 
 /// The status of the file at each of `paths` against `workspace`'s commit, leaving out a path with
-/// no file at it, and the commit's directories, which are empty when no path has a file. Blocks
-/// while it hashes the files in parallel.
-fn statuses_against_commit(
+/// no file at it. Fails before any is hashed when [`check_file_paths`] refuses one. Blocks while it
+/// hashes them in parallel.
+fn checked_statuses(
     workspace: &Workspace,
     paths: &[PathBuf],
     mtime_tolerance: Duration,
-) -> Result<(Vec<FileStatus>, HashMap<PathBuf, MerkleHash>), OxenError> {
+) -> Result<Vec<FileStatus>, OxenError> {
     let root = &workspace.workspace_repo.path;
+    let mut relative_paths = vec![];
     // Grouped by directory, so each directory's committed files are read once
     let mut by_dir: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     for path in paths {
@@ -1322,13 +1323,17 @@ fn statuses_against_commit(
         }
         let dir = relative_path.parent().unwrap_or(Path::new(""));
         by_dir.entry(dir.to_path_buf()).or_default().push(data_path);
+        relative_paths.push(relative_path);
     }
     if by_dir.is_empty() {
-        return Ok((vec![], HashMap::new()));
+        return Ok(vec![]);
     }
 
     let (repo, commit) = (&workspace.base_repo, &workspace.commit);
     let dir_hashes = CommitMerkleTree::dir_hashes(repo, commit)?;
+    for checked in check_file_paths(workspace, &relative_paths, &dir_hashes)? {
+        checked?;
+    }
     let statuses: Vec<Vec<FileStatus>> = by_dir
         .into_par_iter()
         .map(|(dir, files)| {
@@ -1343,7 +1348,7 @@ fn statuses_against_commit(
                 .collect()
         })
         .collect::<Result<_, OxenError>>()?;
-    Ok((statuses.into_iter().flatten().collect(), dir_hashes))
+    Ok(statuses.into_iter().flatten().collect())
 }
 
 fn p_rm(workspace: &Workspace, path: &Path) -> Result<Vec<ErrorFileInfo>, OxenError> {

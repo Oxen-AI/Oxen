@@ -1322,10 +1322,10 @@ mod tests {
         }
 
         for (name, conflict) in [("notes", "notes"), (r"hello.txt\child", "hello.txt")] {
-            // Neither is a file added beside the refused one
+            // Refusing one file leaves the file added with it unstaged and unstored too
             let paths = ["beside.txt", name].map(|name| workspace.workspace_repo.path.join(name));
             for path in &paths {
-                write_to_path(path, "new")?;
+                write_to_path(path, "refused")?;
             }
             let added = workspaces::files::add_many(workspace, paths.to_vec()).await;
             assert!(
@@ -1333,6 +1333,8 @@ mod tests {
                 "{added:?}"
             );
             assert_eq!(staged()?, before);
+            let refused_hash = util::hasher::hash_buffer(b"refused");
+            assert!(!repo.version_store().version_exists(&refused_hash).await?);
         }
 
         let resp = call_service(&app, gzip_request(gzip_body(&with_corrupt))).await;
