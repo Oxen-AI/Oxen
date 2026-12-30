@@ -51,8 +51,8 @@ pub fn write_conflicts_to_disk(
     merge::write_merge_heads(repo, merge_commit, base_commit)
 }
 
-/// Mark each conflict at `paths` resolved, in one synced write, so every resolution is durable when
-/// this returns. A path without an unresolved conflict is skipped.
+/// Mark each conflict at `paths` resolved, durably by the time this returns. A path without an
+/// unresolved conflict is skipped.
 pub(crate) fn mark_conflicts_as_resolved_in_db(
     repo: &LocalRepository,
     paths: &[PathBuf],
@@ -70,7 +70,8 @@ pub(crate) fn mark_conflicts_as_resolved_in_db(
             batch.delete(path.as_bytes());
         }
     }
-    write_synced(&db, batch)
+    write_synced(&db, batch)?;
+    sync_filesystem(&db_path)
 }
 
 /// Mark each resolved conflict of the merge in progress at or under one of `paths` unresolved
