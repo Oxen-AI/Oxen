@@ -132,10 +132,18 @@ It moves each repository whose config records its `repo_uuid`, removes a namespa
 
 **Versions:** 0.73.0 to TBD. **Applies to:** CLI and server.
 
-A workspace keeps an editable table of each data frame indexed in it. Releases before 0.52.0 wrote that table in a format later releases cannot edit, and an interrupted index can leave one unfinished too. Through 0.73.0 a workspace commit that meets such a table rebuilds it, and from 0.74.0 the commit fails instead, so run the required `rebuild_legacy_staged_tables` migration before upgrading to 0.74.0. It rebuilds each such table at a path an editable workspace stages, keeping the staged edits, and removes the rest, which can no longer be edited or exported. It moves a staged table it cannot rebuild to the workspace's `.oxen/mods/duckdb_quarantine/` directory, where nothing reads it but its staged edits can be recovered by hand, and removes every such table of a workspace that does not load. The CLI refuses most commands in a local repository holding one until the migration has run, and prints the command to run from the repository's root:
+A workspace keeps an editable table of each data frame indexed in it. Releases before 0.52.4 wrote that table in formats later releases cannot edit, and an interrupted index can leave one unfinished too. Before 0.74.0 a workspace commit that meets such a table rebuilds it, and from 0.74.0 the commit fails instead, so run the required `rebuild_legacy_staged_tables` migration before upgrading to 0.74.0. For each such table, it does one of these:
+
+- Rebuilds it, keeping the staged edits, when an editable workspace stages its data frame.
+- Removes it when no commit can export it: its data frame isn't staged, its directory holds no workspace config, or a later upload replaced the data frame's file and no row of the table was edited.
+- Leaves it where it is and fails, listing it or its workspace with the error, when it cannot be rebuilt, an upload replaced the file but the table may hold row edits, or its workspace or staged entry fails to load. Fix the cause and run the migration again. For a replaced file, upload it to the workspace again, which drops the table and its row edits. To give up everything a workspace stages, delete its directory.
+
+It skips read-only workspaces, and leaves alone a table it cannot read, with a warning that `RUST_LOG=warn` shows. Once a repository has no such table left, a file in its `.oxen` directory records that, and it is not checked again.
+
+The CLI refuses most commands in a local repository holding one until the migration has succeeded, and prints the command to run from the repository's root:
 
 ```bash
-RUST_LOG=warn oxen migrate up rebuild_legacy_staged_tables .
+oxen migrate up rebuild_legacy_staged_tables .
 ```
 
 A self-hosted server holds the workspaces made through it, so stop the server and run the migration over every repository in the sync directory, using the `oxen` CLI from the same release:
@@ -147,7 +155,7 @@ for repo in "$SYNC_DIR"/*/*/ "$SYNC_DIR"/repo/*/*/*/; do
 done
 ```
 
-`RUST_LOG=warn` prints a warning for each staged table it quarantines, with where it went. It leaves alone a table it cannot read, and fails, listing each workspace and its error, when it can neither rebuild nor remove a workspace's tables. A repository with nothing left to rebuild is left unchanged, so the loop is safe to rerun.
+A repository with nothing left to rebuild is left unchanged, so the loop is safe to rerun.
 
 ## Maintaining this page
 

@@ -474,7 +474,7 @@ pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), Oxen
 /// exist only in tables already written to disk, so their spelling must not
 /// change even if a same-named live constant is later renamed or removed —
 /// `_oxen_diff_hash` already lost its constant entirely.
-const LEGACY_DIFF_STATUS_COL: &str = "_oxen_diff_status";
+pub(crate) const LEGACY_DIFF_STATUS_COL: &str = "_oxen_diff_status";
 const LEGACY_DIFF_HASH_COL: &str = "_oxen_diff_hash";
 
 /// Every column name Oxen has written internally to a staged DuckDB table, past
@@ -527,16 +527,11 @@ pub(crate) fn rebuild_preserving_rows(workspace: &Workspace, path: &Path) -> Res
     let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
     let extension = util::fs::extension_from_path(path);
 
-    let Some(parent) = db_path.parent().map(Path::to_path_buf) else {
-        return Err(OxenError::basic_str(format!(
-            "Failed to get parent directory for {db_path:?}"
-        )));
-    };
-
     // Export to a sibling temp file, then re-index it through the current
     // indexer. The intermediate carries the data frame's own extension so the
     // rebuilt table matches what committing and then re-indexing would produce.
-    let recover_path = parent.join(format!(".oxen-recover.{}.{extension}", std::process::id()));
+    let recover_path =
+        db_parent(&db_path)?.join(format!(".oxen-recover.{}.{extension}", std::process::id()));
     if !is_valid_export_extension(&recover_path) {
         return Err(OxenError::WorkspaceStaleStagedIndex(
             format!("Cannot recover staged data frame {path:?}: unsupported format {extension:?}.")

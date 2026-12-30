@@ -685,29 +685,13 @@ impl StagedDBManager {
         staged_entries_under(path, &self.staged_db.read())
     }
 
-    /// The path of each file staged to be kept, leaving out an entry that does not decode, since
-    /// older versions may have staged a corrupted one.
-    pub(crate) fn read_kept_file_paths(&self) -> Result<Vec<PathBuf>, OxenError> {
-        let mut paths = Vec::new();
-        for entry in self.staged_db.read().iterator(IteratorMode::Start) {
-            let (key, value) = entry?;
-            let path = PathBuf::from(str::from_utf8(&key)?);
-            match rmp_serde::from_slice::<StagedMerkleTreeNode>(&value) {
-                Ok(staged) => {
-                    if staged.status != StagedEntryStatus::Removed
-                        && matches!(staged.node.node, EMerkleTreeNode::File(_))
-                    {
-                        paths.push(path);
-                    }
-                }
-                Err(e) => tracing::warn!(
-                    oxen.file_path = %path.display(),
-                    exception.message = %e,
-                    "Skipped a staged entry that could not be decoded"
-                ),
-            }
-        }
-        Ok(paths)
+    /// The path of every staged entry, including one that does not decode.
+    pub(crate) fn read_staged_paths(&self) -> Result<Vec<PathBuf>, OxenError> {
+        self.staged_db
+            .read()
+            .iterator(IteratorMode::Start)
+            .map(|entry| Ok(PathBuf::from(str::from_utf8(&entry?.0)?)))
+            .collect()
     }
 
     /// The entry staged at `path`, wherever the writer keyed it (see `get_staged_value`), where
