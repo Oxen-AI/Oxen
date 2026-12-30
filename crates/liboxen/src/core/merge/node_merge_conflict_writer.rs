@@ -6,6 +6,7 @@ use crate::core::merge;
 use crate::core::merge::node_merge_conflict_db_reader::RESOLVED_KEY_PREFIX;
 use crate::error::OxenError;
 use crate::model::{Commit, LocalRepository, merge_conflict::NodeMergeConflict};
+use crate::util::fs::sync_filesystem;
 
 use rocksdb::{DB, IteratorMode, WriteBatch};
 
@@ -73,8 +74,8 @@ pub(crate) fn mark_conflicts_as_resolved_in_db(
 }
 
 /// Mark each resolved conflict of the merge in progress at or under one of `paths` unresolved
-/// again, in one synced write. Call before unstaging those paths, so that no interruption leaves a
-/// conflict resolved without its resolution.
+/// again, durably by the time this returns. Call before unstaging those paths, so that not even a
+/// power loss leaves a conflict resolved without its resolution.
 pub(crate) fn reopen_conflicts_in_db(
     repo: &LocalRepository,
     paths: &[PathBuf],
@@ -97,5 +98,6 @@ pub(crate) fn reopen_conflicts_in_db(
             batch.delete(&key);
         }
     }
-    write_synced(&db, batch)
+    write_synced(&db, batch)?;
+    sync_filesystem(&db_path)
 }
