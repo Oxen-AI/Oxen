@@ -1801,7 +1801,8 @@ mod tests {
         repositories::rm(repo, &RmOpts::from_path_recursive("dir")).await?;
         let result = repositories::merge::merge(repo, "feature").await;
         let err = result.expect_err("a staged removal must refuse the merge");
-        assert!(err.to_string().contains("dir/new.txt"), "{err}");
+        let refused = Path::new("dir").join("new.txt").display().to_string();
+        assert!(err.to_string().contains(&refused), "{err}");
         assert!(repo.path.join("gone.txt").exists() && !repo.path.join("new.csv").exists());
         assert!(!merge_marker::exists(repo).await?);
         get_staged_db_manager(repo)?.clear()?;
@@ -1818,7 +1819,8 @@ mod tests {
         util::fs::remove_file(repo.path.join("adds"))?;
         let result = repositories::merge::merge(repo, "feature").await;
         let err = result.expect_err("a staged file in a directory's place must refuse");
-        assert!(err.to_string().contains("adds/new.txt"), "{err}");
+        let refused = Path::new("adds").join("new.txt").display().to_string();
+        assert!(err.to_string().contains(&refused), "{err}");
         get_staged_db_manager(repo)?.clear()?;
         write("adds", "untracked")?;
         assert!(!merge_marker::exists(repo).await?);
