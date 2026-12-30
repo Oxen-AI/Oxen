@@ -685,22 +685,23 @@ pub async fn diff_tabular_file_nodes(
     match (file_1, file_2) {
         (Some(file_1), Some(file_2)) => {
             let version_store = repo.version_store();
-            let df_1 = tabular::read_version_df(
-                &version_store,
-                *file_1.hash(),
-                file_1.num_bytes(),
-                file_1.extension(),
-                &DFOpts::empty(),
-            )
-            .await?;
-            let df_2 = tabular::read_version_df(
-                &version_store,
-                *file_2.hash(),
-                file_2.num_bytes(),
-                file_2.extension(),
-                &DFOpts::empty(),
-            )
-            .await?;
+            let opts = DFOpts::empty();
+            let (df_1, df_2) = tokio::try_join!(
+                tabular::read_version_df(
+                    &version_store,
+                    *file_1.hash(),
+                    file_1.num_bytes(),
+                    file_1.extension(),
+                    &opts,
+                ),
+                tabular::read_version_df(
+                    &version_store,
+                    *file_2.hash(),
+                    file_2.num_bytes(),
+                    file_2.extension(),
+                    &opts,
+                ),
+            )?;
             let schema_1 = Schema::from_polars(df_1.schema());
             let schema_2 = Schema::from_polars(df_2.schema());
             validate_required_fields(schema_1, schema_2, keys.clone(), targets.clone())?;

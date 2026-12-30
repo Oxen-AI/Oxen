@@ -44,8 +44,10 @@ impl TabularDiffView {
         head_entry: &Option<FileNode>,
         df_opts: DFOpts,
     ) -> Result<TabularDiffView, OxenError> {
-        let base_df = TabularDiffWrapper::maybe_get_df_from_file_node(repo, base_entry).await;
-        let head_df = TabularDiffWrapper::maybe_get_df_from_file_node(repo, head_entry).await;
+        let (base_df, head_df) = tokio::join!(
+            TabularDiffWrapper::maybe_get_df_from_file_node(repo, base_entry),
+            TabularDiffWrapper::maybe_get_df_from_file_node(repo, head_entry),
+        );
 
         TabularDiffView::from_data_frames(base_df, head_df, df_opts).await
     }
