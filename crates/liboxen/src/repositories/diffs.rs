@@ -1528,17 +1528,17 @@ train/cat_2.jpg,cat,30.5,44.0,333,396
             }
 
             // An image, added in a commit, unchanged, then edited in the working tree
-            let image = Path::new("photos/photo.jpeg");
+            let image = &Path::new("photos").join("photo.jpeg");
             let image_path = repo.path.join(image);
             util::fs::create_dir_all(repo.path.join("photos"))?;
             util::fs::copy(test::test_img_file(), &image_path)?;
             repositories::add(&repo, &image_path).await?;
             let with_image = repositories::commit(&repo, "add an image")?;
-            for path in [image, Path::new("")] {
+            for path in [image.as_path(), Path::new("")] {
                 let files = undiffable(&oxen_diff(path, &many_bytes, &with_image).await?);
                 assert_eq!(
                     files.to_string(),
-                    "Binary files /dev/null and photos/photo.jpeg differ"
+                    format!("Binary files /dev/null and {} differ", image.display())
                 );
             }
             let result = oxen_diff(image, &with_image, &with_image).await?;
