@@ -149,7 +149,7 @@ serial_test = "4.0"
 sha2 = "0.11"
 signal-hook = "0.4"
 simdutf8 = "0.1.4"
-similar = "3.2.1"
+similar = "3.3.0"
 sql_query_builder = { version = "2.1.0", features = ["postgresql"] }
 sqlparser = { version = "0.63.0", features = ["visitor"] }
 strum = { version = "0.28", features = ["derive"] }
