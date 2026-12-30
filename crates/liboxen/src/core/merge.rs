@@ -23,7 +23,9 @@ pub(crate) fn write_merge_heads(
     merge_commit: &Commit,
     base_commit: &Commit,
 ) -> Result<(), OxenError> {
-    // MERGE_HEAD goes last, since its presence is what marks a merge in progress
+    // MERGE_HEAD goes last, since its presence is what marks a merge in progress. Writing ORIG_HEAD
+    // first also makes the staged entries and conflicts synced before this durable: it syncs the
+    // directory their databases are in, and on macOS drains the drive's cache.
     let hidden_dir = util::fs::oxen_hidden_dir(&repo.path);
     AtomicFile::new(hidden_dir.join(ORIG_HEAD_FILE)).write(base_commit.id.as_bytes())?;
     AtomicFile::new(hidden_dir.join(MERGE_HEAD_FILE)).write(merge_commit.id.as_bytes())

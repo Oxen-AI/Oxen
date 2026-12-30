@@ -1,6 +1,7 @@
 use crate::config::UserConfig;
 use crate::constants;
 use crate::core::db;
+use crate::core::db::key_val::kv_db::write_synced;
 pub use crate::core::merge::entry_merge_conflict_db_reader::EntryMergeConflictDBReader;
 pub use crate::core::merge::node_merge_conflict_db_reader::NodeMergeConflictDBReader;
 use crate::core::merge::node_merge_conflict_reader::NodeMergeConflictReader;
@@ -1567,7 +1568,8 @@ fn staged_among(
     Ok(blocked)
 }
 
-/// Stage what the merge branch changed, so the commit that finishes a conflicted merge has it.
+/// Stage what the merge branch changed, so the commit that finishes a conflicted merge has it. The
+/// staged entries are synced when this returns, so record the merge as stopped only after it.
 fn stage_entries(
     repo: &LocalRepository,
     analysis: &MergeConflictAnalysis,
@@ -1590,6 +1592,5 @@ fn stage_entries(
         batch.put(key.as_bytes(), rmp_serde::to_vec(&node)?);
     }
     let staged_db = get_staged_db_manager(repo)?;
-    staged_db.lock_for_write().write(batch)?;
-    Ok(())
+    write_synced(&staged_db.lock_for_write(), batch)
 }
