@@ -13,6 +13,7 @@ Find the rows whose versions include the release you are upgrading to. `TBD` mea
 | 0.60.0 to TBD | Server, S3 backend | [Copy an S3-backed repository's objects to its UUID prefix](#copy-an-s3-backed-repositorys-objects-to-its-uuid-prefix) |
 | 0.60.0 to TBD | Server | [Move a namespace called `repo`](#move-a-namespace-called-repo) |
 | 0.61.0 to TBD | Server | [Move repositories to the directory their UUID places them in](#move-repositories-to-the-directory-their-uuid-places-them-in) |
+| 0.73.0 to TBD | CLI, server | [Rebuild workspace data frame tables left in an older format](#rebuild-workspace-data-frame-tables-left-in-an-older-format) |
 
 ## Move a repository's Merkle nodes to LMDB
 
@@ -126,6 +127,35 @@ oxen-server place-repositories-by-uuid
 ```
 
 It moves each repository whose config records its `repo_uuid`, removes a namespace directory once its last repository has moved out, and prints a line for every repository it leaves where it is, saying why and what to do about it. The usual reasons are a repository with no `[identity]` section, which the [identity backfill](#record-identity-for-repositories-that-predate-it) gives one, and a name missing from the name table, which `oxen-server seed-name-table` records. Fix those and run it again until it prints `every_repository_moved=true`. A repository that has moved is left alone, so running it again is safe.
+
+## Rebuild workspace data frame tables left in an older format
+
+**Versions:** 0.73.0 to TBD. **Applies to:** CLI and server.
+
+A workspace keeps an editable table of each data frame indexed in it. Releases before 0.52.4 wrote that table in formats later releases cannot edit, and an interrupted index can leave one unfinished too. Before 0.74.0 a workspace commit that meets such a table rebuilds it, and from 0.74.0 the commit fails instead, so run the required `rebuild_legacy_staged_tables` migration before upgrading to 0.74.0. For each such table, it does one of these:
+
+- Rebuilds it, keeping the staged edits, when an editable workspace stages its data frame.
+- Removes it when no commit can export it: its data frame isn't staged, its directory holds no workspace config, or a later upload replaced the data frame's file and no row of the table was edited.
+- Leaves it where it is and fails, listing it or its workspace with the error, when it cannot be rebuilt, an upload replaced the file but the table may hold row edits, or its workspace or staged entry fails to load. Fix the cause and run the migration again. For a replaced file, upload it to the workspace again, which drops the table and its row edits. To give up everything a workspace stages, delete its directory.
+
+It skips read-only workspaces, and leaves alone a table it cannot read, with a warning that `RUST_LOG=warn` shows. Once a repository has no such table left, a file in its `.oxen` directory records that, and it is not checked again.
+
+The CLI refuses most commands in a local repository holding one until the migration has succeeded, and prints the command to run from the repository's root:
+
+```bash
+oxen migrate up rebuild_legacy_staged_tables .
+```
+
+A self-hosted server holds the workspaces made through it, so stop the server and run the migration over every repository in the sync directory, using the `oxen` CLI from the same release:
+
+```bash
+for repo in "$SYNC_DIR"/*/*/ "$SYNC_DIR"/repo/*/*/*/; do
+  [ -d "$repo.oxen" ] || continue
+  RUST_LOG=warn oxen migrate up rebuild_legacy_staged_tables "$repo"
+done
+```
+
+A repository with nothing left to rebuild is left unchanged, so the loop is safe to rerun.
 
 ## Maintaining this page
 

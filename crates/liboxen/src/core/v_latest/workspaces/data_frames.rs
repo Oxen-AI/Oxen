@@ -474,7 +474,7 @@ pub(crate) async fn index(workspace: &Workspace, path: &Path) -> Result<(), Oxen
 /// exist only in tables already written to disk, so their spelling must not
 /// change even if a same-named live constant is later renamed or removed —
 /// `_oxen_diff_hash` already lost its constant entirely.
-const LEGACY_DIFF_STATUS_COL: &str = "_oxen_diff_status";
+pub(crate) const LEGACY_DIFF_STATUS_COL: &str = "_oxen_diff_status";
 const LEGACY_DIFF_HASH_COL: &str = "_oxen_diff_hash";
 
 /// Every column name Oxen has written internally to a staged DuckDB table, past
@@ -519,26 +519,19 @@ const LEGACY_AND_CURRENT_INTERNAL_COLS: [&str; 7] = [
 /// index format (fresh `_oxen_id`/`_oxen_row_id` and the index marker).
 ///
 /// Call only for a table whose `IndexStatus` is `Unfinished`, since one built from another file
-/// holds that file's rows. Afterward it is complete and exports/commits like any freshly indexed
-/// table. Returns [`OxenError::WorkspaceStaleStagedIndex`] when the table has no user columns to
-/// recover.
-pub(crate) async fn reindex_preserving_rows(
-    workspace: &Workspace,
-    path: &Path,
-) -> Result<(), OxenError> {
+/// holds that file's rows, and only while holding the workspace's lock. Afterward it is complete and
+/// exports/commits like any freshly indexed table. Fails with
+/// [`OxenError::WorkspaceStaleStagedIndex`], changing nothing, when the table has no user columns to
+/// recover or the data frame's format cannot be exported.
+pub(crate) fn rebuild_preserving_rows(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
     let db_path = repositories::workspaces::data_frames::duckdb_path(workspace, path);
     let extension = util::fs::extension_from_path(path);
-
-    let Some(parent) = db_path.parent().map(Path::to_path_buf) else {
-        return Err(OxenError::basic_str(format!(
-            "Failed to get parent directory for {db_path:?}"
-        )));
-    };
 
     // Export to a sibling temp file, then re-index it through the current
     // indexer. The intermediate carries the data frame's own extension so the
     // rebuilt table matches what committing and then re-indexing would produce.
-    let recover_path = parent.join(format!(".oxen-recover.{}.{extension}", std::process::id()));
+    let recover_path =
+        db_parent(&db_path)?.join(format!(".oxen-recover.{}.{extension}", std::process::id()));
     if !is_valid_export_extension(&recover_path) {
         return Err(OxenError::WorkspaceStaleStagedIndex(
             format!("Cannot recover staged data frame {path:?}: unsupported format {extension:?}.")
@@ -546,86 +539,83 @@ pub(crate) async fn reindex_preserving_rows(
         ));
     }
 
-    let recovered = tasks::spawn_blocking(move || -> Result<bool, OxenError> {
-        let outcome = with_df_db_manager(&db_path, |manager| {
-            manager.with_export_conn(|conn| -> Result<bool, DataFrameError> {
-                let schema = df_db::get_schema(conn, TABLE_NAME)?;
-                let has_col = |name: &str| schema.fields.iter().any(|f| f.name == name);
-                let has_user_col = schema
-                    .fields
-                    .iter()
-                    .any(|f| !LEGACY_AND_CURRENT_INTERNAL_COLS.contains(&f.name.as_str()));
-                if !has_user_col {
-                    // Nothing but internal columns — no user data to preserve.
-                    return Ok(false);
-                }
+    let outcome = with_df_db_manager(&db_path, |manager| {
+        manager.with_export_conn(|conn| -> Result<bool, DataFrameError> {
+            let schema = df_db::get_schema(conn, TABLE_NAME)?;
+            let has_col = |name: &str| schema.fields.iter().any(|f| f.name == name);
+            let has_user_col = schema
+                .fields
+                .iter()
+                .any(|f| !LEGACY_AND_CURRENT_INTERNAL_COLS.contains(&f.name.as_str()));
+            if !has_user_col {
+                // Nothing but internal columns — no user data to preserve.
+                return Ok(false);
+            }
 
-                let projection = build_export_projection_excluding(
-                    conn,
-                    TABLE_NAME,
-                    &LEGACY_AND_CURRENT_INTERNAL_COLS,
-                )?;
+            let projection = build_export_projection_excluding(
+                conn,
+                TABLE_NAME,
+                &LEGACY_AND_CURRENT_INTERNAL_COLS,
+            )?;
 
-                // Keep row order: prefer the persisted ordering column, falling
-                // back to DuckDB's physical rowid (insertion order) for older
-                // tables that predate it.
-                let order_by = if has_col(OXEN_ROW_ID_COL) {
-                    format!("ORDER BY {OXEN_ROW_ID_COL}")
-                } else {
-                    "ORDER BY rowid".to_string()
-                };
+            // Keep row order: prefer the persisted ordering column, falling
+            // back to DuckDB's physical rowid (insertion order) for older
+            // tables that predate it.
+            let order_by = if has_col(OXEN_ROW_ID_COL) {
+                format!("ORDER BY {OXEN_ROW_ID_COL}")
+            } else {
+                "ORDER BY rowid".to_string()
+            };
 
-                // Honor the old soft-delete semantics: a row tombstoned as
-                // 'removed' is a pending deletion and must not be resurrected.
-                let where_clause = if has_col(LEGACY_DIFF_STATUS_COL) {
-                    format!("WHERE \"{LEGACY_DIFF_STATUS_COL}\" IS DISTINCT FROM 'removed'")
-                } else {
-                    String::new()
-                };
+            // Honor the old soft-delete semantics: a row tombstoned as
+            // 'removed' is a pending deletion and must not be resurrected.
+            let where_clause = if has_col(LEGACY_DIFF_STATUS_COL) {
+                format!("WHERE \"{LEGACY_DIFF_STATUS_COL}\" IS DISTINCT FROM 'removed'")
+            } else {
+                String::new()
+            };
 
-                // Quote the table name as an identifier so it binds as a table
-                // reference rather than relying on DuckDB's string-literal
-                // replacement-scan fallback.
-                let select = format!(
-                    "SELECT {projection} FROM {} {where_clause} {order_by}",
-                    df_db::quote_ident(TABLE_NAME)
-                );
-                let copy = wrap_sql_for_export(&select, &recover_path);
-                conn.execute(&copy, [])?;
+            // Quote the table name as an identifier so it binds as a table
+            // reference rather than relying on DuckDB's string-literal
+            // replacement-scan fallback.
+            let select = format!(
+                "SELECT {projection} FROM {} {where_clause} {order_by}",
+                df_db::quote_ident(TABLE_NAME)
+            );
+            let copy = wrap_sql_for_export(&select, &recover_path);
+            conn.execute(&copy, [])?;
 
-                // Rebuild inside a transaction: drop the stale table, then index
-                // the exported rows in the current format. On failure roll back
-                // so the original stale table is left intact.
-                conn.execute_batch("BEGIN TRANSACTION")?;
-                let build = (|| -> Result<(), DataFrameError> {
-                    df_db::drop_table(conn, TABLE_NAME)?;
-                    df_db::index_file_with_id(&recover_path, conn, &extension)?;
-                    Ok(())
-                })();
-                match build {
-                    Ok(()) => {
-                        conn.execute_batch("COMMIT")?;
-                        if let Err(e) = conn.execute_batch("CHECKPOINT") {
-                            log::warn!(
-                                "reindex_preserving_rows: CHECKPOINT failed for {db_path:?}: {e}"
-                            );
-                        }
-                    }
-                    Err(e) => {
-                        let _ = conn.execute_batch("ROLLBACK");
-                        return Err(e);
+            // Rebuild inside a transaction: drop the stale table, then index
+            // the exported rows in the current format. On failure roll back
+            // so the original stale table is left intact.
+            conn.execute_batch("BEGIN TRANSACTION")?;
+            let build = (|| -> Result<(), DataFrameError> {
+                df_db::drop_table(conn, TABLE_NAME)?;
+                df_db::index_file_with_id(&recover_path, conn, &extension)?;
+                Ok(())
+            })();
+            match build {
+                Ok(()) => {
+                    conn.execute_batch("COMMIT")?;
+                    if let Err(e) = conn.execute_batch("CHECKPOINT") {
+                        tracing::warn!(
+                            file.path = %db_path.display(),
+                            exception.message = %e,
+                            "Could not checkpoint a rebuilt data frame table"
+                        );
                     }
                 }
-                Ok(true)
-            })
-        });
-        // Clean up the intermediate export regardless of the rebuild's result.
-        let _ = std::fs::remove_file(&recover_path);
-        Ok(outcome?)
-    })
-    .await??;
-
-    if !recovered {
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(e);
+                }
+            }
+            Ok(true)
+        })
+    });
+    // Clean up the intermediate export regardless of the rebuild's result.
+    let _ = std::fs::remove_file(&recover_path);
+    if !outcome? {
         return Err(OxenError::WorkspaceStaleStagedIndex(
             format!(
                 "Cannot recover staged data frame {path:?}: the staged table has no user \
@@ -634,8 +624,16 @@ pub(crate) async fn reindex_preserving_rows(
             .into(),
         ));
     }
-
     Ok(())
+}
+
+/// [`rebuild_preserving_rows`] off the async worker.
+pub(crate) async fn reindex_preserving_rows(
+    workspace: &Workspace,
+    path: &Path,
+) -> Result<(), OxenError> {
+    let (workspace, path) = (workspace.clone(), path.to_path_buf());
+    tasks::spawn_blocking(move || rebuild_preserving_rows(&workspace, &path)).await?
 }
 
 /// Move the DuckDB index of the data frame at `path` to `new_path`'s index location. Returns false,
@@ -780,7 +778,7 @@ fn put_back(previous: &Path, db_dir: &Path) -> Result<(), OxenError> {
 }
 
 /// The directory holding a data frame's DuckDB database.
-fn db_parent(db_path: &Path) -> Result<&Path, OxenError> {
+pub(crate) fn db_parent(db_path: &Path) -> Result<&Path, OxenError> {
     db_path
         .parent()
         .ok_or_else(|| OxenError::basic_str(format!("{db_path:?} has no parent directory")))

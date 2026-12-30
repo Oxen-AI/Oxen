@@ -685,6 +685,15 @@ impl StagedDBManager {
         staged_entries_under(path, &self.staged_db.read())
     }
 
+    /// The path of every staged entry, including one that does not decode.
+    pub(crate) fn read_staged_paths(&self) -> Result<Vec<PathBuf>, OxenError> {
+        self.staged_db
+            .read()
+            .iterator(IteratorMode::Start)
+            .map(|entry| Ok(PathBuf::from(str::from_utf8(&entry?.0)?)))
+            .collect()
+    }
+
     /// The entry staged at `path`, wherever the writer keyed it (see `get_staged_value`), where
     /// `read_from_staged_db` finds only the entries this manager wrote.
     pub(crate) fn read_staged_entry(
