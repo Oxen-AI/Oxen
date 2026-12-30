@@ -147,9 +147,7 @@ pub async fn fetch_remote_branch(
         missing_entries.len() as u64,
         total_bytes,
     ));
-    let missing =
-        pull_entries_to_versions_dir(repo, remote_repo, &missing_entries, &pull_progress).await?;
-    fail_on_missing_version_files(missing)?;
+    pull_entries_to_versions_dir(repo, remote_repo, missing_entries, &pull_progress).await?;
 
     // If we fetched the data, we're no longer shallow
     repo.write_is_shallow(false)?;
@@ -564,89 +562,35 @@ pub async fn maybe_fetch_missing_entries(
     // Keep track of how many bytes we have downloaded
     let pull_progress = Arc::new(PullProgress::new());
 
-    // Recursively download the entries
-    let directory = PathBuf::from("");
-    let missing = r_download_entries(
-        repo,
-        &remote_repo,
-        &commit_merkle_tree,
-        &directory,
-        &pull_progress,
-    )
-    .await?;
-
-    fail_on_missing_version_files(missing)
+    let entries = file_entries(&commit_merkle_tree, Path::new(""));
+    pull_entries_to_versions_dir(repo, &remote_repo, entries, &pull_progress).await
 }
 
-/// Download the files under `node` that `repo` lacks, and return those the server has no version
-/// file for.
-async fn r_download_entries(
-    repo: &LocalRepository,
-    remote_repo: &RemoteRepository,
-    node: &MerkleTreeNode,
-    directory: &Path,
-    pull_progress: &Arc<PullProgress>,
-) -> Result<Vec<(String, PathBuf)>, OxenError> {
-    let mut missing = Vec::new();
-    log::debug!(
-        "fetch r_download_entries ({}) {:?} {:?}",
-        node.children.len(),
-        node.hash,
-        node.node
-    );
-    for child in &node.children {
-        let mut new_directory = directory.to_path_buf();
-        if let EMerkleTreeNode::Directory(dir_node) = &child.node {
-            new_directory.push(dir_node.name());
-        }
-
-        if child.has_children() {
-            missing.extend(
-                Box::pin(r_download_entries(
-                    repo,
-                    remote_repo,
-                    child,
-                    &new_directory,
-                    pull_progress,
-                ))
-                .await?,
-            );
-        }
-    }
-
-    if let EMerkleTreeNode::VNode(_) = &node.node {
-        // Figure out which entries need to be downloaded
-        let mut missing_entries: Vec<CommitEntry> = vec![];
-        let missing_hashes = repositories::tree::list_missing_file_hashes(repo, &node.hash).await?;
-
+/// An entry for every file under `node`, whose own path is `base_path`, with neighboring files
+/// mostly together. Files with the same contents each get an entry.
+pub(super) fn file_entries(node: &MerkleTreeNode, base_path: &Path) -> Vec<CommitEntry> {
+    let mut entries = Vec::new();
+    let mut stack = vec![(node, base_path.to_path_buf())];
+    while let Some((node, path)) = stack.pop() {
         for child in &node.children {
-            if let EMerkleTreeNode::File(file_node) = &child.node {
-                if !missing_hashes.contains(&child.hash) {
-                    continue;
+            match &child.node {
+                EMerkleTreeNode::File(file_node) => entries.push(CommitEntry {
+                    path: path.join(file_node.name()),
+                    ..CommitEntry::from_file_node(file_node)
+                }),
+                EMerkleTreeNode::Directory(dir_node) => {
+                    stack.push((child, path.join(dir_node.name())));
                 }
-
-                missing_entries.push(CommitEntry {
-                    commit_id: file_node.last_commit_id().to_string(),
-                    path: directory.join(file_node.name()),
-                    hash: child.hash.to_string(),
-                    num_bytes: file_node.num_bytes(),
-                    last_modified_seconds: file_node.last_modified_seconds(),
-                    last_modified_nanoseconds: file_node.last_modified_nanoseconds(),
-                });
+                EMerkleTreeNode::VNode(_) => stack.push((child, path.clone())),
+                EMerkleTreeNode::Commit(_) | EMerkleTreeNode::FileChunk(_) => {}
             }
         }
-
-        missing.extend(
-            pull_entries_to_versions_dir(repo, remote_repo, &missing_entries, pull_progress)
-                .await?,
-        );
     }
-
-    Ok(missing)
+    entries
 }
 
-/// Pull `entries` from the remote repository into the version store, and return the `(hash, path)`
-/// pairs of those the server has no version file for.
+/// Pull `entries` from the remote repository into the version store, and fail listing those the
+/// server has no version file for, once the rest are stored.
 #[tracing::instrument(
     skip_all,
     fields(oxen.repository_path = %repo.path.display(), oxen.entry_count = entries.len())
@@ -654,12 +598,12 @@ async fn r_download_entries(
 pub async fn pull_entries_to_versions_dir(
     repo: &LocalRepository,
     remote_repo: &RemoteRepository,
-    entries: &[CommitEntry],
+    entries: Vec<CommitEntry>,
     progress_bar: &Arc<PullProgress>,
-) -> Result<Vec<(String, PathBuf)>, OxenError> {
+) -> Result<(), OxenError> {
     log::debug!("entries.len() {}", entries.len());
     if entries.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
     let version_store = repo.version_store();
@@ -670,24 +614,24 @@ pub async fn pull_entries_to_versions_dir(
     download_entries(remote_repo, missing_entries, &destination, progress_bar).await
 }
 
-/// Download `entries` into the working directory `dst`, and return the `(hash, path)` pairs of
-/// those the server has no version file for.
+/// Download `entries` into the working directory `dst`, and fail listing those the server has no
+/// version file for, once the rest are in place.
 pub async fn download_entries_to_working_dir(
     remote_repo: &RemoteRepository,
-    entries: &[CommitEntry],
+    entries: Vec<CommitEntry>,
     dst: &Path,
     progress_bar: &Arc<PullProgress>,
-) -> Result<Vec<(String, PathBuf)>, OxenError> {
+) -> Result<(), OxenError> {
     log::debug!(
         "download_entries_to_working_dir entries.len() {}",
         entries.len()
     );
 
     if entries.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
 
-    for entry in entries {
+    for entry in &entries {
         util::fs::working_tree_path(dst, &entry.path)?;
     }
 
@@ -695,21 +639,20 @@ pub async fn download_entries_to_working_dir(
     log::debug!("Pulling {} missing entries", missing_entries.len());
 
     let destination = DownloadDestination::Directory(dst.to_path_buf());
-    let missing =
-        download_entries(remote_repo, missing_entries, &destination, progress_bar).await?;
+    download_entries(remote_repo, missing_entries, &destination, progress_bar).await?;
     log::info!("Finished download_entries_to_working_dir");
-    Ok(missing)
+    Ok(())
 }
 
 /// Download `entries` into `destination`, those over the streamed-transfer segment size in chunks
-/// and the rest in batches, and return the `(hash, path)` pairs of those the server has no version
-/// file for.
+/// and the rest in batches, and fail listing those the server has no version file for, once the
+/// rest are downloaded.
 async fn download_entries(
     remote_repo: &RemoteRepository,
     entries: Vec<CommitEntry>,
     destination: &DownloadDestination,
     progress_bar: &Arc<PullProgress>,
-) -> Result<Vec<(String, PathBuf)>, OxenError> {
+) -> Result<(), OxenError> {
     let segment_size = stream_segment_size();
     let (larger_entries, smaller_entries): (Vec<_>, Vec<_>) = entries
         .into_iter()
@@ -724,7 +667,11 @@ async fn download_entries(
         (Ok(mut missing), Ok(small_missing)) => {
             log::debug!("Successfully synced entries!");
             missing.extend(small_missing);
-            Ok(missing)
+            if missing.is_empty() {
+                Ok(())
+            } else {
+                Err(OxenError::VersionFilesMissingOnServer { files: missing })
+            }
         }
         (Err(err), Ok(_)) | (Ok(_), Err(err)) => Err(err),
         (Err(large_err), Err(small_err)) => {
@@ -795,21 +742,19 @@ async fn download_large_entries(
     Ok(missing)
 }
 
-/// The most files one batch download carries, so a directory of many small files spreads over the
-/// download workers instead of riding on one.
+/// The most files one batch download carries, so many small files spread over the download workers
+/// instead of riding on one.
 const MAX_FILES_PER_BATCH: usize = 100;
 
-/// The lengths, in order, of the batch downloads that `file_count` files totaling `total_bytes`
-/// split into for `worker_count` workers to download: batches averaging at most `segment_size`
-/// bytes, holding at most [`MAX_FILES_PER_BATCH`] files, and differing in length by at most one.
-/// More batches than workers come in a multiple of the worker count where there are files enough.
-fn batch_lengths(
-    file_count: usize,
-    total_bytes: u64,
-    segment_size: u64,
-    worker_count: usize,
-) -> Vec<usize> {
+/// The lengths, in order, of the batch downloads that files of these `sizes` split into for
+/// `worker_count` workers to download: at most [`MAX_FILES_PER_BATCH`] files each, averaging at
+/// most `segment_size` bytes, and differing in length by at most one, with more batches than
+/// workers in a multiple of the worker count where there are files enough. A batch that would reach
+/// twice `segment_size` is split further, into batches of at most `segment_size` bytes or one file.
+fn batch_lengths(sizes: &[u64], segment_size: u64, worker_count: usize) -> Vec<usize> {
     let worker_count = worker_count.max(1);
+    let file_count = sizes.len();
+    let total_bytes: u64 = sizes.iter().sum();
     let batches_by_bytes =
         usize::try_from(total_bytes.div_ceil(segment_size)).unwrap_or(usize::MAX);
     let mut batch_count = batches_by_bytes
@@ -824,9 +769,29 @@ fn batch_lengths(
     }
     let shortest = file_count / batch_count;
     let longer_count = file_count % batch_count;
-    (0..batch_count)
-        .map(|batch| shortest + usize::from(batch < longer_count))
-        .collect()
+
+    let mut lengths = Vec::with_capacity(batch_count);
+    let mut remaining = sizes;
+    for batch in 0..batch_count {
+        let (batch_sizes, rest) = remaining.split_at(shortest + usize::from(batch < longer_count));
+        remaining = rest;
+        // A run of large files among small ones can fill a batch many times over
+        if batch_sizes.iter().sum::<u64>() < 2 * segment_size {
+            lengths.push(batch_sizes.len());
+            continue;
+        }
+        let (mut length, mut bytes) = (0, 0);
+        for size in batch_sizes {
+            if length > 0 && bytes + size > segment_size {
+                lengths.push(length);
+                (length, bytes) = (0, 0);
+            }
+            length += 1;
+            bytes += size;
+        }
+        lengths.push(length);
+    }
+    lengths
 }
 
 /// Download `entries`, each at most the streamed-transfer segment size, into `destination` in
@@ -841,10 +806,9 @@ async fn download_small_entries(
         return Ok(Vec::new());
     }
 
-    let total_size = repositories::entries::compute_entries_size(&entries)?;
+    let sizes: Vec<u64> = entries.iter().map(|entry| entry.num_bytes).collect();
     let lengths = batch_lengths(
-        entries.len(),
-        total_size,
+        &sizes,
         stream_segment_size(),
         concurrency::default_num_threads(),
     );
@@ -931,42 +895,21 @@ async fn join_download_workers(
     Ok(missing)
 }
 
-/// Fail with every file in `missing`, the `(hash, path)` pairs of files the server has no version
-/// file for, if there are any.
-pub(crate) fn fail_on_missing_version_files(
-    missing: Vec<(String, PathBuf)>,
-) -> Result<(), OxenError> {
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(OxenError::VersionFilesMissingOnServer { files: missing })
-    }
+fn get_missing_entries_for_download(mut entries: Vec<CommitEntry>, dst: &Path) -> Vec<CommitEntry> {
+    entries.retain(|entry| !dst.join(&entry.path).exists());
+    entries
 }
 
-fn get_missing_entries_for_download(entries: &[CommitEntry], dst: &Path) -> Vec<CommitEntry> {
-    let mut missing_entries: Vec<CommitEntry> = vec![];
-    for commit_entry in entries {
-        let working_path = dst.join(&commit_entry.path);
-        if !working_path.exists() {
-            missing_entries.push(commit_entry.to_owned())
-        }
-    }
-    missing_entries
-}
-
+/// The first of `entries` for each version file `version_store` lacks.
 async fn get_missing_entries_for_pull(
     version_store: &Arc<dyn VersionStore>,
-    entries: &[CommitEntry],
+    mut entries: Vec<CommitEntry>,
 ) -> Result<Vec<CommitEntry>, OxenError> {
-    let mut missing_entries: Vec<CommitEntry> = vec![];
-    // TODO: parallelize for S3
-    for commit_entry in entries {
-        if !version_store.version_exists(&commit_entry.hash).await? {
-            missing_entries.push(commit_entry.to_owned())
-        }
-    }
-
-    Ok(missing_entries)
+    let hashes: Vec<String> = entries.iter().map(|entry| entry.hash.clone()).collect();
+    let missing = version_store.find_missing_versions(&hashes).await?;
+    let mut missing: HashSet<String> = missing.into_iter().collect();
+    entries.retain(|entry| missing.remove(&entry.hash));
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -980,13 +923,13 @@ mod tests {
     #[test]
     fn test_batch_lengths_cap_bytes_and_file_count() {
         const MIB: u64 = 1024 * 1024;
-        let lengths = batch_lengths(1_000, 1_000 * 1024, 10 * MIB, 8);
+        let lengths = batch_lengths(&[1024; 1_000], 10 * MIB, 8);
         assert_eq!(
             lengths,
             [vec![63; 8], vec![62; 8]].concat(),
             "1,000 files of 1 KiB split by count into 16 batches, two full rounds of 8 workers"
         );
-        let lengths = batch_lengths(100_001, 100_001 * 1024, 10 * MIB, 8);
+        let lengths = batch_lengths(&[1024; 100_001], 10 * MIB, 8);
         assert_eq!(
             (lengths.len(), lengths.iter().sum::<usize>()),
             (1_008, 100_001),
@@ -994,35 +937,53 @@ mod tests {
         );
         assert_eq!(lengths.iter().max(), Some(&100), "no batch is over the cap");
         assert_eq!(
-            batch_lengths(150, 150 * 1024, 10 * MIB, 8),
+            batch_lengths(&[1024; 150], 10 * MIB, 8),
             [75, 75],
             "a count over the cap splits into even batches, one round when workers are free"
         );
         assert_eq!(
-            batch_lengths(40, 40 * MIB, 10 * MIB, 8),
+            batch_lengths(&[MIB; 40], 10 * MIB, 8),
             [10; 4],
             "40 files of 1 MiB split by bytes into four batches"
         );
         assert_eq!(
-            batch_lengths(10, 90 * MIB, 10 * MIB, 8),
+            batch_lengths(&[9 * MIB; 10], 10 * MIB, 8),
             [1; 10],
             "rounding up to a multiple of the workers stops at one file per batch"
         );
         assert_eq!(
-            batch_lengths(3, 30, 10 * MIB, 8),
+            batch_lengths(&[10; 3], 10 * MIB, 8),
             [3],
             "a few small files stay one batch"
         );
         assert!(
-            batch_lengths(0, 0, 10 * MIB, 8).is_empty(),
+            batch_lengths(&[], 10 * MIB, 8).is_empty(),
             "no files, no batches"
+        );
+        let mixed = [vec![1024; 10_000], vec![4 * MIB; 100]].concat();
+        let lengths = batch_lengths(&mixed, 10 * MIB, 8);
+        let mut remaining = mixed.as_slice();
+        for length in lengths {
+            let (batch, rest) = remaining.split_at(length);
+            remaining = rest;
+            assert!(
+                batch.iter().sum::<u64>() < 20 * MIB,
+                "a run of large files after many small ones splits by bytes: {length} files"
+            );
+        }
+        assert!(remaining.is_empty(), "every file is in a batch");
+        let varied: Vec<u64> = (0..2_000).map(|i| MIB / 2 + i * 7_919 % MIB).collect();
+        assert_eq!(
+            batch_lengths(&varied, 10 * MIB, 8).len(),
+            batch_lengths(&[MIB; 2_000], 10 * MIB, 8).len(),
+            "files varying around 1 MiB take no more batches than files of 1 MiB"
         );
 
         for worker_count in 1..=16 {
             for file_count in 1..=1_200 {
                 for file_size in [1024, MIB, 8 * MIB] {
-                    let total_bytes = file_count as u64 * file_size;
-                    let lengths = batch_lengths(file_count, total_bytes, 10 * MIB, worker_count);
+                    let sizes = vec![file_size; file_count];
+                    let lengths = batch_lengths(&sizes, 10 * MIB, worker_count);
                     let case =
                         format!("{file_count} files of {file_size} B, {worker_count} workers");
                     assert_eq!(

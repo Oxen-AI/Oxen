@@ -2,14 +2,12 @@ use crate::config::RepositoryConfig;
 use crate::core::progress::pull_progress::PullProgress;
 use crate::core::v_latest::fetch;
 use crate::error::OxenError;
-use crate::model::CommitEntry;
 use crate::model::LocalRepository;
 use crate::model::MetadataEntry;
 use crate::model::RemoteRepository;
-use crate::model::merkle_tree::node::EMerkleTreeNode;
 use crate::model::merkle_tree::node::MerkleTreeNode;
 use crate::{api, repositories};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 pub async fn download_dir(
@@ -36,22 +34,7 @@ pub async fn download_dir(
     )
     .await?;
 
-    // Track Progress
-    let pull_progress = Arc::new(PullProgress::new());
-
-    // Recursively pull entries
-    let missing = r_download_entries(
-        remote_repo,
-        &tmp_repo.path,
-        &dir_node,
-        remote_path,
-        &pull_progress,
-    )
-    .await?;
-
-    pull_progress.finish();
-
-    fetch::fail_on_missing_version_files(missing)
+    download_files(remote_repo, &dir_node, remote_path, &tmp_repo.path).await
 }
 
 pub async fn download_dir_entries(
@@ -74,83 +57,21 @@ pub async fn download_dir_entries(
         return Ok(());
     };
 
-    // Recursively pull entries
-    let pull_progress = Arc::new(PullProgress::new());
-    let missing = r_download_entries(
-        remote_repo,
-        &local_repo.path,
-        &dir_node,
-        remote_path,
-        &pull_progress,
-    )
-    .await?;
-
-    pull_progress.finish();
-
-    fetch::fail_on_missing_version_files(missing)
+    download_files(remote_repo, &dir_node, remote_path, &local_repo.path).await
 }
 
-/// Download the files under `node` into `local_repo_path`, and return those the server has no
-/// version file for.
-async fn r_download_entries(
+/// Download every file under `dir_node`, the directory at `remote_path`, to its path under `dst`,
+/// and fail if the server has no version file for any of them.
+async fn download_files(
     remote_repo: &RemoteRepository,
-    local_repo_path: &Path,
-    node: &MerkleTreeNode,
-    directory: &Path,
-    pull_progress: &Arc<PullProgress>,
-) -> Result<Vec<(String, PathBuf)>, OxenError> {
-    let mut missing = Vec::new();
-    for child in &node.children {
-        let mut new_directory = directory.to_path_buf();
-        if let EMerkleTreeNode::Directory(dir_node) = &child.node {
-            new_directory.push(dir_node.name());
-        }
-
-        let has_children = child.has_children();
-        if has_children {
-            missing.extend(
-                Box::pin(r_download_entries(
-                    remote_repo,
-                    local_repo_path,
-                    child,
-                    &new_directory,
-                    pull_progress,
-                ))
-                .await?,
-            );
-        }
-    }
-
-    if let EMerkleTreeNode::VNode(_) = &node.node {
-        let mut entries: Vec<CommitEntry> = vec![];
-
-        for child in &node.children {
-            if let EMerkleTreeNode::File(file_node) = &child.node {
-                entries.push(CommitEntry {
-                    commit_id: file_node.last_commit_id().to_string(),
-                    path: directory.join(file_node.name()),
-                    hash: child.hash.to_string(),
-                    num_bytes: file_node.num_bytes(),
-                    last_modified_seconds: file_node.last_modified_seconds(),
-                    last_modified_nanoseconds: file_node.last_modified_nanoseconds(),
-                });
-            }
-        }
-
-        log::debug!(
-            "r_download_entries downloading {} entries to working dir",
-            entries.len()
-        );
-        missing.extend(
-            fetch::download_entries_to_working_dir(
-                remote_repo,
-                &entries,
-                local_repo_path,
-                pull_progress,
-            )
-            .await?,
-        );
-    }
-
-    Ok(missing)
+    dir_node: &MerkleTreeNode,
+    remote_path: &Path,
+    dst: &Path,
+) -> Result<(), OxenError> {
+    let entries = fetch::file_entries(dir_node, remote_path);
+    let pull_progress = Arc::new(PullProgress::new());
+    let downloaded =
+        fetch::download_entries_to_working_dir(remote_repo, entries, dst, &pull_progress).await;
+    pull_progress.finish();
+    downloaded
 }
