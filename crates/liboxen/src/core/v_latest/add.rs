@@ -1,5 +1,5 @@
 use filetime::FileTime;
-use futures::stream::{self, Stream, StreamExt};
+use futures::stream::{self, StreamExt};
 use par_stream::prelude::*;
 use parking_lot::Mutex;
 use rocksdb::{DB, Direction, IteratorMode, WriteBatch};
@@ -8,10 +8,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use tokio::time::Duration;
-use tokio_stream::wrappers::ReceiverStream;
-use walkdir::{DirEntry, WalkDir};
+use walkdir::WalkDir;
 
 use indicatif::{ProgressBar, ProgressStyle};
 
@@ -483,9 +481,9 @@ async fn process_add_dir(
         None => Duration::ZERO,
     };
 
-    // Create a stream from the entries
     let gitignore = Arc::new(gitignore.clone());
-    let entries_stream = walkdir_async_stream(path.clone(), Arc::clone(&gitignore));
+    progress_1.set_message("🐂 add: finding directories");
+    let dirs = dirs_to_add(path, Arc::clone(&gitignore)).await?;
 
     // Create Arc for the async closure
     let maybe_head_commit = Arc::new(maybe_head_commit.clone());
@@ -497,8 +495,8 @@ async fn process_add_dir(
     let progress_1_clone = Arc::clone(&progress_1);
 
     // parallel processing
-    entries_stream
-        .par_for_each(None, move |entry| {
+    stream::iter(dirs)
+        .par_for_each(None, move |dir| {
             // Clone values into the async closure
             let maybe_head_commit = Arc::clone(&maybe_head_commit);
 
@@ -520,8 +518,7 @@ async fn process_add_dir(
 
             async move {
                 let process_directory = move || async move {
-                    let dir = entry.path();
-                    let dir_path = util::fs::path_relative_to_dir(dir, &*Arc::clone(&repo_path))?;
+                    let dir_path = util::fs::path_relative_to_dir(&dir, &*Arc::clone(&repo_path))?;
                     // Check if the dir is excluded
                     if let Some(dir_hashes_ref) = dir_hashes.as_ref()
                         && let Some(dir_hash) = dir_hashes_ref.get(&dir_path)
@@ -548,7 +545,7 @@ async fn process_add_dir(
                         changes.record_new_dir(dir_path);
                     }
 
-                    let entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<_, _>>()?;
+                    let entries: Vec<_> = std::fs::read_dir(&dir)?.collect::<Result<_, _>>()?;
 
                     // Convert the file entries to a stream and batch them
                     let file_stream = stream::iter(entries).chunks(FILE_BATCH_SIZE);
@@ -680,15 +677,15 @@ async fn process_add_dir(
     Ok(())
 }
 
-fn walkdir_async_stream(
-    path: impl Into<PathBuf> + Send + 'static,
+/// Every directory an add looks in under `path`, itself included: all but `.oxen` and those
+/// `gitignore` excludes. The walk finishes before any directory is processed, so it never holds a
+/// blocking thread that processing the files it found needs.
+async fn dirs_to_add(
+    path: PathBuf,
     gitignore: Arc<Option<Gitignore>>,
-) -> impl Stream<Item = DirEntry> + Send + 'static {
-    let path = path.into();
-    let (tx, rx) = mpsc::channel::<DirEntry>(512);
-
-    tasks::spawn_blocking(move || {
-        for entry in WalkDir::new(&path)
+) -> Result<Vec<PathBuf>, OxenError> {
+    Ok(tasks::spawn_blocking(move || {
+        WalkDir::new(path)
             .into_iter()
             .filter_entry(|e| {
                 e.file_type().is_dir()
@@ -696,14 +693,10 @@ fn walkdir_async_stream(
                     && !oxenignore::is_ignored(e.path(), &gitignore, true)
             })
             .filter_map(Result::ok)
-        {
-            if tx.blocking_send(entry).is_err() {
-                break; // downstream dropped
-            }
-        }
-    });
-
-    ReceiverStream::new(rx)
+            .map(|entry| entry.into_path())
+            .collect()
+    })
+    .await?)
 }
 
 fn get_dir_status_compared_to_head(
@@ -1386,6 +1379,37 @@ pub fn has_different_modification_time(node: &FileNode, time: &FileTime) -> bool
 mod tests {
     use super::*;
     use crate::test;
+    use tokio::time::timeout;
+
+    #[test]
+    fn test_add_many_dirs_on_one_blocking_thread() -> Result<(), OxenError> {
+        // Enough that a walk which waits for its reader while keeping the pool's one thread hangs
+        let num_dirs = 1000;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        let added = runtime.block_on(async {
+            timeout(
+                Duration::from_secs(30),
+                test::run_empty_local_repo_test_async(|repo| async move {
+                    let root = repo.path.join("many");
+                    for i in 0..num_dirs {
+                        let file = root.join(i.to_string()).join("file.txt");
+                        util::fs::write_to_path(file, i.to_string())?;
+                    }
+                    add(&repo, vec![root]).await?;
+                    let status = repositories::status(&repo).await?;
+                    assert_eq!(status.staged_files.len(), num_dirs);
+                    Ok(())
+                }),
+            )
+            .await
+        });
+        // A hung add leaves tasks waiting on the pool's one thread, which would block the drop
+        runtime.shutdown_background();
+        added.expect("the add should finish with one blocking thread")
+    }
 
     #[tokio::test]
     async fn test_add_respects_oxenignore() -> Result<(), OxenError> {

@@ -377,7 +377,7 @@ mod tests {
                 "restore discards the staged edits"
             );
 
-            // A commit that would leave a data frame with no columns is refused with a 400 whose
+            // A commit that would leave a data frame with no columns is refused with a 422 whose
             // message gives the file's path in the repository and none of the server's
             let one_row = Path::new("nested").join("one_row.jsonl");
             let one_row_file = local_repo.path.join("one_row.jsonl");
@@ -401,13 +401,17 @@ mod tests {
             )
             .await;
             let Err(OxenError::HttpStatusError {
-                status: StatusCode::BAD_REQUEST,
+                status: StatusCode::UNPROCESSABLE_ENTITY,
                 message,
                 ..
             }) = &result
             else {
-                panic!("an empty data frame's commit is refused with a 400, got {result:?}");
+                panic!("an empty data frame's commit is refused with a 422, got {result:?}");
             };
+            assert!(
+                message.contains("Cannot commit an empty data frame"),
+                "the refusal carries the empty_data_frame error's title: {message}"
+            );
             assert!(
                 message.contains("'nested/one_row.jsonl'") && !message.contains(".oxen"),
                 "the refusal gives the repository path alone: {message}"

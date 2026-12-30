@@ -1116,6 +1116,8 @@ impl error::ResponseError for OxenHttpError {
                         });
                         HttpResponse::InternalServerError().json(error_json)
                     }
+                    // The request is well formed and is refused for what the workspace stages, as a
+                    // commit with nothing to commit is, so it gets a 422 rather than a 400.
                     OxenError::TabularExportMissingMetadata(path) => {
                         tracing::warn!(
                             oxen.file_path = ?path,
@@ -1133,7 +1135,7 @@ impl error::ResponseError for OxenHttpError {
                             "status": STATUS_ERROR,
                             "status_message": MSG_BAD_REQUEST,
                         });
-                        HttpResponse::BadRequest().json(error_json)
+                        HttpResponse::UnprocessableEntity().json(error_json)
                     }
                     // A data frame was requested for a file that is not tabular. The file's type
                     // does not change on retry, so the status is terminal.
