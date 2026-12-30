@@ -138,7 +138,7 @@ async fn add_stored_version_file_locked(
     let file =
         VersionFileToStage::prepare_stored(&committed, dst_path.to_path_buf(), file_hash, inspect)
             .await?;
-    for (_, _, staged) in stage_version_files(workspace, vec![file]).await? {
+    for (_, _, staged) in stage_version_files(workspace, committed, vec![file], false).await? {
         staged?;
     }
     Ok(dst_path.to_path_buf())
@@ -189,7 +189,7 @@ async fn inspect_stored_version(
 pub struct CommittedFiles {
     repo: LocalRepository,
     commit_id: String,
-    dir_hashes: HashMap<PathBuf, MerkleHash>,
+    pub(in crate::core::v_latest) dir_hashes: HashMap<PathBuf, MerkleHash>,
 }
 
 impl CommittedFiles {
@@ -400,27 +400,29 @@ impl InspectedVersionFile {
 /// version store must already hold every file. A file is checked again against the commit the
 /// workspace is on when it stages, for a commit that lands after the files were prepared.
 ///
-/// Returns the destination paths that staged, plus a per-file error for each that did not. Each
-/// error's message leaves out the cause, which is logged.
+/// Returns staged paths, failures, and refusals. A path conflict, a path that turns invalid once its
+/// backslashes become slashes, or an earlier refusal in `refused` prevents the entire batch from
+/// staging.
 pub async fn add_version_files(
     workspace: &Workspace,
-    prepared_against: &CommittedFiles,
+    prepared_against: Arc<CommittedFiles>,
     files: Vec<VersionFileToStage>,
-) -> Result<(Vec<PathBuf>, Vec<ErrorFileInfo>), OxenError> {
-    let prepared_against = prepared_against.commit_id.clone();
+    refused: Vec<ErrorFileInfo>,
+) -> Result<(Vec<PathBuf>, Vec<ErrorFileInfo>, Vec<ErrorFileInfo>), OxenError> {
     repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
-        add_version_files_locked(&workspace, &prepared_against, files, &guard).await
+        add_version_files_locked(&workspace, prepared_against, files, refused, &guard).await
     })
     .await
 }
 
 async fn add_version_files_locked(
     workspace: &Workspace,
-    prepared_against: &str,
+    prepared_against: Arc<CommittedFiles>,
     files: Vec<VersionFileToStage>,
+    mut refused: Vec<ErrorFileInfo>,
     _guard: &WorkspaceGuard,
-) -> Result<(Vec<PathBuf>, Vec<ErrorFileInfo>), OxenError> {
-    let moved_to = if workspace.commit.id == prepared_against {
+) -> Result<(Vec<PathBuf>, Vec<ErrorFileInfo>, Vec<ErrorFileInfo>), OxenError> {
+    let moved_to = if workspace.commit.id == prepared_against.commit_id {
         None
     } else {
         Some(CommittedFiles::load(workspace).await?)
@@ -440,11 +442,21 @@ async fn add_version_files_locked(
         }
     }
 
-    let staged = stage_version_files(workspace, prepared).await?;
+    let committed = moved_to.unwrap_or(prepared_against);
+    let staged = stage_version_files(workspace, committed, prepared, !refused.is_empty()).await?;
     let mut staged_paths = Vec::with_capacity(staged.len());
     for (dst_path, hash, staged) in staged {
         match staged {
             Ok(()) => staged_paths.push(dst_path),
+            Err(
+                e @ (OxenError::FileFolderConflict(_)
+                | OxenError::PathOutsideWorkingTree { .. }
+                | OxenError::EmptyPath),
+            ) => refused.push(ErrorFileInfo {
+                hash: hash.to_string(),
+                path: Some(dst_path),
+                error: e.to_string(),
+            }),
             Err(e) => failed.push((dst_path, hash, e)),
         }
     }
@@ -465,7 +477,7 @@ async fn add_version_files_locked(
             }
         })
         .collect();
-    Ok((staged_paths, err_files))
+    Ok((staged_paths, err_files, refused))
 }
 
 pub(crate) fn track_modified_data_frame(
@@ -1273,13 +1285,16 @@ async fn p_add_file(workspace: &Workspace, path: &Path) -> Result<(), OxenError>
             return Ok(None);
         }
         let parent_path = relative_path.parent().unwrap_or(Path::new(""));
-        let maybe_dir_node = get_dir_with_children(&ws.base_repo, &ws.commit, parent_path, None)?;
+        let dirs = CommitMerkleTree::dir_hashes(&ws.base_repo, &ws.commit)?;
+        let maybe_dir_node =
+            get_dir_with_children(&ws.base_repo, &ws.commit, parent_path, Some(&dirs))?;
         let file_name = file_path.file_name().unwrap_or_default().to_string_lossy();
         let file_node = get_file_node(&maybe_dir_node, &*file_name)?;
-        status_against_node(file_node, &full_path, mtime_tolerance).map(Some)
+        status_against_node(file_node, &full_path, mtime_tolerance)
+            .map(|status| Some((status, dirs)))
     })
     .await??;
-    let Some(file_status) = file_status else {
+    let Some((file_status, dirs)) = file_status else {
         return Ok(());
     };
 
@@ -1297,7 +1312,7 @@ async fn p_add_file(workspace: &Workspace, path: &Path) -> Result<(), OxenError>
 
     let (workspace, path) = (workspace.clone(), path.to_path_buf());
     tasks::spawn_blocking(move || {
-        process_add_file_with_staged_db_manager(&workspace, file_status, &path)
+        process_add_file_with_staged_db_manager(&workspace, file_status, &path, &dirs)
     })
     .await?
 }
@@ -2179,22 +2194,34 @@ mod tests {
                  test no longer reaches the file a commit made stale"
             );
 
+            let child = "added.txt/child";
+            let blocked = prepare_upload(&workspace, &committed, child, "child").await?;
             stage(&workspace, reverted.0, "changed by the commit").await?;
             stage(&workspace, added.0, "added by the commit").await?;
             stage(&workspace, matched.0, matched.1).await?;
             let moved_to = commit(&workspace, &body("Change the uploaded paths"), "main").await?;
 
             // The upload still holds the workspace as it was when the files were prepared.
-            let (paths, err_files) = add_version_files(&workspace, &committed, files).await?;
+            let (paths, failed, refused) =
+                add_version_files(&workspace, committed.clone(), vec![blocked], vec![]).await?;
+            assert!(paths.is_empty());
+            assert!(failed.is_empty(), "{failed:?}");
+            assert_eq!(refused.len(), 1, "{refused:?}");
+            assert_eq!(refused[0].path.as_deref(), Some(Path::new(child)));
+            assert_eq!(
+                refused[0].error,
+                "added.txt would be both a file and a folder."
+            );
+            assert!(repositories::workspaces::status::status(&workspace)?.is_clean());
+
+            let (paths, err_files, refused) =
+                add_version_files(&workspace, committed, files, vec![]).await?;
+            assert!(refused.is_empty(), "{refused:?}");
             assert!(
                 err_files.is_empty(),
                 "every file should stage: {err_files:?}"
             );
-            assert_eq!(
-                paths.len(),
-                3,
-                "the response should report every file staged"
-            );
+            assert_eq!(paths, [reverted.0, added.0, matched.0].map(Path::new));
 
             let workspace = repositories::workspaces::get(&repo, name)?
                 .expect("a named workspace outlives its commit");

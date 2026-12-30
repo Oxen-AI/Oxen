@@ -31,6 +31,7 @@ use crate::tasks;
         (status = 200, description = "Upload begun, or the file already stored", body = VersionUploadResponse),
         (status = 400, description = "Invalid hash, size, or destination"),
         (status = 404, description = "Repository or workspace not found"),
+        (status = 409, description = "Staging the stored file would make a path both a file and a folder"),
         (status = 429, description = "Repository busy with maintenance"),
     )
 )]
@@ -87,6 +88,7 @@ pub async fn begin(
         (status = 200, description = "Part stored", body = VersionUploadPartResponse),
         (status = 400, description = "Part out of range, of the wrong length, or the file's bytes do not match its hash"),
         (status = 404, description = "Upload not found: it never began, was aborted, or already completed"),
+        (status = 409, description = "Staging the completed upload would make a path both a file and a folder"),
         (status = 429, description = "Part arrived too far ahead of the parts before it, or an earlier copy of it is still being stored. Send it again after Retry-After"),
     )
 )]
