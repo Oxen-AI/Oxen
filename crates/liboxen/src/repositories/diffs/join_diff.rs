@@ -35,7 +35,7 @@ const DIFF_STATUS_REMOVED: &str = "removed";
 const DIFF_STATUS_MODIFIED: &str = "modified";
 const DIFF_STATUS_UNCHANGED: &str = "unchanged";
 
-pub fn diff(
+pub(super) fn diff(
     df_1: &DataFrame,
     df_2: &DataFrame,
     schema_diff: SchemaDiff,
@@ -79,7 +79,7 @@ pub fn diff(
 
     log::debug!("joined_df is {joined_df:?}");
 
-    let joined_df = add_diff_status_column(joined_df, keys.clone(), targets.clone())?;
+    let joined_df = add_diff_status_column(joined_df, !targets.is_empty())?;
     log::debug!("joined_df after add_diff_status_column is {joined_df:?}");
     let unchanged_vec = vec![DIFF_STATUS_UNCHANGED; joined_df.height()];
     let unchanged_series = Column::Series(
@@ -91,7 +91,7 @@ pub fn diff(
             .not_equal(&unchanged_series)?,
     )?;
     log::debug!("joined_df after filter is {joined_df:?}");
-    // Once we've joined and calculated group membership based on .left and .right nullity, coalesce keys
+    // Once we've joined and calculated group membership from the keys hashes, coalesce keys
     for key in keys.clone() {
         joined_df = joined_df
             .lazy()
@@ -351,25 +351,15 @@ fn join_hashed_dfs(
     Ok(joined_df)
 }
 
-fn add_diff_status_column(
-    joined_df: DataFrame,
-    keys: Vec<&str>,
-    targets: Vec<&str>,
-) -> Result<DataFrame, OxenError> {
-    // Columns required for determining group membership in the closure
-    let col_names = if !keys.is_empty() {
-        vec![
-            format!("{}.left", keys[0]),
-            format!("{}.right", keys[0]),
-            format!("{}.left", TARGETS_HASH_COL),
-            format!("{}.right", TARGETS_HASH_COL),
-        ]
-    } else {
-        vec![
-            format!("{}.left", TARGETS_HASH_COL),
-            format!("{}.right", TARGETS_HASH_COL),
-        ]
-    };
+fn add_diff_status_column(joined_df: DataFrame, has_targets: bool) -> Result<DataFrame, OxenError> {
+    // Columns required for determining group membership in the closure. A side without the row has
+    // a null keys hash, where a key column is also null for a row whose cell is empty.
+    let col_names = [
+        KEYS_HASH_COL.to_string(),
+        format!("{KEYS_HASH_COL}_right"),
+        format!("{TARGETS_HASH_COL}.left"),
+        format!("{TARGETS_HASH_COL}.right"),
+    ];
 
     let mut field_names = vec![];
     for col_name in &col_names {
@@ -382,8 +372,6 @@ fn add_diff_status_column(
         }
     }
 
-    // For pulling into the closure
-    let has_targets = !targets.is_empty();
     let joined_df = joined_df
         .lazy()
         .select([

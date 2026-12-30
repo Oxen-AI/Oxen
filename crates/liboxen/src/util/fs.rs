@@ -106,13 +106,6 @@ pub fn read_bytes_from_path(path: impl AsRef<Path>) -> Result<Vec<u8>, OxenError
     Ok(std::fs::read(path)?)
 }
 
-pub fn read_file(path: Option<impl AsRef<Path>>) -> Result<String, OxenError> {
-    match path {
-        Some(path) => read_from_path(path),
-        None => Ok(String::new()),
-    }
-}
-
 pub fn read_from_path(path: impl AsRef<Path>) -> Result<String, OxenError> {
     let path = path.as_ref();
     match std::fs::read_to_string(path) {
@@ -584,14 +577,8 @@ pub fn is_audio(path: &Path) -> bool {
     contains_ext(path, &exts)
 }
 
-/// The most of a file's start that `is_utf8` reads, 4 KiB.
+/// The most of a file's start that `is_utf8_head` checks, 4 KiB.
 const UTF8_SAMPLE_SIZE: u64 = 4096;
-
-pub fn is_utf8(path: &Path) -> bool {
-    File::open(path)
-        .and_then(|mut file| read_first_n_bytes(&mut file, UTF8_SAMPLE_SIZE))
-        .is_ok_and(|bytes| is_utf8_head(&bytes))
-}
 
 /// Whether the first `UTF8_SAMPLE_SIZE` bytes of a file's `head` are UTF-8, allowing a character
 /// cut off at their end.

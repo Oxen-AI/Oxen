@@ -25,7 +25,8 @@ impl PyDiff {
         match &self.diff.first() {
             Some(DiffResult::Tabular(_diff)) => "tabular".to_string(),
             Some(DiffResult::Text(_diff)) => "text".to_string(),
-            None => "text".to_string(),
+            Some(DiffResult::Undiffable(_files)) => "undiffable".to_string(),
+            None => "unchanged".to_string(),
         }
     }
 
@@ -44,6 +45,15 @@ impl PyDiff {
         match &self.diff.first() {
             Some(DiffResult::Text(diff)) => Ok(PyTextDiff::from(diff)),
             _ => Err(OxenError::basic_str("Diff is not text").into()),
+        }
+    }
+
+    #[getter]
+    pub fn undiffable(&self) -> Result<String, PyOxenError> {
+        //TODO: This should be more correct instead of picking the first
+        match &self.diff.first() {
+            Some(DiffResult::Undiffable(files)) => Ok(files.to_string()),
+            _ => Err(OxenError::basic_str("Diff is not undiffable").into()),
         }
     }
 }

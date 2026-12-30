@@ -8,13 +8,16 @@ use crate::model::merkle_tree::node::{DirNode, FileNode};
 use crate::model::parsed_resource::ParsedResourceView;
 use crate::model::{Commit, EntryDataType, MetadataEntry};
 use crate::opts::DFOpts;
+use crate::repositories::diffs::{DiffSide, diff_files};
 use crate::view::TabularDiffView;
 use crate::{model::LocalRepository, repositories};
 
 use super::diff_entry_status::DiffEntryStatus;
+use super::diff_result::DiffResult;
 use super::dir_diff_summary::DirDiffSummary;
 use super::generic_diff::GenericDiff;
 use super::generic_diff_summary::GenericDiffSummary;
+use super::tabular_diff::TabularDiffParameters;
 use super::tabular_diff_summary::TabularDiffWrapper;
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, ToSchema)]
@@ -209,13 +212,23 @@ impl DiffEntry {
                 .clone_from(&head_resource);
         }
 
+        let side = |entry: &Option<FileNode>| {
+            entry
+                .clone()
+                .map(|node| DiffSide::version(repo, PathBuf::from(node.name()), node))
+        };
+
         if let Some(df_opts) = df_opts
             && data_type == EntryDataType::Tabular
             && should_do_full_diff
         {
             log::debug!("doing full diff for tabular");
-            let diff =
-                TabularDiffView::from_file_nodes(repo, &base_entry, &head_entry, df_opts).await?;
+            let diff = TabularDiffView::from_sides(
+                side(&base_entry).as_ref(),
+                side(&head_entry).as_ref(),
+                df_opts,
+            )
+            .await?;
             return Ok(DiffEntry {
                 status: status.to_string(),
                 data_type: data_type.clone(),
@@ -227,7 +240,7 @@ impl DiffEntry {
                 head_entry: head_meta_entry,
                 base_entry: base_meta_entry,
                 diff_summary: Some(GenericDiffSummary::TabularDiffWrapper(
-                    diff.clone().tabular.summary.to_wrapper(),
+                    diff.tabular.summary.to_wrapper(),
                 )),
                 diff: Some(GenericDiff::TabularDiff(Box::new(diff))),
             });
@@ -235,17 +248,24 @@ impl DiffEntry {
 
         // TODO: handle all diff types more generically
         let diff: Option<GenericDiff> = if should_do_full_diff && data_type == EntryDataType::Text {
-            // Use the Option-aware API to also support add/remove scenarios
-            match repositories::diffs::diff_text_file_nodes(
-                repo,
-                base_entry.as_ref(),
-                head_entry.as_ref(),
+            match diff_files(
+                side(&base_entry).as_ref(),
+                side(&head_entry).as_ref(),
+                TabularDiffParameters::default(),
             )
             .await
             {
-                Ok(text_diff) => Some(GenericDiff::TextDiff(text_diff)),
-                // Any error leaves the entry without a line diff, a version too large for one included.
-                Err(_) => None,
+                Ok(Some(DiffResult::Text(text_diff))) => Some(GenericDiff::TextDiff(text_diff)),
+                Ok(_) => None,
+                // A file whose diff fails still gets an entry.
+                Err(err) => {
+                    tracing::warn!(
+                        oxen.file_path = %file_path.display(),
+                        exception.message = ?err,
+                        "Could not diff a file between two commits"
+                    );
+                    None
+                }
             }
         } else {
             None
@@ -266,7 +286,7 @@ impl DiffEntry {
                 data_type.clone(),
                 &base_entry,
                 &head_entry,
-            )?,
+            ),
             diff,
         })
     }
@@ -324,13 +344,12 @@ impl DiffEntry {
         data_type: EntryDataType,
         base_entry: &Option<FileNode>,
         head_entry: &Option<FileNode>,
-    ) -> Result<Option<GenericDiffSummary>, OxenError> {
+    ) -> Option<GenericDiffSummary> {
         // TODO match on type, and create the appropriate summary
         match data_type {
-            EntryDataType::Tabular => Ok(Some(GenericDiffSummary::TabularDiffWrapper(
-                TabularDiffWrapper::from_file_nodes(base_entry, head_entry)?,
-            ))),
-            _ => Ok(None),
+            EntryDataType::Tabular => TabularDiffWrapper::from_file_nodes(base_entry, head_entry)
+                .map(GenericDiffSummary::TabularDiffWrapper),
+            _ => None,
         }
     }
 

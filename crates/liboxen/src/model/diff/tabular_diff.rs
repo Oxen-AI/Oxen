@@ -43,7 +43,7 @@ pub struct TabularDiffSchemas {
     pub diff: Schema,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
 pub struct TabularDiffParameters {
     pub keys: Vec<String>,
     pub targets: Vec<String>,

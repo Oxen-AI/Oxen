@@ -32,3 +32,23 @@ def test_text_diff_markdown_file_no_changes(shared_datadir):
 
     assert result.text.num_added == 0
     assert result.text.num_removed == 0
+
+
+def test_diff_of_files_that_cannot_be_diffed(tmp_path):
+    first = tmp_path / "first.bin"
+    second = tmp_path / "second.bin"
+    first.write_bytes(b"\xff\x00\x01")
+    second.write_bytes(b"\xff\x00\x02")
+
+    result = diff(first, second)
+
+    assert result.format == "undiffable"
+    assert result.get() == f"Binary files {first} and {second} differ"
+    assert result.undiffable == result.get()
+    assert result.text is None
+
+    unchanged = diff(first, first)
+
+    assert unchanged.format == "unchanged"
+    assert unchanged.get() is None
+    assert unchanged.undiffable is None
