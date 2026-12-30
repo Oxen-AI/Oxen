@@ -1,12 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use crate::core::db;
+use crate::core::db::key_val::kv_db::write_synced;
 use crate::core::merge;
 use crate::core::merge::node_merge_conflict_db_reader::RESOLVED_KEY_PREFIX;
 use crate::error::OxenError;
 use crate::model::{Commit, LocalRepository, merge_conflict::NodeMergeConflict};
 
-use rocksdb::{DB, IteratorMode, WriteBatch, WriteOptions};
+use rocksdb::{DB, IteratorMode, WriteBatch};
 
 /// Creates the DB object then calls write_conflicts_to_disk
 pub fn write_conflicts_to_db(
@@ -30,19 +31,22 @@ pub fn write_conflicts_to_disk(
     base_commit: &Commit,
     conflicts: &[NodeMergeConflict],
 ) -> Result<(), OxenError> {
+    let mut batch = WriteBatch::default();
     // An earlier merge committed by an older version can have left its conflicts
     for item in db.iterator(IteratorMode::Start) {
-        db.delete(item?.0)?;
+        batch.delete(item?.0);
     }
 
     for conflict in conflicts {
         let (_, base_path) = &conflict.base_entry;
         log::debug!("writing conflict to db: {base_path:?}");
         let key = base_path.to_string_lossy();
-        db.put(key.as_bytes(), serde_json::to_string(conflict)?.as_bytes())?;
+        batch.put(key.as_bytes(), serde_json::to_string(conflict)?);
     }
+    write_synced(db, batch)?;
 
-    // Last, since this record is what says the merge has stopped on conflicts
+    // Last, since this record is what says the merge has stopped on conflicts, and only after the
+    // conflicts are synced, so that a power loss can't keep the record and lose one of them
     merge::write_merge_heads(repo, merge_commit, base_commit)
 }
 
@@ -65,10 +69,7 @@ pub(crate) fn mark_conflicts_as_resolved_in_db(
             batch.delete(path.as_bytes());
         }
     }
-    let mut write_opts = WriteOptions::default();
-    write_opts.set_sync(true);
-    db.write_opt(batch, &write_opts)?;
-    Ok(())
+    write_synced(&db, batch)
 }
 
 /// Mark each resolved conflict of the merge in progress at or under one of `paths` unresolved
@@ -96,8 +97,5 @@ pub(crate) fn reopen_conflicts_in_db(
             batch.delete(&key);
         }
     }
-    let mut write_opts = WriteOptions::default();
-    write_opts.set_sync(true);
-    db.write_opt(batch, &write_opts)?;
-    Ok(())
+    write_synced(&db, batch)
 }

@@ -1,6 +1,6 @@
 use crate::error::OxenError;
 
-use rocksdb::{DB, IteratorMode, WriteBatch};
+use rocksdb::{DB, IteratorMode, WriteBatch, WriteOptions};
 use std::str;
 
 /// More efficient than get since it does not actual deserialize the value
@@ -76,5 +76,15 @@ pub fn clear(db: &DB) -> Result<(), OxenError> {
         }
     }
     db.write(batch)?;
+    Ok(())
+}
+
+/// Applies `batch` in one atomic write and syncs it. On macOS the sync is a plain `fsync(2)`, so a
+/// power loss can still lose the write until `sync_filesystem` or an `AtomicFile` publish drains the
+/// drive's cache.
+pub(crate) fn write_synced(db: &DB, batch: WriteBatch) -> Result<(), OxenError> {
+    let mut opts = WriteOptions::default();
+    opts.set_sync(true);
+    db.write_opt(batch, &opts)?;
     Ok(())
 }
