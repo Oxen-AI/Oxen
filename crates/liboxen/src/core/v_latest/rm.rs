@@ -716,6 +716,11 @@ fn stage_committed_removals(
             _ => return Err(OxenError::basic_str("Error: Unexpected file type")),
         }
     }
+    if !resolved.is_empty() {
+        // So a power loss can't keep a resolution and lose the removal that is that resolution
+        staged_db.flush_wal(true)?;
+        util::fs::sync_filesystem(staged_db.path())?;
+    }
     mark_conflicts_as_resolved_in_db(repo, &resolved)?;
     Ok(total)
 }
