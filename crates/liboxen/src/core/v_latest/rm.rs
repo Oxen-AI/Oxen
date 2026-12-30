@@ -1,3 +1,7 @@
+use crate::core::merge::has_merge_head;
+use crate::core::merge::node_merge_conflict_writer::{
+    mark_conflicts_as_resolved_in_db, reopen_conflicts_in_db,
+};
 use crate::error::OxenError;
 use crate::model::LocalRepository;
 use crate::model::MerkleHash;
@@ -222,28 +226,6 @@ fn cleanup_empty_dirs(path: &Path, staged_db: &DB) -> Result<(), OxenError> {
         log::debug!("removing empty dir: {path:?}");
         staged_db.delete(path.to_str().unwrap())?;
     }
-    Ok(())
-}
-
-fn remove_staged_inner(
-    repo: &LocalRepository,
-    paths: &HashSet<PathBuf>,
-    rm_opts: &RmOpts,
-    staged_db: &DB,
-) -> Result<(), OxenError> {
-    log::debug!("remove_staged paths {paths:?}");
-    for path in paths {
-        let relative_path = util::fs::path_relative_to_dir(path, &repo.path)?;
-        let Some(entry) = get_staged_entry(&relative_path, staged_db)? else {
-            continue;
-        };
-        if entry.node.is_dir() && !rm_opts.recursive {
-            let error = format!("`oxen rm` on directory {path:?} requires -r");
-            return Err(OxenError::basic_str(error));
-        }
-        remove_staged_entry(&relative_path, staged_db)?;
-    }
-
     Ok(())
 }
 
@@ -654,10 +636,26 @@ fn apply_removals(
 ) -> Result<CumulativeStats, OxenError> {
     let mut total = CumulativeStats::default();
     let uncommitted = &removals.uncommitted;
-    if !uncommitted.is_empty() && opts.recursive {
-        remove_staged_recursively_inner(repo, uncommitted, staged_db)?;
-    } else if !uncommitted.is_empty() {
-        remove_staged_inner(repo, uncommitted, opts, staged_db)?;
+    if !uncommitted.is_empty() {
+        let mut paths = Vec::with_capacity(uncommitted.len());
+        for path in uncommitted {
+            let path = util::fs::path_relative_to_dir(path, &repo.path)?;
+            if !opts.recursive
+                && get_staged_entry(&path, staged_db)?.is_some_and(|entry| entry.node.is_dir())
+            {
+                let error = format!("`oxen rm` on directory {path:?} requires -r");
+                return Err(OxenError::basic_str(error));
+            }
+            paths.push(path);
+        }
+        reopen_conflicts_in_db(repo, &paths)?;
+        if opts.recursive {
+            remove_staged_recursively_inner(repo, uncommitted, staged_db)?;
+        } else {
+            for path in &paths {
+                remove_staged_entry(path, staged_db)?;
+            }
+        }
     }
 
     // Every committed path has a HEAD to have been found in
@@ -675,7 +673,7 @@ fn apply_removals(
 }
 
 /// Stages the removal of each committed path, given with its HEAD node, and deletes its working
-/// copy unless `keep_working_copy`.
+/// copy unless `keep_working_copy`. Resolves any merge conflict at or under those paths.
 fn stage_committed_removals(
     repo: &LocalRepository,
     head_commit: &Commit,
@@ -685,6 +683,16 @@ fn stage_committed_removals(
     staged_db: &DB,
 ) -> Result<CumulativeStats, OxenError> {
     let mut total = CumulativeStats::default();
+    let mut resolved = vec![];
+    if has_merge_head(repo) {
+        let removed: HashSet<&Path> = committed.iter().map(|(path, _)| path.as_path()).collect();
+        for conflict in repositories::merge::list_conflicts(repo)? {
+            let path = conflict.merge_entry.path;
+            if path.ancestors().any(|path| removed.contains(path)) {
+                resolved.push(path);
+            }
+        }
+    }
     for (path, node) in committed {
         match &node.node {
             EMerkleTreeNode::Directory(_) => {
@@ -708,6 +716,7 @@ fn stage_committed_removals(
             _ => return Err(OxenError::basic_str("Error: Unexpected file type")),
         }
     }
+    mark_conflicts_as_resolved_in_db(repo, &resolved)?;
     Ok(total)
 }
 

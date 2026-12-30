@@ -4,15 +4,14 @@ use crate::core::db;
 pub use crate::core::merge::entry_merge_conflict_db_reader::EntryMergeConflictDBReader;
 pub use crate::core::merge::node_merge_conflict_db_reader::NodeMergeConflictDBReader;
 use crate::core::merge::node_merge_conflict_reader::NodeMergeConflictReader;
-use crate::core::merge::{db_path, node_merge_conflict_writer, write_merge_heads};
+use crate::core::merge::{clear_merge_record, db_path, has_merge_head, node_merge_conflict_writer};
 use crate::core::refs::with_ref_manager;
 use crate::core::staged::get_staged_db_manager;
-use crate::core::v_latest::add;
+use crate::core::staged::staged_db_manager::{StagedWriteBatch, existing_staged_db_manager};
 use crate::core::v_latest::branches::OnConflict;
 use crate::core::v_latest::commits::{get_commit_or_head, list_between, list_from_with_depth};
 use crate::core::v_latest::merge_marker;
 use crate::error::OxenError;
-use crate::model::NewCommit;
 use crate::model::StagedEntryStatus;
 use crate::model::merge_conflict::NodeMergeConflict;
 use crate::model::merkle_tree::node::StagedMerkleTreeNode;
@@ -20,6 +19,7 @@ use crate::model::merkle_tree::node::file_node::FileNode;
 use crate::model::merkle_tree::node::{EMerkleTreeNode, MerkleTreeNode};
 use crate::model::{Branch, Commit, LocalRepository, User};
 use crate::model::{MerkleHash, PartialNode};
+use crate::model::{NewCommit, NewCommitBody};
 use crate::repositories;
 use crate::repositories::commits::commit_writer;
 use crate::repositories::merge::MergeCommits;
@@ -27,10 +27,13 @@ use crate::tasks;
 use crate::util;
 
 use rocksdb::DB;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::str;
+use std::sync::Arc;
 
+use super::index::CommitMerkleTree;
 use super::index::restore;
 use super::index::restore::FileToRestore;
 
@@ -55,36 +58,58 @@ impl MergeResult {
 
 /// Whether a merge is attached to a local working tree.
 #[derive(Debug, Clone, Copy)]
-pub enum LocalCheckout {
+enum LocalCheckout {
     /// Server-side merge: operates on tree data only and does not touch the working tree.
     Absent,
     /// Client-side merge: restores files on disk and advances HEAD, bracketed by MERGE_IN_PROGRESS.
     ///
-    /// `is_resume` is true when a prior attempt at this target was interrupted; the restore path
-    /// then force-restores instead of conflict-checking.
+    /// `is_resume` is true when a prior attempt at this target was interrupted. A fast-forward then
+    /// force-restores instead of conflict-checking, and a three-way merge accepts the changes that
+    /// attempt staged.
     Present { is_resume: bool },
 }
 
 impl LocalCheckout {
-    pub fn writes_to_disk(self) -> bool {
+    fn writes_to_disk(self) -> bool {
         matches!(self, Self::Present { .. })
     }
 
-    pub fn is_resume(self) -> bool {
+    fn is_resume(self) -> bool {
         matches!(self, Self::Present { is_resume: true })
     }
 }
 
-/// Result of a three-way merge conflict analysis. Contains both the conflicts found and the files
-/// from the merge branch that should be included in the merge result.
-pub struct MergeConflictAnalysis {
-    pub conflicts: Vec<NodeMergeConflict>,
-    /// Files added, modified, or deleted on the merge branch (relative to LCA) that should be
-    /// applied to the base tree. Each entry carries its `StagedEntryStatus`.
-    pub entries: Vec<(PathBuf, FileNode, StagedEntryStatus)>,
-    /// Dir/vnode hashes shared between all three trees (LCA, base, merge). Callers building a
-    /// merge commit use this to skip re-scanning unchanged subtrees.
-    pub shared_hashes: HashSet<MerkleHash>,
+/// Result of a three-way merge conflict analysis: the conflicts, and what the merge branch changed
+/// that base did not.
+struct MergeConflictAnalysis {
+    conflicts: Vec<NodeMergeConflict>,
+    /// The files whose change on the merge branch applies to the base tree.
+    entries: Vec<MergeEntry>,
+}
+
+/// A file the merge branch added, modified, or removed since the LCA, where base left it alone.
+struct MergeEntry {
+    /// The file's path, relative to the repository.
+    path: PathBuf,
+    /// Whether the merge branch added, modified, or removed the file.
+    status: StagedEntryStatus,
+    /// The merge branch's file, or for a removal the one it removed.
+    file_node: FileNode,
+    /// Base's file, or `None` for one the merge branch added.
+    base_file_node: Option<FileNode>,
+}
+
+impl MergeEntry {
+    fn to_staged_node(&self) -> StagedMerkleTreeNode {
+        // The commit writer's existing children use full relative paths (e.g. "data/b.txt") as
+        // their names, so a staged entry must match.
+        let mut named_node = self.file_node.clone();
+        named_node.set_name(&self.path.to_string_lossy());
+        StagedMerkleTreeNode {
+            status: self.status.clone(),
+            node: MerkleTreeNode::from_file(named_node),
+        }
+    }
 }
 
 pub async fn has_conflicts(
@@ -112,7 +137,7 @@ pub fn list_conflicts(repo: &LocalRepository) -> Result<Vec<NodeMergeConflict>, 
 }
 
 pub fn mark_conflict_as_resolved(repo: &LocalRepository, path: &Path) -> Result<(), OxenError> {
-    node_merge_conflict_writer::mark_conflict_as_resolved_in_db(repo, path)
+    node_merge_conflict_writer::mark_conflicts_as_resolved_in_db(repo, &[path.to_path_buf()])
 }
 
 /// Check if there are conflicts between the merge commit and the base commit
@@ -135,7 +160,7 @@ pub async fn can_merge_commits(
         return Ok(true);
     }
 
-    let analysis = find_merge_conflicts(repo, &merge_commits, LocalCheckout::Absent).await?;
+    let analysis = find_merge_conflicts(repo, &merge_commits)?;
     Ok(analysis.conflicts.is_empty())
 }
 
@@ -204,7 +229,7 @@ pub async fn list_conflicts_between_commits(
         base: base_commit.clone(),
         merge: merge_commit.clone(),
     };
-    let analysis = find_merge_conflicts(repo, &merge_commits, LocalCheckout::Absent).await?;
+    let analysis = find_merge_conflicts(repo, &merge_commits)?;
     Ok(analysis
         .conflicts
         .iter()
@@ -288,7 +313,7 @@ async fn server_three_way_merge(
     );
 
     // 1. Find conflicts and collect merge entries in a single tree traversal
-    let analysis = find_merge_conflicts(repo, merge_commits, LocalCheckout::Absent).await?;
+    let analysis = find_merge_conflicts(repo, merge_commits)?;
 
     if !analysis.conflicts.is_empty() {
         return Err(OxenError::UpstreamMergeConflict(
@@ -302,51 +327,8 @@ async fn server_three_way_merge(
         ));
     }
 
-    if analysis.entries.is_empty() {
-        // The merge branch contributes no new content on top of base — its changes are already
-        // present in base via a separate path (e.g. base squash-replayed the merge branch). Build
-        // an empty merge commit (two parents, base's tree) so the merge is preserved in commit
-        // history. Mirrors `git merge`'s behavior on a 3-way merge with no content delta.
-        log::info!(
-            "server_three_way_merge: merge {} contributes no new content to base {}; creating empty merge commit",
-            merge_commits.merge.id,
-            merge_commits.base.id,
-        );
-        return create_empty_merge_commit(repo, merge_commits, author);
-    }
-
-    // 2. Build dir_entries HashMap (parent dir -> staged nodes) for the commit writer
-    let mut dir_entries: HashMap<PathBuf, Vec<StagedMerkleTreeNode>> = HashMap::new();
-    for (path, file_node, status) in &analysis.entries {
-        let parent = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-        // The commit writer's existing children use full relative paths (e.g. "data/b.txt") as
-        // their names, so our staged entries must match.
-        let mut named_node = file_node.clone();
-        named_node.set_name(path.to_str().unwrap());
-        dir_entries
-            .entry(parent)
-            .or_default()
-            .push(StagedMerkleTreeNode {
-                status: status.clone(),
-                node: MerkleTreeNode::from_file(named_node),
-            });
-    }
-
-    let new_commit = crate::model::NewCommitBody {
-        message: merge_commits.commit_message(),
-        author: author.name.clone(),
-        email: author.email.clone(),
-    };
-
-    let commit = commit_writer::commit_dir_entries_with_parents(
-        repo,
-        &merge_commits.base,
-        &merge_commits.merge,
-        dir_entries,
-        &new_commit,
-    )?;
-
-    Ok(commit)
+    // 2. Build the merge commit from the trees and the collected entries
+    create_merge_commit(repo, merge_commits, &analysis, author)
 }
 
 /// Client-side merge that alters the local checkout. Merge into the current branch. Returns the
@@ -440,19 +422,19 @@ pub fn remove_conflict_path(repo: &LocalRepository, path: &Path) -> Result<(), O
     Ok(())
 }
 
-/// Abandon an interrupted or in-conflict merge, restoring the working tree to HEAD, unstaging
-/// everything, and clearing every piece of merge state on disk.
+/// Abandon an interrupted or in-conflict merge: restore the working tree to HEAD, unstage
+/// everything, and clear every piece of merge state on disk. Uncommitted changes to tracked files
+/// are lost, even ones the merge left alone.
 ///
 /// Returns `OxenError::NoMergeInProgress` if there is nothing to abort.
 pub async fn abort_merge(repo: &LocalRepository) -> Result<(), OxenError> {
     let hidden_dir = util::fs::oxen_hidden_dir(&repo.path);
     let merge_head_path = hidden_dir.join(constants::MERGE_HEAD_FILE);
-    let orig_head_path = hidden_dir.join(constants::ORIG_HEAD_FILE);
     let conflict_db_path = db_path(repo);
 
     // Gather the identifier of whatever target the in-progress merge was
-    // restoring toward. Either the MERGE_IN_PROGRESS marker (fast-forward
-    // mid-restore) or MERGE_HEAD (3-way conflict state) will tell us. If
+    // restoring toward. Either the MERGE_IN_PROGRESS marker (a merge
+    // interrupted part way) or MERGE_HEAD (3-way conflict state) will tell us. If
     // neither is present, there's no merge to abort. (The conflicts DB
     // directory can exist as an empty rocksdb dir left over from a previous
     // merge, so it is not a reliable "in progress" signal on its own.)
@@ -486,25 +468,18 @@ pub async fn abort_merge(repo: &LocalRepository) -> Result<(), OxenError> {
     )
     .await?;
 
-    // Unstage everything, as git's `merge --abort` resets its index. A merge whose add stopped
-    // part way leaves the files it reached staged, and a later `oxen commit` would take them.
+    // Unstage everything, as git's `merge --abort` resets its index. A merge that stopped on
+    // conflicts leaves its other changes staged, and a later `oxen commit` would take them.
     let staged_repo = repo.clone();
     tasks::spawn_blocking(move || {
-        let staged_dir = util::fs::oxen_hidden_dir(&staged_repo.path).join(constants::STAGED_DIR);
-        if staged_dir.join("CURRENT").exists() {
-            get_staged_db_manager(&staged_repo)?.clear()?;
+        if let Some(staged_db) = existing_staged_db_manager(&staged_repo)? {
+            staged_db.clear()?;
         }
         Ok::<_, OxenError>(())
     })
     .await??;
 
-    merge_marker::clear(repo).await?;
-    if merge_head_path.exists() {
-        tokio::fs::remove_file(&merge_head_path).await?;
-    }
-    if orig_head_path.exists() {
-        tokio::fs::remove_file(&orig_head_path).await?;
-    }
+    clear_merge_record(repo)?;
     if conflict_db_path.exists() {
         tokio::fs::remove_dir_all(&conflict_db_path).await?;
     }
@@ -860,13 +835,15 @@ async fn merge_commits(
         merge_commits.merge.message,
     );
 
-    // Inspect the resume marker. If a prior mutation was interrupted for this
-    // same target, we'll force-restore merge-target files; if it named a
-    // different target, abort. The marker itself is written/cleared inside the
-    // restore loops (fast_forward_merge / find_merge_conflicts) so that a
-    // merge which errors out cleanly on the conflict check never leaves a
-    // stale marker behind.
+    // Inspect the resume marker. A prior merge of this same target was interrupted, so this one
+    // resumes it, and one of a different target makes this merge abort. The marker is written just
+    // before the working tree changes (fast_forward_merge / apply_to_working_tree), so a merge that
+    // errors out cleanly on the conflict check never leaves a stale marker behind.
     let checkout = if checkout.writes_to_disk() {
+        // The next commit finishes the merge recorded here, so another one can't start before it
+        if has_merge_head(repo) {
+            return Err(OxenError::MergeNotConcluded);
+        }
         match merge_marker::read(repo).await? {
             Some(existing) if existing != merge_commits.merge.id => {
                 return Err(OxenError::MergeInProgressMismatch {
@@ -926,9 +903,26 @@ async fn merge_commits(
                 .map(Some);
         }
 
-        let analysis = find_merge_conflicts(repo, merge_commits, checkout).await?;
+        let analysis = Arc::new(find_merge_conflicts(repo, merge_commits)?);
+        log::debug!("Got {} conflicts", analysis.conflicts.len());
 
-        if !analysis.conflicts.is_empty() {
+        let maybe_commit = if analysis.conflicts.is_empty() {
+            // Read before the working tree changes, so a missing user config stops the merge first
+            let author = UserConfig::get()?.to_user();
+            apply_to_working_tree(repo, merge_commits, &analysis, checkout.is_resume()).await?;
+
+            let repo = repo.clone();
+            let merge_commits = merge_commits.clone();
+            let commit = tasks::spawn_blocking(move || {
+                let commit = create_merge_commit(&repo, &merge_commits, &analysis, &author)?;
+                with_ref_manager(&repo, |manager| manager.set_head_commit_id(&commit.id))?;
+                Ok::<_, OxenError>(commit)
+            })
+            .await??;
+            println!("🐂 commit {commit}");
+            Some(commit)
+        } else {
+            apply_to_working_tree(repo, merge_commits, &analysis, checkout.is_resume()).await?;
             println!(
                 r"
 Found {} conflicts, please resolve them before merging.
@@ -941,75 +935,71 @@ Found {} conflicts, please resolve them before merging.
 ",
                 analysis.conflicts.len()
             );
-        }
 
-        log::debug!("Got {} conflicts", analysis.conflicts.len());
+            let repo = repo.clone();
+            let merge_commits = merge_commits.clone();
+            tasks::spawn_blocking(move || {
+                stage_entries(&repo, &analysis)?;
+                node_merge_conflict_writer::write_conflicts_to_db(
+                    &repo,
+                    &merge_commits.merge,
+                    &merge_commits.base,
+                    &analysis.conflicts,
+                )
+            })
+            .await??;
+            None
+        };
 
-        if analysis.conflicts.is_empty() {
-            let commit = if analysis.entries.is_empty() {
-                // Same case as server_three_way_merge: merge contributes no new content on top of
-                // base. Build an empty merge commit aliasing base's tree (matches `git merge`'s
-                // 3-way no-delta behavior). Skips the staging path since there's nothing to stage,
-                // and advances HEAD afterward since `commit_dir_entries_with_parents` and the
-                // empty-merge-commit helper don't update HEAD on their own.
-                let author = UserConfig::get()?.to_user();
-                let commit = create_empty_merge_commit(repo, merge_commits, &author)?;
-                with_ref_manager(repo, |manager| manager.set_head_commit_id(&commit.id))?;
-                commit
-            } else {
-                create_merge_commit(repo, merge_commits, analysis.shared_hashes).await?
-            };
-            Ok(Some(commit))
-        } else {
-            let db_path = db_path(repo);
-            log::debug!("Merger::new() DB {db_path:?}");
-            let opts = db::key_val::opts::default();
-            let merge_db = DB::open(&opts, dunce::simplified(&db_path))?;
-
-            node_merge_conflict_writer::write_conflicts_to_disk(
-                repo,
-                &merge_db,
-                &merge_commits.merge,
-                &merge_commits.base,
-                &analysis.conflicts,
-            )?;
-            Ok(None)
-        }
+        // HEAD has moved, or the conflicts are recorded, so the merge no longer needs resuming
+        merge_marker::clear(repo).await?;
+        Ok(maybe_commit)
     }
 }
 
-async fn create_merge_commit(
+/// Create the merge commit that applies what the merge branch changed to base's tree.
+/// Its parents are base, then the merge branch's commit. The caller advances the appropriate ref.
+fn create_merge_commit(
     repo: &LocalRepository,
     merge_commits: &MergeCommits,
-    shared_hashes: HashSet<MerkleHash>,
+    analysis: &MergeConflictAnalysis,
+    author: &User,
 ) -> Result<Commit, OxenError> {
-    // Record the merge before staging it, as a conflicted merge does, so a merge that stops from
-    // here on is finished by `oxen commit` or abandoned by `oxen merge --abort`. The commit below
-    // takes its parents from the record.
-    {
-        let repo = repo.clone();
-        let merge_commit = merge_commits.merge.clone();
-        let base_commit = merge_commits.base.clone();
-        tasks::spawn_blocking(move || write_merge_heads(&repo, &merge_commit, &base_commit))
-            .await??;
+    if analysis.entries.is_empty() {
+        // The merge branch contributes no new content on top of base — its changes are already
+        // present in base via a separate path (e.g. base squash-replayed the merge branch). Build
+        // an empty merge commit (two parents, base's tree) so the merge is preserved in commit
+        // history. Mirrors `git merge`'s behavior on a 3-way merge with no content delta.
+        log::info!(
+            "merge {} contributes no new content to base {}; creating empty merge commit",
+            merge_commits.merge.id,
+            merge_commits.base.id,
+        );
+        return create_empty_merge_commit(repo, merge_commits, author);
     }
 
-    let base_commit = Some(merge_commits.base.clone());
-    add::add_dir_except(repo, &base_commit, repo.path.clone(), shared_hashes)
-        .await
-        .map_err(|err| match err {
-            OxenError::AddFailed { failures } => OxenError::MergeAddFailed { failures },
-            err => err,
-        })?;
+    // Build dir_entries HashMap (parent dir -> staged nodes) for the commit writer
+    let mut dir_entries: HashMap<PathBuf, Vec<StagedMerkleTreeNode>> = HashMap::new();
+    for entry in &analysis.entries {
+        let parent = entry.path.parent().unwrap_or(Path::new("")).to_path_buf();
+        dir_entries
+            .entry(parent)
+            .or_default()
+            .push(entry.to_staged_node());
+    }
 
-    let commit_msg = merge_commits.commit_message();
-    log::debug!("create_merge_commit {commit_msg}");
+    let new_commit = NewCommitBody {
+        message: merge_commits.commit_message(),
+        author: author.name.clone(),
+        email: author.email.clone(),
+    };
 
-    commit_writer::commit_with_cfg(
+    commit_writer::commit_dir_entries_with_parents(
         repo,
-        commit_msg,
-        &UserConfig::get()?,
-        &commit_writer::default_commit_progress_bar(),
+        &merge_commits.base,
+        &merge_commits.merge,
+        dir_entries,
+        &new_commit,
     )
 }
 
@@ -1102,17 +1092,13 @@ pub fn lowest_common_ancestor_from_commits(
     Ok(Some((*lca).clone()))
 }
 
-/// Analyze a three-way merge between commits. Always returns conflicts and files changed on the
-/// merge branch. When `write_to_disk` is true, also restores non-conflicting merge files to the
-/// working directory (for client-side merges).
-pub async fn find_merge_conflicts(
+/// Analyze a three-way merge between commits, returning its conflicts and what the merge branch
+/// changed. Reads only the commits' trees.
+fn find_merge_conflicts(
     repo: &LocalRepository,
     merge_commits: &MergeCommits,
-    checkout: LocalCheckout,
 ) -> Result<MergeConflictAnalysis, OxenError> {
     log::debug!("finding merge conflicts");
-    let write_to_disk = checkout.writes_to_disk();
-    let is_resume = checkout.is_resume();
     /*
     https://en.wikipedia.org/wiki/Merge_(version_control)#Three-way_merge
 
@@ -1139,9 +1125,7 @@ pub async fn find_merge_conflicts(
     use StagedEntryStatus::*;
 
     let mut conflicts: Vec<NodeMergeConflict> = vec![];
-    let mut entries: Vec<(PathBuf, FileNode, StagedEntryStatus)> = vec![];
-    let mut entries_to_restore: Vec<FileToRestore> = vec![];
-    let mut cannot_overwrite_entries: Vec<PathBuf> = vec![];
+    let mut entries: Vec<MergeEntry> = vec![];
 
     // Read all the entries from each commit into sets we can compare to one another
     let mut lca_hashes = HashSet::new();
@@ -1173,7 +1157,7 @@ pub async fn find_merge_conflicts(
 
     // Then, we load in only the nodes of the merge tree that weren't in the Base tree (or the LCA tree)
     // After this, 'shared hashes' will have all the dir/vnode hashes shared between all 3 trees
-    // This lets us skip checking these nodes, and also lets us skip adding them when creating the merge commit later
+    // This lets us skip checking these nodes
 
     let merge_commit_tree = repositories::tree::get_root_with_children_and_node_hashes(
         repo,
@@ -1224,25 +1208,12 @@ pub async fn find_merge_conflicts(
 
                 if base_eq_lca && !base_eq_merge {
                     // Changed only on merge branch — include in merge result
-                    entries.push((entry_path.clone(), merge_file_node.clone(), Modified));
-                    if write_to_disk {
-                        if is_resume
-                            || restore::should_restore_file(
-                                repo,
-                                Some(base_file_node.clone()),
-                                merge_file_node,
-                                entry_path,
-                            )
-                            .await?
-                        {
-                            entries_to_restore.push(FileToRestore {
-                                file_node: merge_file_node.clone(),
-                                path: entry_path.clone(),
-                            });
-                        } else {
-                            cannot_overwrite_entries.push(entry_path.clone());
-                        }
-                    }
+                    entries.push(MergeEntry {
+                        path: entry_path.clone(),
+                        status: Modified,
+                        file_node: merge_file_node.clone(),
+                        base_file_node: Some(base_file_node.clone()),
+                    });
                 }
 
                 // If all three are different, mark as conflict
@@ -1277,34 +1248,12 @@ pub async fn find_merge_conflicts(
             if base_file_node.is_some() {
                 // Case (b): file exists in base via a shared directory.
                 // It's changed on merge but not on base — include merge version.
-                entries.push((entry_path.clone(), merge_file_node.clone(), Modified));
-                if write_to_disk {
-                    // Remove the parent dir from shared_hashes so add_dir_except will
-                    // scan this directory when creating the merge commit.
-                    if let Some(parent) = entry_path.parent()
-                        && let Some(lca_tree) = &lca_commit_tree
-                        && let Some(dir_node) = lca_tree.get_by_path(parent)?
-                    {
-                        shared_hashes.remove(&dir_node.hash);
-                    }
-
-                    if is_resume
-                        || restore::should_restore_file(
-                            repo,
-                            base_file_node,
-                            merge_file_node,
-                            entry_path,
-                        )
-                        .await?
-                    {
-                        entries_to_restore.push(FileToRestore {
-                            file_node: merge_file_node.clone(),
-                            path: entry_path.clone(),
-                        });
-                    } else {
-                        cannot_overwrite_entries.push(entry_path.clone());
-                    }
-                }
+                entries.push(MergeEntry {
+                    path: entry_path.clone(),
+                    status: Modified,
+                    file_node: merge_file_node.clone(),
+                    base_file_node,
+                });
             } else if let Some(lca_node) = lca_entries.get(entry_path) {
                 // Case (a): file was in LCA, base deleted it.
                 if lca_node.combined_hash() != merge_file_node.combined_hash() {
@@ -1318,20 +1267,12 @@ pub async fn find_merge_conflicts(
                 // If merge didn't change it from LCA, base's deletion wins
             } else {
                 // Truly new file on merge branch
-                entries.push((entry_path.clone(), merge_file_node.clone(), Added));
-                if write_to_disk {
-                    if is_resume
-                        || restore::should_restore_file(repo, None, merge_file_node, entry_path)
-                            .await?
-                    {
-                        entries_to_restore.push(FileToRestore {
-                            file_node: merge_file_node.clone(),
-                            path: entry_path.to_path_buf(),
-                        });
-                    } else {
-                        cannot_overwrite_entries.push(entry_path.clone());
-                    }
-                }
+                entries.push(MergeEntry {
+                    path: entry_path.clone(),
+                    status: Added,
+                    file_node: merge_file_node.clone(),
+                    base_file_node: None,
+                });
             }
         }
     }
@@ -1351,7 +1292,12 @@ pub async fn find_merge_conflicts(
         if let Some(base_file_node) = base_file_node {
             if base_file_node.combined_hash() == lca_file_node.combined_hash() {
                 // Unchanged on base, deleted on merge — delete it
-                entries.push((entry_path.clone(), lca_file_node.clone(), Removed));
+                entries.push(MergeEntry {
+                    path: entry_path.clone(),
+                    status: Removed,
+                    file_node: lca_file_node.clone(),
+                    base_file_node: Some(base_file_node),
+                });
             } else {
                 // Base modified it, merge deleted it — conflict
                 conflicts.push(NodeMergeConflict {
@@ -1365,64 +1311,276 @@ pub async fn find_merge_conflicts(
 
     log::debug!("three_way_merge conflicts.len() {}", conflicts.len());
 
-    // If there are no conflicts, restore the entries
-    if cannot_overwrite_entries.is_empty() {
-        for entry in &entries_to_restore {
-            util::fs::working_tree_path(&repo.path, &entry.path)?;
-        }
+    Ok(MergeConflictAnalysis { conflicts, entries })
+}
 
-        // Working-tree mutation starts here. Bracket it with the resume marker
-        // so a SIGTERM mid-restore can be recovered by a subsequent merge
-        // against the same target. Only when write_to_disk=true — the
-        // server-safe paths leave the working tree untouched.
-        if write_to_disk {
-            merge_marker::write(repo, &merge_commits.merge.id).await?;
-        }
-
-        let version_store = repo.version_store();
-        for entry in entries_to_restore.iter() {
-            restore::restore_file(repo, &entry.file_node, &entry.path, &version_store).await?;
-
-            // If it's a tabular file, we also need to stage the schema
-            if util::fs::is_tabular(&entry.path)
-                && let Some(schema) = repositories::data_frames::schemas::get_by_path(
-                    repo,
-                    &merge_commits.merge,
-                    &entry.path,
-                )?
-            {
-                for field in schema.fields {
-                    if let Some(metadata) = field.metadata {
-                        let _ = repositories::data_frames::schemas::add_column_metadata(
-                            repo,
-                            &entry.path,
-                            &field.name,
-                            &metadata,
-                        )?;
-                    }
-                }
-
-                if let Some(metadata) = schema.metadata {
-                    let _ = repositories::data_frames::schemas::add_schema_metadata(
-                        repo,
-                        &entry.path,
-                        &metadata,
-                    )?;
-                }
+/// Restore the files the merge branch added or modified, and delete the ones it removed. Writes the
+/// resume marker first and leaves it in place.
+///
+/// Fails without touching the working tree when an entry or a conflict has a local or staged
+/// change, or when the merge would replace a file with a directory or a directory with a file.
+async fn apply_to_working_tree(
+    repo: &LocalRepository,
+    merge_commits: &MergeCommits,
+    analysis: &Arc<MergeConflictAnalysis>,
+    is_resume: bool,
+) -> Result<(), OxenError> {
+    let mut cannot_overwrite_entries = {
+        let repo = repo.clone();
+        let analysis = analysis.clone();
+        let base = merge_commits.base.clone();
+        tasks::spawn_blocking(move || {
+            // TODO: Merge these once the commit writer can replace a directory with a file
+            let swaps = file_directory_swaps(&repo, &base, &analysis)?;
+            if !swaps.is_empty() {
+                return Err(OxenError::MergeSwapsFileAndDirectory(swaps));
             }
+            let mut blocked = staged_among(&repo, &analysis, is_resume)?;
+            blocked.extend(obstructions(&repo, &analysis.entries));
+            Ok::<_, OxenError>(blocked)
+        })
+        .await??
+    };
+    for entry in &analysis.entries {
+        // `obstructions` answers for a directory where a file goes, and a removal leaves one alone
+        if !cannot_overwrite_entries.contains(&entry.path)
+            && !repo.path.join(&entry.path).is_dir()
+            && !restore::should_restore_file(
+                repo,
+                entry.base_file_node.clone(),
+                &entry.file_node,
+                &entry.path,
+            )
+            .await?
+        {
+            cannot_overwrite_entries.insert(entry.path.clone());
         }
-
-        if write_to_disk {
-            merge_marker::clear(repo).await?;
+    }
+    // Resolving a conflict overwrites the file at its path
+    for conflict in &analysis.conflicts {
+        let (base_node, path) = &conflict.base_entry;
+        if !repo.path.join(path).is_dir()
+            && !restore::should_restore_file(
+                repo,
+                Some(base_node.clone()),
+                &conflict.merge_entry.0,
+                path,
+            )
+            .await?
+        {
+            cannot_overwrite_entries.insert(path.clone());
         }
-    } else {
-        // If there are conflicts, return an error without restoring anything
-        return Err(OxenError::cannot_overwrite_files(&cannot_overwrite_entries));
+    }
+    if !cannot_overwrite_entries.is_empty() {
+        let paths: Vec<PathBuf> = cannot_overwrite_entries.into_iter().collect();
+        return Err(OxenError::cannot_overwrite_files(&paths));
     }
 
-    Ok(MergeConflictAnalysis {
-        conflicts,
-        entries,
-        shared_hashes,
+    let mut to_remove = vec![];
+    let mut to_restore = vec![];
+    for entry in &analysis.entries {
+        let full_path = util::fs::working_tree_path(&repo.path, &entry.path);
+        if entry.status != StagedEntryStatus::Removed {
+            full_path?;
+            to_restore.push(entry);
+        } else if full_path.is_ok() {
+            to_remove.push(entry.path.clone());
+        } else {
+            log::warn!("Leaving an invalid tree path untouched: {:?}", entry.path);
+        }
+    }
+
+    // Working-tree mutation starts here, so from now on a merge that stops part way is resumed by
+    // merging the same commit again, or abandoned by `oxen merge --abort`
+    merge_marker::write(repo, &merge_commits.merge.id).await?;
+
+    let repo_path = repo.path.clone();
+    tasks::spawn_blocking(move || {
+        for path in to_remove {
+            remove_merged_file(&repo_path, &path)?;
+        }
+        Ok::<_, OxenError>(())
     })
+    .await??;
+
+    let version_store = repo.version_store();
+    for entry in to_restore {
+        restore::restore_file(repo, &entry.file_node, &entry.path, &version_store).await?;
+    }
+    Ok(())
+}
+
+/// Delete the working tree's file at `path`, if there is one. A directory or a symlink there is
+/// left alone, and so is a file reached through a symlinked directory, since Oxen does not track
+/// symlinks or what is behind them.
+fn remove_merged_file(repo_path: &Path, path: &Path) -> Result<(), OxenError> {
+    let behind_symlink = path
+        .ancestors()
+        .skip(1)
+        .any(|dir| dir != Path::new("") && repo_path.join(dir).is_symlink());
+    let full_path = repo_path.join(path);
+    if behind_symlink {
+        return Ok(());
+    }
+    match full_path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => util::fs::remove_file(&full_path),
+        Ok(_) => Ok(()),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(()),
+        Err(err) => Err(OxenError::file_error(&full_path, err)),
+    }
+}
+
+/// The paths of the merge's additions and conflicts where `base` has a file and the merge branch a
+/// directory, or the other way around.
+fn file_directory_swaps(
+    repo: &LocalRepository,
+    base: &Commit,
+    analysis: &MergeConflictAnalysis,
+) -> Result<Vec<PathBuf>, OxenError> {
+    let added = analysis
+        .entries
+        .iter()
+        .filter(|entry| entry.status == StagedEntryStatus::Added)
+        .map(|entry| entry.path.as_path());
+    let conflicts = analysis
+        .conflicts
+        .iter()
+        .map(|conflict| conflict.base_entry.1.as_path());
+
+    // Each path with whether the merge has a directory there, by the path's parent, so each of
+    // base's directories is loaded once. A path is here both ways when one branch edited a file
+    // that the other replaced.
+    let mut by_parent: HashMap<&Path, HashSet<(&Path, bool)>> = HashMap::new();
+    for file in added.chain(conflicts) {
+        for (depth, path) in file.ancestors().enumerate() {
+            if let Some(parent) = path.parent() {
+                by_parent
+                    .entry(parent)
+                    .or_default()
+                    .insert((path, depth > 0));
+            }
+        }
+    }
+
+    // The tree says what base has at a path. Its directory hashes alone do not, since a commit that
+    // replaced a directory with a file can still list the directory.
+    let base_dirs = CommitMerkleTree::dir_hashes(repo, base)?;
+    let mut swaps = BTreeSet::new();
+    for (parent, paths) in by_parent {
+        let Some(parent_node) =
+            CommitMerkleTree::dir_with_children(repo, base, parent, Some(&base_dirs))?
+        else {
+            continue;
+        };
+        for (path, is_dir) in paths {
+            let name = util::fs::path_relative_to_dir(path, parent)?;
+            if let Some(node) = parent_node.get_by_path(name)?
+                && node.is_dir() != is_dir
+            {
+                swaps.insert(path.to_path_buf());
+            }
+        }
+    }
+    Ok(swaps.into_iter().collect())
+}
+
+/// The untracked files and directories in the working tree that stop `entries` from being restored:
+/// a directory where a file goes, or anything else where a directory goes.
+fn obstructions(repo: &LocalRepository, entries: &[MergeEntry]) -> BTreeSet<PathBuf> {
+    let mut dirs: HashSet<&Path> = HashSet::new();
+    let mut blocked = BTreeSet::new();
+    for entry in entries {
+        if entry.status == StagedEntryStatus::Removed {
+            continue;
+        }
+        if repo.path.join(&entry.path).is_dir() {
+            blocked.insert(entry.path.clone());
+        }
+        dirs.extend(entry.path.ancestors().skip(1));
+    }
+    for dir in dirs {
+        let full_path = repo.path.join(dir);
+        if full_path.symlink_metadata().is_ok() && !full_path.is_dir() {
+            blocked.insert(dir.to_path_buf());
+        }
+    }
+    blocked
+}
+
+/// The paths of the merge's entries and conflicts that have a change staged at or under them, or
+/// are under a directory staged for removal or a staged file. A commit after the merge would take
+/// that change over the merge's.
+/// With `is_resume`, an entry staged as [`stage_entries`] stages it is not one of them.
+fn staged_among(
+    repo: &LocalRepository,
+    analysis: &MergeConflictAnalysis,
+    is_resume: bool,
+) -> Result<BTreeSet<PathBuf>, OxenError> {
+    let mut blocked = BTreeSet::new();
+    let Some(staged_db) = existing_staged_db_manager(repo)? else {
+        return Ok(blocked);
+    };
+
+    let entries = analysis
+        .entries
+        .iter()
+        .map(|entry| (&entry.path, Some(entry)));
+    let conflicts = analysis
+        .conflicts
+        .iter()
+        .map(|conflict| (&conflict.base_entry.1, None));
+    let mut dirs: HashSet<&Path> = HashSet::new();
+    for (path, entry) in entries.clone().chain(conflicts.clone()) {
+        dirs.extend(path.ancestors().skip(1));
+        let is_change = match staged_db.read_staged_entry(path)? {
+            None => false,
+            Some(staged) => !entry.is_some_and(|entry| {
+                is_resume
+                    && staged.status == entry.status
+                    && matches!(&staged.node.node, EMerkleTreeNode::File(file)
+                        if file.combined_hash() == entry.file_node.combined_hash())
+            }),
+        };
+        if is_change {
+            blocked.insert(path.clone());
+        }
+    }
+
+    let mut replaced_dirs: HashSet<&Path> = HashSet::new();
+    for dir in dirs {
+        // Any other staged directory is only there for what is staged in it
+        if let Some(staged) = staged_db.read_staged_entry(dir)?
+            && staged.node.is_dir() == (staged.status == StagedEntryStatus::Removed)
+        {
+            replaced_dirs.insert(dir);
+        }
+    }
+    for (path, _) in entries.chain(conflicts) {
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|dir| replaced_dirs.contains(dir))
+        {
+            blocked.insert(path.clone());
+        }
+    }
+    Ok(blocked)
+}
+
+/// Stage what the merge branch changed, so the commit that finishes a conflicted merge has it.
+fn stage_entries(
+    repo: &LocalRepository,
+    analysis: &MergeConflictAnalysis,
+) -> Result<(), OxenError> {
+    let mut batch = StagedWriteBatch::default();
+    let mut dirs: HashSet<&Path> = HashSet::new();
+    for entry in &analysis.entries {
+        dirs.extend(entry.path.ancestors().skip(1));
+        batch.upsert_staged_node(&entry.path, entry.to_staged_node());
+    }
+    for dir in dirs {
+        batch.add_directory(dir);
+    }
+    let staged_db = get_staged_db_manager(repo)?;
+    batch.write(&staged_db.lock_for_write())
 }

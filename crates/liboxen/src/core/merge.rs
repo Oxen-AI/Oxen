@@ -1,4 +1,4 @@
-use crate::constants::{MERGE_DIR, MERGE_HEAD_FILE, ORIG_HEAD_FILE};
+use crate::constants::{MERGE_DIR, MERGE_HEAD_FILE, MERGE_IN_PROGRESS_FILE, ORIG_HEAD_FILE};
 use crate::error::OxenError;
 use crate::model::{Commit, LocalRepository};
 use crate::util;
@@ -27,4 +27,41 @@ pub(crate) fn write_merge_heads(
     let hidden_dir = util::fs::oxen_hidden_dir(&repo.path);
     AtomicFile::new(hidden_dir.join(ORIG_HEAD_FILE)).write(base_commit.id.as_bytes())?;
     AtomicFile::new(hidden_dir.join(MERGE_HEAD_FILE)).write(merge_commit.id.as_bytes())
+}
+
+/// Whether a merge that stopped on conflicts is waiting for the commit that finishes it.
+pub(crate) fn has_merge_head(repo: &LocalRepository) -> bool {
+    util::fs::oxen_hidden_dir(&repo.path)
+        .join(MERGE_HEAD_FILE)
+        .exists()
+}
+
+/// The ids of the base and merge commits of the merge waiting to be finished, or `None` when there
+/// is none.
+pub(crate) fn read_merge_heads(
+    repo: &LocalRepository,
+) -> Result<Option<(String, String)>, OxenError> {
+    if !has_merge_head(repo) {
+        return Ok(None);
+    }
+    let hidden_dir = util::fs::oxen_hidden_dir(&repo.path);
+    let base_id = util::fs::read_from_path(hidden_dir.join(ORIG_HEAD_FILE))?;
+    let merge_id = util::fs::read_from_path(hidden_dir.join(MERGE_HEAD_FILE))?;
+    Ok(Some((
+        base_id.trim().to_string(),
+        merge_id.trim().to_string(),
+    )))
+}
+
+/// Removes the record [`write_merge_heads`] makes and the marker for resuming the merge, if there
+/// are any, since the merge has finished or been abandoned.
+pub(crate) fn clear_merge_record(repo: &LocalRepository) -> Result<(), OxenError> {
+    let hidden_dir = util::fs::oxen_hidden_dir(&repo.path);
+    for name in [MERGE_IN_PROGRESS_FILE, MERGE_HEAD_FILE, ORIG_HEAD_FILE] {
+        let path = hidden_dir.join(name);
+        if path.exists() {
+            util::fs::remove_file(path)?;
+        }
+    }
+    Ok(())
 }

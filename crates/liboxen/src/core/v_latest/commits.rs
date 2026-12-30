@@ -15,6 +15,7 @@ use crate::core::db;
 use crate::core::db::key_val::{opts, str_val_db};
 use crate::core::db::merkle_node::MerkleNodeDB;
 use crate::core::db::weak_cache::WeakDbCache;
+use crate::core::merge::has_merge_head;
 use crate::core::refs::with_ref_manager;
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::error::OxenError;
@@ -78,8 +79,8 @@ pub async fn commit_allow_empty(
     let status = crate::core::v_latest::status::status(repo).await?;
     let has_changes = !status.staged_files.is_empty() || !status.staged_dirs.is_empty();
 
-    if has_changes {
-        // If there are changes, commit normally
+    if has_changes || has_merge_head(repo) {
+        // If there are changes, or a merge to finish, commit normally
         commit_writer::commit(repo, message)
     } else {
         // No changes, create an empty commit

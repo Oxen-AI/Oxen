@@ -131,6 +131,22 @@ pub enum OxenError {
     #[error("Merge in progress targeting commit {expected}, but new merge targets {found}.")]
     MergeInProgressMismatch { expected: String, found: String },
 
+    /// A merge would replace a file with a directory, or a directory with a file, at these paths.
+    #[error("One branch has a file and the other a directory at these paths, which `oxen merge` can't merge yet:\n\n  {}\n", .0.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join("\n  "))]
+    MergeSwapsFileAndDirectory(Vec<PathBuf>),
+
+    /// A commit was attempted to finish a merge that was started on a commit that is not HEAD now.
+    #[error("The merge in progress was started on commit {0}, which is no longer checked out")]
+    MergeStartedElsewhere(String),
+
+    /// A merge was started while an earlier one that stopped on conflicts is not yet committed.
+    #[error("An earlier merge stopped on conflicts and is not committed yet.")]
+    MergeNotConcluded,
+
+    /// A commit was attempted while a merge's conflicts at these paths are not resolved.
+    #[error("These files still have merge conflicts:\n\n  {}\n", .0.iter().map(|path| path.to_string_lossy()).collect::<Vec<_>>().join("\n  "))]
+    UnresolvedMergeConflicts(Vec<PathBuf>),
+
     /// `oxen merge --abort` was invoked with no merge to abort.
     #[error("No merge in progress to abort.")]
     NoMergeInProgress,
@@ -497,17 +513,6 @@ pub enum OxenError {
     /// to the repository, whose version file could not be stored. The vector is non-empty.
     #[error("{}", format_file_failures("add", failures))]
     AddFailed {
-        failures: Vec<(PathBufError, Box<OxenError>)>,
-    },
-
-    /// A conflict-free `oxen merge` staged every file it could, left out each listed file, at its
-    /// path relative to the repository, whose version file could not be stored, and stopped
-    /// before committing with the merge still in progress. The vector is non-empty.
-    #[error(
-        "The merge was not committed. {}",
-        format_file_failures("add", failures)
-    )]
-    MergeAddFailed {
         failures: Vec<(PathBufError, Box<OxenError>)>,
     },
 
@@ -937,9 +942,8 @@ fn is_fatal_http_status(status: http::StatusCode) -> bool {
     status.is_client_error()
 }
 
-/// Multi-line render for [`OxenError::RestoreFailed`], [`OxenError::AddFailed`], and
-/// [`OxenError::MergeAddFailed`]. Each failed file is listed with its underlying error so users
-/// see every problem at once.
+/// Multi-line render for [`OxenError::RestoreFailed`] and [`OxenError::AddFailed`]. Each failed
+/// file is listed with its underlying error so users see every problem at once.
 fn format_file_failures(action: &str, failures: &[(PathBufError, Box<OxenError>)]) -> String {
     let mut out = format!("Failed to {action} {} file(s):", failures.len());
     for (path, err) in failures {
@@ -1039,6 +1043,18 @@ impl OxenError {
             RmWouldLoseStagedContent(_) => {
                 "Stage the file as it is now with `oxen add <path>`, or drop the staged content anyway with `oxen rm --staged -f`."
             }
+            MergeSwapsFileAndDirectory(_) => {
+                "Rename the file or the directory on one of the branches, commit, and merge again."
+            }
+            UnresolvedMergeConflicts(_) => {
+                "Resolve each file, then `oxen add` it. To keep a file deleted, `oxen add` its path."
+            }
+            MergeStartedElsewhere(_) => {
+                "Check out the branch you were merging into, then commit. Or run `oxen merge --abort`."
+            }
+            MergeNotConcluded => {
+                "Resolve the conflicts, `oxen add` the files, and `oxen commit`, or run `oxen merge --abort` to abandon that merge and every uncommitted change."
+            }
             MergeInProgressMismatch { .. } => {
                 "Run `oxen merge --abort` to abandon the in-progress merge, or retry the original target."
             }
@@ -1065,9 +1081,6 @@ impl OxenError {
             }
             AddFailed { .. } => {
                 "The other files were staged. Fix the problem shown for each file listed, then add it again with `oxen add`."
-            }
-            MergeAddFailed { .. } => {
-                "The other files were staged. Fix the problem shown for each file listed, add it again with `oxen add`, then finish the merge with `oxen commit`, or abandon it with `oxen merge --abort`."
             }
             HTTP(req_err) => {
                 if req_err.is_connect() || req_err.is_timeout() {

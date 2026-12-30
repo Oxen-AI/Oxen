@@ -16,11 +16,11 @@ use time::OffsetDateTime;
 use crate::config::UserConfig;
 use crate::constants::DEFAULT_BRANCH_NAME;
 use crate::constants::HEAD_FILE;
-use crate::constants::MERGE_HEAD_FILE;
-use crate::constants::ORIG_HEAD_FILE;
 use crate::core::db;
 use crate::core::db::key_val::str_val_db;
 use crate::core::db::merkle_node::MerkleNodeDB;
+use crate::core::merge::node_merge_conflict_reader::NodeMergeConflictReader;
+use crate::core::merge::{clear_merge_record, has_merge_head, read_merge_heads};
 use crate::core::refs::with_ref_manager;
 use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::index::CommitMerkleTree;
@@ -251,7 +251,32 @@ pub(crate) fn commit_with_cfg(
 
     log::debug!("got dir entries: {:?}", dir_entries.len());
 
-    if dir_entries.is_empty() {
+    let finishes_merge = match read_merge_heads(repo)? {
+        None => false,
+        Some((base_id, merge_id)) => {
+            let head = repositories::commits::head_commit(repo)?;
+            // The merge commit was made, and the process stopped before it cleared the record
+            let is_finished = head.parent_ids == [base_id.clone(), merge_id];
+            if is_finished {
+                clear_merge_record(repo)?;
+            } else if head.id != base_id {
+                return Err(OxenError::MergeStartedElsewhere(base_id));
+            }
+            !is_finished
+        }
+    };
+    if finishes_merge {
+        let unresolved: Vec<PathBuf> = NodeMergeConflictReader::new(repo)?
+            .list_conflicts()?
+            .into_iter()
+            .map(|conflict| conflict.base_entry.1)
+            .collect();
+        if !unresolved.is_empty() {
+            return Err(OxenError::UnresolvedMergeConflicts(unresolved));
+        }
+    }
+
+    if dir_entries.is_empty() && !finishes_merge {
         return Err(OxenError::NoChanges);
     }
 
@@ -267,10 +292,15 @@ pub(crate) fn commit_with_cfg(
     };
     let branch = repositories::branches::current_branch(repo)?;
     let maybe_branch_name = branch.map(|b| b.name);
-    let commit = commit_dir_entries_new(repo, dir_entries, &new_commit)?;
-
-    // Unstage what the commit took, keeping anything staged or restaged since it was read
-    get_staged_db_manager(repo)?.remove_unchanged(&staged_snapshot)?;
+    let commit = if dir_entries.is_empty() {
+        // Every conflict was resolved by keeping a deletion, so the merge changes nothing
+        let head = repositories::commits::head_commit(repo)?;
+        let new_commit =
+            create_merge_commit(repo, message, OffsetDateTime::now_utc(), &new_commit)?;
+        write_commit_with_tree_of(repo, new_commit, head.hash()?)?
+    } else {
+        commit_dir_entries_new(repo, dir_entries, &new_commit)?
+    };
 
     // Write HEAD file and update branch
     let head_path = util::fs::oxen_hidden_dir(&repo.path).join(HEAD_FILE);
@@ -288,6 +318,14 @@ pub(crate) fn commit_with_cfg(
         }
         manager.set_head_commit_id(&commit_id)
     })?;
+
+    // Only now that HEAD has the commit, so a commit that fails can be retried as the same merge
+    if finishes_merge {
+        clear_merge_record(repo)?;
+    }
+
+    // Unstage what the commit took, keeping anything staged or restaged since it was read
+    get_staged_db_manager(repo)?.remove_unchanged(&staged_snapshot)?;
 
     // Print that we finished
     println!(
@@ -310,9 +348,6 @@ pub(crate) fn commit_dir_entries_with_parents(
     dir_entries: HashMap<PathBuf, Vec<StagedMerkleTreeNode>>,
     new_commit: &NewCommitBody,
 ) -> Result<Commit, OxenError> {
-    let parent_commits = vec![base.id.clone(), merge.id.clone()];
-    let message = &new_commit.message;
-
     let dir_entries = with_parent_dirs(dir_entries);
     let directories = dir_entries
         .keys()
@@ -332,9 +367,13 @@ pub(crate) fn commit_dir_entries_with_parents(
     // Sort children and split into VNodes
     let vnode_entries = split_into_vnodes(repo, &dir_entries, &existing_nodes, new_commit)?;
 
-    let timestamp = OffsetDateTime::now_utc();
-
-    let new_commit = create_commit_data(repo, message, timestamp, parent_commits, new_commit)?;
+    let new_commit = NewCommit {
+        parent_ids: vec![base.id.clone(), merge.id.clone()],
+        message: new_commit.message.clone(),
+        author: new_commit.author.clone(),
+        email: new_commit.email.clone(),
+        timestamp: OffsetDateTime::now_utc(),
+    };
     let claimed = ClaimedCommitNode::claim(repo, new_commit)?;
     let node = claimed.node();
     let commit_id = *node.hash();
@@ -1234,32 +1273,18 @@ fn create_merge_commit(
     timestamp: OffsetDateTime,
     new_commit: &NewCommitBody,
 ) -> Result<NewCommit, OxenError> {
-    let hidden_dir = util::fs::oxen_hidden_dir(&repo.path);
-    let merge_head_path = hidden_dir.join(MERGE_HEAD_FILE);
-    let orig_head_path = hidden_dir.join(ORIG_HEAD_FILE);
-
-    // Read parent commit ids
-    let merge_commit_id = util::fs::read_from_path(&merge_head_path)?;
-    let head_commit_id = util::fs::read_from_path(&orig_head_path)?;
-
-    // Cleanup
-    util::fs::remove_file(merge_head_path)?;
-    util::fs::remove_file(orig_head_path)?;
+    let Some((base_id, merge_id)) = read_merge_heads(repo)? else {
+        return Err(OxenError::internal_error("no merge to commit"));
+    };
 
     Ok(NewCommit {
         // The base first, then the merged commit, as git orders a merge's parents
-        parent_ids: vec![head_commit_id, merge_commit_id],
+        parent_ids: vec![base_id, merge_id],
         message: String::from(message),
         author: new_commit.author.clone(),
         email: new_commit.email.clone(),
         timestamp,
     })
-}
-
-fn is_merge_commit(repo: &LocalRepository) -> bool {
-    let hidden_dir = util::fs::oxen_hidden_dir(&repo.path);
-    let merge_head_path = hidden_dir.join(MERGE_HEAD_FILE);
-    merge_head_path.exists()
 }
 
 fn create_commit_data(
@@ -1269,7 +1294,7 @@ fn create_commit_data(
     parent_commits: Vec<String>,
     new_commit: &NewCommitBody,
 ) -> Result<NewCommit, OxenError> {
-    if is_merge_commit(repo) {
+    if has_merge_head(repo) {
         create_merge_commit(repo, message, timestamp, new_commit)
     } else {
         Ok(NewCommit {
