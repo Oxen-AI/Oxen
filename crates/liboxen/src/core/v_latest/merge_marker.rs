@@ -1,8 +1,6 @@
-//! Marker file written at the start of a client-side merge and removed after
-//! HEAD advances. Its presence on a subsequent merge tells the resumed merge
-//! that a prior attempt left the working tree in a half-applied state for the
-//! same target commit and that it should force-restore target files rather
-//! than flag them as conflicts.
+//! Marker file written before a client-side merge changes the working tree, and removed after HEAD
+//! advances or the merge's conflicts are recorded. Its presence on a subsequent merge tells it that
+//! a prior attempt at the same target commit left the working tree in a half-applied state.
 
 use std::path::PathBuf;
 

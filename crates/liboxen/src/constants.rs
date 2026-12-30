@@ -137,15 +137,15 @@ pub const WORKSPACE_CONFIG_LEGACY: &str = "WORKSPACE_CONFIG";
 /// workspace_name_index/ is a RocksDB mapping workspace names to workspace IDs for O(1) lookup
 pub const WORKSPACE_NAME_INDEX_DIR: &str = "workspace_name_index";
 
-/// A client-side three-way merge writes MERGE_HEAD and ORIG_HEAD to keep track of its parents until
-/// the commit that finishes it
+/// A client-side three-way merge that stops on conflicts writes MERGE_HEAD and ORIG_HEAD to keep
+/// track of its parents until the commit that finishes it
 pub const MERGE_HEAD_FILE: &str = "MERGE_HEAD";
-/// A client-side three-way merge writes MERGE_HEAD and ORIG_HEAD to keep track of its parents until
-/// the commit that finishes it
+/// A client-side three-way merge that stops on conflicts writes MERGE_HEAD and ORIG_HEAD to keep
+/// track of its parents until the commit that finishes it
 pub const ORIG_HEAD_FILE: &str = "ORIG_HEAD";
-/// Written at the start of a client-side merge and removed after HEAD advances.
-/// Contents are the target commit id. Presence means a merge was interrupted
-/// mid-mutation and a retry targeting the same commit should force-restore.
+/// Written before a client-side merge changes the working tree, and removed after HEAD advances or
+/// the merge's conflicts are recorded. Contents are the target commit id. Presence means a merge
+/// was interrupted part way, and a retry targeting the same commit resumes it.
 pub const MERGE_IN_PROGRESS_FILE: &str = "MERGE_IN_PROGRESS";
 
 /// Key for if something is synced

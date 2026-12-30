@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::constants::STAGED_DIR;
+use crate::core::merge::node_merge_conflict_writer::reopen_conflicts_in_db;
 use crate::core::staged::get_staged_db_manager;
 use crate::error::{OxenError, PathBufError};
 use crate::model::merkle_tree::node::{EMerkleTreeNode, FileNode, MerkleTreeNode};
@@ -83,11 +84,16 @@ fn restore_staged(repo: &LocalRepository, opts: RestoreOpts) -> Result<(), OxenE
     log::debug!("restore::restore_staged: start");
     let db_path = util::fs::oxen_hidden_dir(&repo.path).join(STAGED_DIR);
     let repo_path = repo.path.clone();
+    let mut paths = Vec::with_capacity(opts.paths.len());
+    for path in &opts.paths {
+        paths.push(util::fs::path_relative_to_dir(path, &repo_path)?);
+    }
+    // Even with nothing staged, since keeping a deletion resolves a conflict and stages nothing
+    reopen_conflicts_in_db(repo, &paths)?;
     if db_path.join("CURRENT").exists() {
         let staged_db_manager = get_staged_db_manager(repo)?;
         let db = staged_db_manager.lock_for_write();
-        for path in &opts.paths {
-            let path = util::fs::path_relative_to_dir(path, &repo_path)?;
+        for path in &paths {
             let mut batch = WriteBatch::default();
 
             // Remove specific staged entry or entries under a directory
@@ -99,8 +105,11 @@ fn restore_staged(repo: &LocalRepository, opts: RestoreOpts) -> Result<(), OxenE
                 match result {
                     Ok((key, _)) => {
                         let key_str = String::from_utf8_lossy(&key);
-                        // if prefix is a file, it will also return true on starts_with
+                        // Siblings such as `data.csv` share the prefix `data` but are not under it
                         if key_str.starts_with(&prefix) {
+                            if !Path::new(key_str.as_ref()).starts_with(path) {
+                                continue;
+                            }
                             batch.delete(&key);
                             log::debug!(
                                 "restore::restore_staged: prepared to remove staged entry for path {key_str:?}"
@@ -331,20 +340,33 @@ pub async fn should_restore_file(
                 return Ok(true);
             }
 
-            // Second, check the combined hashes
-            let file_combined_hash = combined_hash_of(&working_path)?;
-
-            let node_combined_hash = file_node.combined_hash();
-            // File already matches the merge target — no-op. Lets an interrupted
-            // pull resume when the prior pull had time to fully rewrite the file
-            // before being killed.
-            if file_combined_hash == *node_combined_hash {
+            // An interrupted merge restored it already
+            let target_modified = std::time::SystemTime::UNIX_EPOCH
+                + Duration::from_secs(file_node.last_modified_seconds() as u64)
+                + Duration::from_nanos(file_node.last_modified_nanoseconds() as u64);
+            if repo
+                .mtime_matches(
+                    file_last_modified,
+                    filetime::FileTime::from_system_time(target_modified),
+                )
+                .await
+                && file_size == file_node.num_bytes()
+            {
                 return Ok(true);
             }
 
-            let base_hash = base_node.combined_hash();
+            // Second, check the content hashes. The file on disk doesn't carry a data frame's
+            // schema metadata, so its combined hash can't be compared.
+            let hash = MerkleHash::new(util::hasher::u128_hash_file_contents(&working_path)?);
 
-            if file_combined_hash != *base_hash {
+            // File already matches the merge target — no-op. Lets an interrupted
+            // pull resume when the prior pull had time to fully rewrite the file
+            // before being killed.
+            if hash == *file_node.hash() {
+                return Ok(true);
+            }
+
+            if hash != *base_node.hash() {
                 return Ok(false);
             }
         } else {
@@ -364,26 +386,15 @@ pub async fn should_restore_file(
                 return Ok(true);
             }
 
-            // Second, check the combined hashes
-            let file_combined_hash = combined_hash_of(&working_path)?;
-
-            let node_combined_hash = file_node.combined_hash();
-            if file_combined_hash != *node_combined_hash {
+            // Second, check the content hashes
+            let hash = MerkleHash::new(util::hasher::u128_hash_file_contents(&working_path)?);
+            if hash != *file_node.hash() {
                 return Ok(false);
             }
         }
     }
 
     Ok(true)
-}
-
-/// The combined hash of the file at `path`, from its content and its metadata.
-fn combined_hash_of(path: &Path) -> Result<MerkleHash, OxenError> {
-    let file_hash = util::hasher::u128_hash_file_contents(path)?;
-    let (_, _, file_metadata) = repositories::metadata::inspect_file(path, path)?;
-    let file_metadata_hash = util::hasher::maybe_get_metadata_hash(&file_metadata)?;
-    let combined_hash = util::hasher::get_combined_hash(file_metadata_hash, file_hash)?;
-    Ok(MerkleHash::new(combined_hash))
 }
 
 fn abs_duration_diff(a: SystemTime, b: SystemTime) -> Duration {

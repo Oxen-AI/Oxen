@@ -33,6 +33,7 @@ use ignore::gitignore::Gitignore;
 use pathdiff::diff_paths;
 use std::ops::AddAssign;
 
+use crate::core::merge::has_merge_head;
 use crate::core::merge::node_merge_conflict_writer::mark_conflicts_as_resolved_in_db;
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::core::v_latest::rm;
@@ -322,7 +323,6 @@ pub async fn add_files(
     // Lookup the head commit
     let maybe_head_commit = repositories::commits::head_commit_maybe(repo)?;
 
-    let excluded_hashes: HashSet<MerkleHash> = HashSet::new();
     let gitignore = oxenignore::create(repo);
     // Read once here rather than per file: the first read probes the filesystem.
     let mtime_tolerance = match maybe_head_commit {
@@ -331,6 +331,15 @@ pub async fn add_files(
     };
 
     let changes = Arc::new(StagedChanges::default());
+    let conflicts: HashSet<PathBuf> = if has_merge_head(repo) {
+        repositories::merge::list_conflicts(repo)?
+            .into_iter()
+            .map(|conflict| conflict.merge_entry.path)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let mut resolved = vec![];
     let mut paths_to_remove = HashSet::new();
     for path in paths {
         let corrected_path = match (path.is_absolute(), repo_path.is_absolute()) {
@@ -352,7 +361,6 @@ pub async fn add_files(
                 &maybe_head_commit,
                 Arc::clone(&staged_db),
                 path.clone(),
-                excluded_hashes.clone(),
                 &gitignore,
                 Arc::clone(&changes),
             )
@@ -370,7 +378,12 @@ pub async fn add_files(
 
             paths_to_remove.extend(removed_paths);
         } else if corrected_path.is_file() {
-            if oxenignore::is_ignored(&corrected_path, &gitignore, corrected_path.is_dir()) {
+            // Adding a conflicted file is what resolves it, and a staged one can be staged again
+            let relative_path = util::fs::path_relative_to_dir(&corrected_path, &repo.path)?;
+            if oxenignore::is_ignored(&corrected_path, &gitignore, corrected_path.is_dir())
+                && !conflicts.contains(&relative_path)
+                && staged_db.read_staged_entry(&relative_path)?.is_none()
+            {
                 continue;
             }
             let outcome = add_file_inner(
@@ -386,6 +399,10 @@ pub async fn add_files(
         } else if corrected_path.is_symlink() {
             log::debug!("Skipping symlink: {corrected_path:?}");
             continue;
+        } else if let Some(conflict) =
+            kept_deletion(repo, &maybe_head_commit, &conflicts, &corrected_path)?
+        {
+            resolved.push(conflict);
         } else {
             log::debug!("Found nonexistent path {path:?}. Staging for removal. Recursive flag set");
             paths_to_remove.insert(path.to_owned());
@@ -395,6 +412,16 @@ pub async fn add_files(
     let total = changes
         .write(repo, &staged_db, version_store, paths_to_remove)
         .await?;
+    // A directory staged in a conflicted file's place resolves the conflict
+    for conflict in conflicts {
+        if let Some(staged) = staged_db.read_staged_entry(&conflict)?
+            && staged.node.is_dir()
+            && staged.status != StagedEntryStatus::Removed
+        {
+            resolved.push(conflict);
+        }
+    }
+    mark_conflicts_as_resolved_in_db(repo, &resolved)?;
 
     // Stop the timer, and round the duration to the nearest second
     let duration = Duration::from_millis(start.elapsed().as_millis() as u64);
@@ -410,45 +437,34 @@ pub async fn add_files(
     Ok(total)
 }
 
-// Skip all checks on the subdirs contained in excluded_hashes
-pub async fn add_dir_except(
+/// The path, relative to the repository, of the one of `conflicts` at `path` that keeping the file
+/// deleted resolves: one whose file is neither on disk nor in the head commit, so there is no
+/// removal to stage. `None` for any other path.
+fn kept_deletion(
     repo: &LocalRepository,
     maybe_head_commit: &Option<Commit>,
-    path: PathBuf,
-    excluded_hashes: HashSet<MerkleHash>,
-) -> Result<CumulativeStats, OxenError> {
-    let staged_db = Arc::new(get_staged_db_manager(repo)?);
-
-    // Get the version store from the repository
-    let version_store = repo.version_store();
-    let gitignore = None;
-
-    let changes = Arc::new(StagedChanges::default());
-    process_add_dir(
-        repo,
-        &repo.path,
-        maybe_head_commit,
-        Arc::clone(&staged_db),
-        path,
-        excluded_hashes,
-        &gitignore,
-        Arc::clone(&changes),
-    )
-    .await?;
-    changes
-        .write(repo, &staged_db, &version_store, HashSet::new())
-        .await
+    conflicts: &HashSet<PathBuf>,
+    path: &Path,
+) -> Result<Option<PathBuf>, OxenError> {
+    let Some(head_commit) = maybe_head_commit else {
+        return Ok(None);
+    };
+    let path = util::fs::path_relative_to_dir(path, &repo.path)?;
+    if !conflicts.contains(&path) {
+        return Ok(None);
+    }
+    let head_dirs = CommitMerkleTree::dir_hashes(repo, head_commit)?;
+    let is_kept_deletion = CommitMerkleTree::read_file(repo, &head_dirs, &path)?.is_none();
+    Ok(is_kept_deletion.then_some(path))
 }
 
 /// Record in `changes` what adding each file under `path` changes in the staged db.
-#[allow(clippy::too_many_arguments)]
 async fn process_add_dir(
     repo: &LocalRepository,
     repo_path: &Path,
     maybe_head_commit: &Option<Commit>,
     staged_db: Arc<StagedDBManager>,
     path: PathBuf,
-    excluded_hashes: HashSet<MerkleHash>,
     gitignore: &Option<Gitignore>,
     changes: Arc<StagedChanges>,
 ) -> Result<(), OxenError> {
@@ -463,13 +479,11 @@ async fn process_add_dir(
     let added_file_counter = Arc::new(AtomicU64::new(0));
     let unchanged_file_counter = Arc::new(AtomicU64::new(0));
 
-    // If any dirs are excluded, get the dir_hashes map from the head commit
     let dir_hashes = match maybe_head_commit.clone() {
         Some(head_commit) => Some(CommitMerkleTree::dir_hashes(repo, &head_commit)?),
         None => None,
     };
     let dir_hashes = Arc::new(dir_hashes);
-    let excluded_hashes = Arc::new(excluded_hashes.clone());
 
     let conflicts: HashSet<PathBuf> = repositories::merge::list_conflicts(repo)?
         .into_iter()
@@ -502,7 +516,6 @@ async fn process_add_dir(
             let maybe_head_commit = Arc::clone(&maybe_head_commit);
 
             let dir_hashes = Arc::clone(&dir_hashes);
-            let excluded_hashes = Arc::clone(&excluded_hashes);
 
             let repo = Arc::clone(&repo);
             let repo_path = Arc::clone(&repo_path);
@@ -520,14 +533,6 @@ async fn process_add_dir(
             async move {
                 let process_directory = move || async move {
                     let dir_path = util::fs::path_relative_to_dir(&dir, &*Arc::clone(&repo_path))?;
-                    // Check if the dir is excluded
-                    if let Some(dir_hashes_ref) = dir_hashes.as_ref()
-                        && let Some(dir_hash) = dir_hashes_ref.get(&dir_path)
-                        && excluded_hashes.contains(dir_hash)
-                    {
-                        return Ok::<(), OxenError>(());
-                    }
-
                     let dir_node =
                         maybe_load_directory(&repo, &maybe_head_commit, &dir_path, &dir_hashes)?;
 
@@ -602,12 +607,16 @@ async fn process_add_dir(
                                             mbps
                                         ));
 
+                                        let is_conflict = conflicts.contains(
+                                            &util::fs::path_relative_to_dir(&path, &*repo_path)?,
+                                        );
                                         if path.is_dir()
-                                            || oxenignore::is_ignored(
-                                                &path,
-                                                &gitignore,
-                                                path.is_dir(),
-                                            )
+                                            || !is_conflict
+                                                && oxenignore::is_ignored(
+                                                    &path,
+                                                    &gitignore,
+                                                    path.is_dir(),
+                                                )
                                         {
                                             return Ok::<(), OxenError>(());
                                         }
@@ -881,8 +890,8 @@ fn process_add_file(
         "status {status:?} hash {hash:?} num_bytes {num_bytes:?} mtime {mtime:?} file_node {maybe_file_node:?}"
     );
 
-    let resolves_conflict = maybe_file_node.is_some() && merge_conflicts.contains(&relative_path);
-    if resolves_conflict {
+    let resolves_conflict = merge_conflicts.contains(&relative_path);
+    if resolves_conflict && maybe_file_node.is_some() {
         log::debug!("merge conflict resolved: {relative_path:?}");
         status = StagedEntryStatus::Modified; // Mark as modified if there's a conflict
     }
@@ -900,6 +909,16 @@ fn process_add_file(
         }
         log::debug!("file matches HEAD - unstaging {relative_path:?}");
         return Ok(AddOutcome::Unstaged(relative_path));
+    }
+
+    // Content that is staged already keeps its entry, which can carry a schema change
+    if !resolves_conflict
+        && let Some(staged) = staged_db.read_staged_entry(&relative_path)?
+        && staged.node.is_file()
+        && keeps_staged_entry(&staged, &hash)?
+    {
+        log::debug!("file is already staged as it is - keeping its staged entry");
+        return Ok(AddOutcome::Unchanged);
     }
 
     let (mime_type, data_type, metadata) = repositories::metadata::inspect_file(&full_path, path)?;
@@ -1209,7 +1228,7 @@ fn unstage_reverted(
     Ok(())
 }
 
-/// Whether `staged`, the entry staged for a file whose content `hash` matches HEAD, stays staged.
+/// Whether `staged`, the entry staged for a file whose content is `hash`, stays staged as it is.
 /// An entry staging that content, such as one carrying a schema change, stays, and a staged removal
 /// or a staged edit since reverted does not.
 fn keeps_staged_entry(staged: &StagedMerkleTreeNode, hash: &MerkleHash) -> Result<bool, OxenError> {

@@ -4,7 +4,7 @@ use crate::model::Commit;
 use crate::model::LocalRepository;
 use crate::model::merge_conflict::MergeConflict;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct MergeCommits {
     pub lca: Option<Commit>,
     pub base: Commit,
@@ -90,15 +90,18 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use filetime::{FileTime, set_file_mtime};
+    use serde_json::json;
 
     use crate::core::df::tabular;
     use crate::core::merge::node_merge_conflict_reader::NodeMergeConflictReader;
+    use crate::core::merge::{clear_merge_record, has_merge_head, write_merge_heads};
+    use crate::core::staged::get_staged_db_manager;
 
     use crate::constants::{self, DEFAULT_BRANCH_NAME};
     use crate::core::v_latest::merge_marker;
     use crate::error::OxenError;
     use crate::model::{Commit, LocalRepository, User};
-    use crate::opts::DFOpts;
+    use crate::opts::{DFOpts, RestoreOpts, RmOpts};
     use crate::repositories;
     use crate::repositories::merge::{lowest_common_ancestor_from_commits, merge_into_base};
     use crate::repositories::{branches, tree};
@@ -348,7 +351,7 @@ mod tests {
                 !util::fs::oxen_hidden_dir(&repo.path)
                     .join(constants::MERGE_HEAD_FILE)
                     .exists(),
-                "the merge commit clears the merge's record"
+                "a merge without conflicts leaves no record"
             );
 
             // There should be 5 files: [a.txt, b.txt, c.txt, d.txt e.txt]
@@ -717,7 +720,7 @@ mod tests {
         repositories::commit(repo, "Add other.txt on main")?;
 
         // A different mtime on models/a.toml and on an untracked copy of the file B adds, so the
-        // merge compares their content and metadata with the commits'
+        // merge compares their content with the commits'
         let past = FileTime::from_unix_time(1_000_000_000, 0);
         set_file_mtime(&a_path, past)?;
         util::fs::write_to_path(&new_path, "new")?;
@@ -1717,6 +1720,10 @@ mod tests {
         util::fs::write_to_path(&file, "feature side")?;
         repositories::add(repo, &file).await?;
         repositories::commit(repo, "feature modification")?;
+        let added = repo.path.join("added.txt");
+        util::fs::write_to_path(&added, "added")?;
+        repositories::add(repo, &added).await?;
+        repositories::commit(repo, "feature addition")?;
 
         repositories::checkout(repo, &base_branch).await?;
         util::fs::write_to_path(&file, "base side")?;
@@ -1731,8 +1738,11 @@ mod tests {
         assert!(hidden.join(crate::constants::MERGE_HEAD_FILE).exists());
         assert!(hidden.join(crate::constants::ORIG_HEAD_FILE).exists());
 
+        assert_eq!(repositories::status(repo).await?.staged_files.len(), 1);
+
         repositories::merge::abort_merge(repo).await?;
 
+        assert!(repositories::status(repo).await?.staged_files.is_empty());
         assert!(!hidden.join(crate::constants::MERGE_HEAD_FILE).exists());
         assert!(!hidden.join(crate::constants::ORIG_HEAD_FILE).exists());
         assert!(
@@ -1743,103 +1753,463 @@ mod tests {
         Ok(())
     }
 
-    // Merges "feature" while notes.txt's version file cannot be stored, and checks the merge stops
-    // in progress, recording both of its parents.
-    async fn assert_merge_stops_on_add_failure(
-        repo: &LocalRepository,
-        base_tip: &Commit,
-        merge_tip: &Commit,
-    ) -> Result<(), OxenError> {
-        let result = repositories::merge::merge(repo, "feature").await;
-        let Err(OxenError::MergeAddFailed { failures }) = result else {
-            panic!("expected MergeAddFailed, got {result:?}");
-        };
-        let failed_paths: Vec<_> = failures.iter().map(|(path, _)| path.to_string()).collect();
-        assert_eq!(failed_paths, ["notes.txt"]);
-        let hidden = util::fs::oxen_hidden_dir(&repo.path);
-        assert_eq!(
-            util::fs::read_from_path(hidden.join(constants::MERGE_HEAD_FILE))?,
-            merge_tip.id,
-            "the merge records the commit it merges"
-        );
-        assert_eq!(
-            util::fs::read_from_path(hidden.join(constants::ORIG_HEAD_FILE))?,
-            base_tip.id,
-            "the merge records the commit it merges into"
-        );
-        Ok(())
-    }
-
-    // A conflict-free merge that cannot store a file's version file stops with the merge in
-    // progress. Aborting it unstages what it staged, and after it stops again, adding that file
-    // and committing makes the merge commit.
-    async fn case_merge_add_failure_leaves_merge_to_commit_or_abort(
+    // A three-way merge commits exactly what the merged branch changed, with that branch's own file
+    // records, and leaves everything else in the working tree and the staging area alone.
+    async fn case_merge_three_way_commits_exactly_the_merged_changes(
         repo: &LocalRepository,
     ) -> Result<(), OxenError> {
         let base_branch = repositories::branches::current_branch(repo)?.unwrap().name;
+        let write = |path: &str, contents: &str| {
+            let path = repo.path.join(path);
+            util::fs::create_dir_all(path.parent().unwrap())?;
+            util::fs::write_to_path(&path, contents)
+        };
+        let add_metadata = |path: &str, description: &str| {
+            let metadata = json!({ "description": description });
+            repositories::data_frames::schemas::add_column_metadata(repo, path, "id", &metadata)?;
+            repositories::data_frames::schemas::add_schema_metadata(repo, path, &metadata)
+        };
+
+        write("rows.csv", "id,name\n1,a\n")?;
+        write("edited.txt", "committed")?;
+        write("gone.txt", "gone")?;
+        write("dir/gone.txt", "gone too")?;
+        repositories::add(repo, &repo.path).await?;
+        add_metadata("rows.csv", "base")?;
+        repositories::commit(repo, "lca")?;
 
         repositories::branches::create_checkout(repo, "feature")?;
-        let feature_file = repo.path.join("feature.txt");
-        util::fs::write_to_path(&feature_file, "feature")?;
-        repositories::add(repo, &feature_file).await?;
-        let merge_tip = repositories::commit(repo, "feature side")?;
+        for path in ["gone.txt", "dir/gone.txt"] {
+            util::fs::remove_file(repo.path.join(path))?;
+        }
+        write("rows.csv", "id,name\n1,a\n2,b\n")?;
+        write("new.csv", "id,name\n3,c\n")?;
+        write("dir/new.txt", "new")?;
+        write("adds/new.txt", "new")?;
+        repositories::add(repo, &repo.path).await?;
+        add_metadata("rows.csv", "feature")?;
+        add_metadata("new.csv", "feature")?;
+        let feature = repositories::commit(repo, "feature side")?;
+
+        repositories::checkout(repo, &base_branch).await?;
+        write("base.txt", "base")?;
+        repositories::add(repo, &repo.path.join("base.txt")).await?;
+        let base = repositories::commit(repo, "base side")?;
+
+        // Nothing is merged over a staged change: here `dir` is staged for removal, which a later
+        // commit would apply to the file the merge adds in it
+        repositories::rm(repo, &RmOpts::from_path_recursive("dir")).await?;
+        let result = repositories::merge::merge(repo, "feature").await;
+        let err = result.expect_err("a staged removal must refuse the merge");
+        let refused = Path::new("dir").join("new.txt").display().to_string();
+        assert!(err.to_string().contains(&refused), "{err}");
+        assert!(repo.path.join("gone.txt").exists() && !repo.path.join("new.csv").exists());
+        assert!(!merge_marker::exists(repo).await?);
+        get_staged_db_manager(repo)?.clear()?;
+
+        // An untracked file where the merge needs a directory refuses it before anything changes
+        write("adds", "untracked")?;
+        let result = repositories::merge::merge(repo, "feature").await;
+        let err = result.expect_err("an untracked file in a directory's place must refuse");
+        assert!(err.to_string().contains("adds"), "{err}");
+        assert!(repo.path.join("gone.txt").exists());
+
+        // So does that file staged, even once it is gone from disk
+        repositories::add(repo, &repo.path.join("adds")).await?;
+        util::fs::remove_file(repo.path.join("adds"))?;
+        let result = repositories::merge::merge(repo, "feature").await;
+        let err = result.expect_err("a staged file in a directory's place must refuse");
+        let refused = Path::new("adds").join("new.txt").display().to_string();
+        assert!(err.to_string().contains(&refused), "{err}");
+        get_staged_db_manager(repo)?.clear()?;
+        write("adds", "untracked")?;
+        assert!(!merge_marker::exists(repo).await?);
+        util::fs::remove_file(repo.path.join("adds"))?;
+
+        // An earlier attempt stopped after it removed one file
+        util::fs::remove_file(repo.path.join("gone.txt"))?;
+        merge_marker::write(repo, &feature.id).await?;
+
+        write("notes.txt", "untracked")?;
+        write("edited.txt", "edited but not committed")?;
+        write("staged.txt", "staged")?;
+        repositories::add(repo, &repo.path.join("staged.txt")).await?;
+
+        let merged = repositories::merge::merge(repo, "feature").await?.unwrap();
+
+        assert_eq!(merged.parent_ids, [base.id.clone(), feature.id.clone()]);
+        assert_eq!(repositories::commits::head_commit(repo)?.id, merged.id);
+        assert!(!merge_marker::exists(repo).await?);
+        for path in ["rows.csv", "new.csv", "dir/new.txt", "adds/new.txt"] {
+            let theirs = tree::get_file_by_path(repo, &feature, path)?.unwrap();
+            let ours = tree::get_file_by_path(repo, &merged, path)?.unwrap();
+            assert_eq!(ours.combined_hash(), theirs.combined_hash(), "{path}");
+            assert!(repo.path.join(path).is_file(), "{path}");
+        }
+        let expected = Some(json!({ "description": "feature" }));
+        for path in ["rows.csv", "new.csv"] {
+            let schema = repositories::data_frames::schemas::get_by_path(repo, &merged, path)?;
+            let schema = schema.expect("a data frame has a schema");
+            assert_eq!(schema.metadata, expected, "{path}");
+            assert_eq!(schema.fields[0].metadata, expected, "{path}");
+        }
+        for path in ["gone.txt", "dir/gone.txt"] {
+            assert!(!repo.path.join(path).exists(), "{path} is deleted");
+            assert!(tree::get_file_by_path(repo, &merged, path)?.is_none());
+        }
+        for path in ["notes.txt", "staged.txt"] {
+            assert!(tree::get_file_by_path(repo, &merged, path)?.is_none());
+        }
+        let edited = repo.path.join("edited.txt");
+        assert_eq!(
+            util::fs::read_from_path(&edited)?,
+            "edited but not committed"
+        );
+        assert_eq!(
+            tree::get_file_by_path(repo, &merged, "edited.txt")?.map(|node| *node.hash()),
+            tree::get_file_by_path(repo, &base, "edited.txt")?.map(|node| *node.hash()),
+        );
+        let status = repositories::status(repo).await?;
+        assert_eq!(
+            status.staged_files.keys().collect::<Vec<_>>(),
+            [Path::new("staged.txt")]
+        );
+        assert_eq!(
+            status.modified_files.iter().collect::<Vec<_>>(),
+            [Path::new("edited.txt")]
+        );
+        assert_eq!(status.untracked_files, [PathBuf::from("notes.txt")]);
+        assert!(status.removed_files.is_empty());
+        Ok(())
+    }
+
+    // A deletion is all the merged branch contributes. It is refused over a local edit, on a first
+    // attempt and on a resumed one, then applied.
+    async fn case_merge_three_way_deletion_alone_resumes(
+        repo: &LocalRepository,
+    ) -> Result<(), OxenError> {
+        let base_branch = repositories::branches::current_branch(repo)?.unwrap().name;
+        let gone = repo.path.join("gone.txt");
+        util::fs::write_to_path(&gone, "gone")?;
+        repositories::add(repo, &gone).await?;
+        repositories::commit(repo, "lca")?;
+
+        repositories::branches::create_checkout(repo, "feature")?;
+        util::fs::remove_file(&gone)?;
+        repositories::add(repo, &gone).await?;
+        let feature = repositories::commit(repo, "remove gone.txt")?;
 
         repositories::checkout(repo, &base_branch).await?;
         let base_file = repo.path.join("base.txt");
         util::fs::write_to_path(&base_file, "base")?;
         repositories::add(repo, &base_file).await?;
-        let base_tip = repositories::commit(repo, "base side")?;
+        let base = repositories::commit(repo, "base side")?;
 
-        // The merge stages the working tree, so an uncommitted file is the one with a version
-        // file to store. A regular file where its version directory goes blocks the store.
-        let hidden = util::fs::oxen_hidden_dir(&repo.path);
-        let versions_dir = hidden
-            .join(constants::VERSIONS_DIR)
-            .join(constants::FILES_DIR);
-        let notes_file = repo.path.join("notes.txt");
-        let (contents, blocker) = (0..)
-            .find_map(|n| {
-                let contents = format!("notes {n}");
-                let hash = util::hasher::hash_buffer(contents.as_bytes());
-                let blocker = versions_dir.join(&hash[..2]);
-                (!blocker.exists()).then_some((contents, blocker))
-            })
-            .expect("some contents have an unused version directory");
-        util::fs::write_to_path(&notes_file, contents)?;
-        util::fs::write_to_path(&blocker, "not a directory")?;
+        util::fs::write_to_path(&gone, "a local edit")?;
+        let result = repositories::merge::merge(repo, "feature").await;
+        let err = result.expect_err("a local edit must refuse the deletion");
+        assert!(err.to_string().contains("gone.txt"), "{err}");
+        assert_eq!(util::fs::read_from_path(&gone)?, "a local edit");
 
-        assert_merge_stops_on_add_failure(repo, &base_tip, &merge_tip).await?;
-        repositories::merge::abort_merge(repo).await?;
-        let status = repositories::status(repo).await?;
+        // Resuming an interrupted attempt keeps an edit made since it stopped
+        merge_marker::write(repo, &feature.id).await?;
+        let result = repositories::merge::merge(repo, "feature").await;
+        let err = result.expect_err("a resume must refuse over a local edit");
+        assert!(err.to_string().contains("gone.txt"), "{err}");
+        assert_eq!(util::fs::read_from_path(&gone)?, "a local edit");
+
+        util::fs::write_to_path(&gone, "gone")?;
+        let merged = repositories::merge::merge(repo, "feature").await?.unwrap();
+        assert_eq!(merged.parent_ids, [base.id, feature.id]);
+        assert!(!gone.exists());
+        assert!(tree::get_file_by_path(repo, &merged, "gone.txt")?.is_none());
+        assert!(!merge_marker::exists(repo).await?);
+        Ok(())
+    }
+
+    // A merge that stops on a conflict stages the merged branch's other changes, so the commit that
+    // resolves it has them, metadata and deletions included. No other merge starts until then.
+    async fn case_merge_conflict_stages_the_other_changes(
+        repo: &LocalRepository,
+    ) -> Result<(), OxenError> {
+        let base_branch = repositories::branches::current_branch(repo)?.unwrap().name;
+        let write = |path: &str, contents: &str| {
+            let path = repo.path.join(path);
+            util::fs::create_dir_all(path.parent().unwrap())?;
+            util::fs::write_to_path(&path, contents)
+        };
+        write("shared.txt", "lca")?;
+        write("rows.csv", "id,name\n1,a\n")?;
+        write("gone.txt", "gone")?;
+        write("sub/kept_deleted.txt", "lca")?;
+        write("removed_by_us.txt", "lca")?;
+        repositories::add(repo, &repo.path).await?;
+        repositories::commit(repo, "lca")?;
+
+        repositories::branches::create_checkout(repo, "feature")?;
+        write("shared.txt", "feature")?;
+        write("new.txt", "new")?;
+        util::fs::remove_file(repo.path.join("gone.txt"))?;
+        write("removed_by_us.txt", "feature")?;
+        write("rows.csv", "id,name\n1,a\n2,b\n")?;
+        write("sub/kept_deleted.txt", "feature")?;
+        write("sub/extra.txt", "feature")?;
+        repositories::add(repo, &repo.path).await?;
+        let metadata = json!({ "description": "feature" });
+        repositories::data_frames::schemas::add_schema_metadata(repo, "rows.csv", &metadata)?;
+        let feature = repositories::commit(repo, "feature side")?;
+
+        repositories::checkout(repo, &base_branch).await?;
+        write("shared.txt", "base")?;
+        write("removed_by_us.txt", "base")?;
+        repositories::add(repo, &repo.path.join("removed_by_us.txt")).await?;
+        repositories::add(repo, &repo.path.join("shared.txt")).await?;
+        repositories::rm(repo, &RmOpts::from_path("sub/kept_deleted.txt")).await?;
+        let base = repositories::commit(repo, "base side")?;
+
+        // `oxen checkout --theirs` would overwrite an edit to the conflicted file
+        write("shared.txt", "a local edit")?;
+        let result = repositories::merge::merge(repo, "feature").await;
+        let err = result.expect_err("an edited conflicted file must refuse the merge");
+        assert!(err.to_string().contains("shared.txt"), "{err}");
+        assert!(!repo.path.join("new.txt").exists());
+
+        // A staged change to the conflicted file would pass for its resolution
+        write("shared.txt", "staged")?;
+        repositories::add(repo, &repo.path.join("shared.txt")).await?;
+        let result = repositories::merge::merge(repo, "feature").await;
+        let err = result.expect_err("a staged conflicted file must refuse the merge");
+        assert!(err.to_string().contains("shared.txt"), "{err}");
+        assert!(!repo.path.join("new.txt").exists());
+        get_staged_db_manager(repo)?.clear()?;
+        write("shared.txt", "base")?;
+
+        assert!(repositories::merge::merge(repo, "feature").await?.is_none());
+
+        // Interrupted before the conflicts were recorded, the merge resumes over what it staged
+        clear_merge_record(repo)?;
+        merge_marker::write(repo, &feature.id).await?;
+        assert!(repositories::merge::merge(repo, "feature").await?.is_none());
+        assert!(!merge_marker::exists(repo).await?);
+
+        let result = repositories::merge::merge(repo, "feature").await;
+        assert!(matches!(result, Err(OxenError::MergeNotConcluded)));
+
+        // Nor is it committed with a conflict unresolved. Adding everything keeps the metadata
+        let err = repositories::commit(repo, "resolve").expect_err("nothing is resolved");
+        assert!(matches!(&err, OxenError::UnresolvedMergeConflicts(paths) if paths.len() == 3));
+
+        // What the merge staged in a directory is unstaged by its own path
+        let extra = repo.path.join("sub").join("extra.txt");
+        repositories::restore(repo, RestoreOpts::from_staged_path(&extra)).await?;
+        let staged_files = repositories::status(repo).await?.staged_files;
+        assert!(!staged_files.contains_key(Path::new("sub/extra.txt")));
+        write("sub/extra.txt", "edited")?;
+
+        repositories::rm(repo, &RmOpts::from_path("removed_by_us.txt")).await?;
+        write("shared.txt", "resolved")?;
+        repositories::add(repo, &repo.path).await?;
+        let err = repositories::commit(repo, "resolve").expect_err("one is unresolved");
         assert!(
-            status.staged_files.is_empty(),
-            "the abort leaves nothing staged: {:?}",
-            status.staged_files
+            matches!(&err, OxenError::UnresolvedMergeConflicts(paths)
+                if paths == &[PathBuf::from("sub/kept_deleted.txt")]),
+            "{err}"
         );
-        assert!(status.staged_dirs.is_empty());
-        assert_eq!(repositories::commits::head_commit(repo)?.id, base_tip.id);
-        assert!(!feature_file.exists());
-        assert!(
-            notes_file.exists(),
-            "the uncommitted file stays in the working tree"
-        );
-        assert!(!hidden.join(constants::MERGE_HEAD_FILE).exists());
-        assert!(!hidden.join(constants::ORIG_HEAD_FILE).exists());
 
-        assert_merge_stops_on_add_failure(repo, &base_tip, &merge_tip).await?;
-        util::fs::remove_file(&blocker)?;
-        repositories::add(repo, &notes_file).await?;
-        let merged = repositories::commit(repo, "finish the merge")?;
+        // Unstaging a resolution leaves its conflict unresolved again, a kept deletion included.
+        // An ignore rule does not stop a conflicted file from being resolved.
+        let kept_deleted = repo.path.join("sub/kept_deleted.txt");
+        let assert_unresolved = |path: &str| {
+            let err = repositories::commit(repo, "resolve").expect_err("one is unresolved");
+            assert!(
+                matches!(&err, OxenError::UnresolvedMergeConflicts(paths)
+                    if paths == &[PathBuf::from(path)]),
+                "{err}"
+            );
+        };
+        write("sub/kept_deleted.txt", "resolved")?;
+        repositories::add(repo, &kept_deleted).await?;
+        let mut rm_staged = RmOpts::from_path("sub/kept_deleted.txt");
+        rm_staged.staged = true;
+        repositories::rm(repo, &rm_staged).await?;
+        assert_unresolved("sub/kept_deleted.txt");
+        util::fs::remove_file(&kept_deleted)?;
+        repositories::add(repo, &kept_deleted).await?;
+        let sub = repo.path.join("sub");
+        repositories::restore(repo, RestoreOpts::from_staged_path(&sub)).await?;
+        assert_unresolved("sub/kept_deleted.txt");
+
+        // A directory in a conflicted file's place resolves it too
+        util::fs::create_dir_all(&kept_deleted)?;
+        util::fs::write_to_path(kept_deleted.join("inner.txt"), "inner")?;
+        repositories::add(repo, &kept_deleted).await?;
+        assert!(repositories::merge::list_conflicts(repo)?.is_empty());
+
+        // An `oxen rm --staged` that is refused unstages nothing
+        let result = repositories::rm(repo, &rm_staged).await;
+        assert!(result.is_err(), "a directory needs -r");
+        assert!(repositories::merge::list_conflicts(repo)?.is_empty());
+        rm_staged.recursive = true;
+        repositories::rm(repo, &rm_staged).await?;
+        util::fs::remove_dir_all(&kept_deleted)?;
+        assert_unresolved("sub/kept_deleted.txt");
+        repositories::add(repo, &kept_deleted).await?;
+        repositories::data_frames::schemas::rm(repo, "shared.txt", true)?;
+        assert_unresolved("shared.txt");
+        util::fs::write_to_path(repo.path.join(".oxenignore"), "shared.txt\n")?;
+        repositories::add(repo, &repo.path.join("shared.txt")).await?;
+        util::fs::remove_file(repo.path.join(".oxenignore"))?;
+        let shared = repo.path.join("shared.txt");
+        repositories::restore(repo, RestoreOpts::from_staged_path(&shared)).await?;
+        let err = repositories::commit(repo, "resolve").expect_err("its resolution is unstaged");
+        assert!(
+            matches!(&err, OxenError::UnresolvedMergeConflicts(paths)
+                if paths == &[PathBuf::from("shared.txt")]),
+            "{err}"
+        );
+        repositories::add(repo, &shared).await?;
+        repositories::add(repo, &extra).await?;
+
+        let merged = repositories::commit(repo, "resolve")?;
+        assert_eq!(merged.parent_ids, [base.id, feature.id]);
+        assert!(tree::get_file_by_path(repo, &merged, "new.txt")?.is_some());
+        let merged_extra = tree::get_file_by_path(repo, &merged, "sub/extra.txt")?.unwrap();
+        let edited_hash = util::hasher::hash_buffer_128bit(b"edited");
+        assert_eq!(merged_extra.hash().to_u128(), edited_hash);
+        for path in ["gone.txt", "sub/kept_deleted.txt", "removed_by_us.txt"] {
+            assert!(
+                tree::get_file_by_path(repo, &merged, path)?.is_none(),
+                "{path}"
+            );
+        }
+        let schema = repositories::data_frames::schemas::get_by_path(repo, &merged, "rows.csv")?;
+        assert_eq!(
+            schema.expect("a data frame has a schema").metadata,
+            Some(metadata)
+        );
+        assert!(repositories::status(repo).await?.is_clean());
+        Ok(())
+    }
+
+    // A merge that would swap a file and a directory is refused with nothing changed, whichever
+    // branch has the directory. Keeping a deletion resolves a merge's only conflict, with nothing
+    // staged.
+    async fn case_merge_refuses_file_directory_swap(
+        repo: &LocalRepository,
+    ) -> Result<(), OxenError> {
+        let base_branch = repositories::branches::current_branch(repo)?.unwrap().name;
+        let dir = repo.path.join("d");
+        let write =
+            |path: &str, contents: &str| util::fs::write_to_path(repo.path.join(path), contents);
+        util::fs::create_dir_all(&dir)?;
+        write("d/x.txt", "x")?;
+        write("p", "a file")?;
+        write("deleted.txt", "lca")?;
+        repositories::add(repo, &repo.path).await?;
+        repositories::commit(repo, "lca")?;
+
+        repositories::branches::create_checkout(repo, "adds-in-directory")?;
+        write("deleted.txt", "changed")?;
+        write("d/new.txt", "new")?;
+        repositories::add(repo, &repo.path).await?;
+        repositories::commit(repo, "add d/new.txt")?;
+
+        repositories::checkout(repo, &base_branch).await?;
+        repositories::branches::create_checkout(repo, "edits-both")?;
+        write("d/x.txt", "edited")?;
+        write("p", "edited")?;
+        repositories::add(repo, &repo.path).await?;
+        repositories::commit(repo, "edit d/x.txt and p")?;
+
+        repositories::checkout(repo, &base_branch).await?;
+        repositories::branches::create_checkout(repo, "changes-deleted")?;
+        write("deleted.txt", "changed")?;
+        repositories::add(repo, &repo.path).await?;
+        let changes_deleted = repositories::commit(repo, "change deleted.txt")?;
+
+        repositories::checkout(repo, &base_branch).await?;
+        repositories::branches::create_checkout(repo, "has-file")?;
+        repositories::rm(repo, &RmOpts::from_path_recursive("d")).await?;
+        repositories::commit(repo, "remove d")?;
+        write("d", "a file")?;
+        repositories::add(repo, &dir).await?;
+        repositories::rm(repo, &RmOpts::from_path("p")).await?;
+        repositories::commit(repo, "add the file d and remove p")?;
+        util::fs::create_dir_all(repo.path.join("p"))?;
+        write("p/x.txt", "in a directory")?;
+        repositories::add(repo, &repo.path.join("p")).await?;
+        repositories::commit(repo, "add the directory p")?;
+
+        // The other branch edited what was replaced here, so both paths would be conflicts
+        let result = repositories::merge::merge(repo, "edits-both").await;
+        let err = result.expect_err("a conflict between a file and a directory must refuse");
+        assert!(
+            matches!(&err, OxenError::MergeSwapsFileAndDirectory(paths)
+                if paths == &[PathBuf::from("d"), PathBuf::from("p")]),
+            "{err}"
+        );
+
+        // Here the file is on the current branch
+        let result = repositories::merge::merge(repo, "adds-in-directory").await;
+        let err = result.expect_err("a directory over a file must refuse the merge");
+        assert!(
+            matches!(&err, OxenError::MergeSwapsFileAndDirectory(paths)
+                if paths == &[PathBuf::from("d")]),
+            "{err}"
+        );
+        assert_eq!(util::fs::read_from_path(&dir)?, "a file");
+
+        // The same with the edit on the current branch and the replacement on the other
+        util::fs::remove_file(&dir)?;
+        util::fs::remove_dir_all(repo.path.join("p"))?;
+        repositories::checkout(repo, "edits-both").await?;
+        let result = repositories::merge::merge(repo, "has-file").await;
+        let err = result.expect_err("a conflict between a file and a directory must refuse");
+        assert!(
+            matches!(&err, OxenError::MergeSwapsFileAndDirectory(paths)
+                if paths == &[PathBuf::from("d"), PathBuf::from("p")]),
+            "{err}"
+        );
+
+        repositories::checkout(repo, &base_branch).await?;
+        repositories::rm(repo, &RmOpts::from_path("deleted.txt")).await?;
+        let base = repositories::commit(repo, "remove deleted.txt")?;
+        let result = repositories::merge::merge(repo, "has-file").await;
+        let err = result.expect_err("a file over a directory must refuse the merge");
+        assert!(
+            matches!(&err, OxenError::MergeSwapsFileAndDirectory(paths)
+                if paths == &[PathBuf::from("d"), PathBuf::from("p")]),
+            "{err}"
+        );
+        assert!(dir.join("x.txt").exists());
+        assert!(!merge_marker::exists(repo).await?);
+
+        let merged = repositories::merge::merge(repo, "changes-deleted").await?;
+        assert!(merged.is_none());
+        repositories::add(repo, &repo.path.join("deleted.txt")).await?;
+        let merged = repositories::commit(repo, "keep it deleted")?;
         assert_eq!(
             merged.parent_ids,
-            [base_tip.id, merge_tip.id],
-            "the base is the first parent, as in git"
+            [base.id.clone(), changes_deleted.id.clone()]
         );
+        assert!(tree::get_file_by_path(repo, &merged, "deleted.txt")?.is_none());
+        assert!(!has_merge_head(repo));
+
+        // A record of that merge left behind does not make the next commit a merge
+        write_merge_heads(repo, &changes_deleted, &base)?;
+        write("after.txt", "after")?;
+        repositories::add(repo, &repo.path.join("after.txt")).await?;
+        let after = repositories::commit(repo, "after the merge")?;
+        assert_eq!(after.parent_ids, [merged.id]);
+
+        // Nor is a merge started on another commit finished on this one
+        write_merge_heads(repo, &changes_deleted, &base)?;
+        let err = repositories::commit(repo, "elsewhere").expect_err("HEAD has moved");
         assert!(
-            repositories::entries::get_file(repo, &merged, "feature.txt")?.is_some(),
-            "the merge commit carries the merged branch's file"
+            matches!(&err, OxenError::MergeStartedElsewhere(id) if *id == base.id),
+            "{err}"
         );
-        assert!(!hidden.join(constants::MERGE_HEAD_FILE).exists());
+        clear_merge_record(repo)?;
         Ok(())
     }
 
@@ -2167,10 +2537,29 @@ mod tests {
             start_case(
                 &repo,
                 &fixture_entries,
-                "merge-add-failure-leaves-merge-to-commit-or-abort",
+                "merge-three-way-commits-exactly-the-merged-changes",
             )
             .await?;
-            case_merge_add_failure_leaves_merge_to_commit_or_abort(&repo).await?;
+            case_merge_three_way_commits_exactly_the_merged_changes(&repo).await?;
+
+            start_case(
+                &repo,
+                &fixture_entries,
+                "merge-three-way-deletion-alone-resumes",
+            )
+            .await?;
+            case_merge_three_way_deletion_alone_resumes(&repo).await?;
+
+            start_case(
+                &repo,
+                &fixture_entries,
+                "merge-conflict-stages-the-other-changes",
+            )
+            .await?;
+            case_merge_conflict_stages_the_other_changes(&repo).await?;
+
+            start_case(&repo, &fixture_entries, "merge-refuses-file-directory-swap").await?;
+            case_merge_refuses_file_directory_swap(&repo).await?;
 
             start_case(&repo, &fixture_entries, "merge-abort-clears-conflict-state").await?;
             case_merge_abort_clears_conflict_state(&repo).await?;

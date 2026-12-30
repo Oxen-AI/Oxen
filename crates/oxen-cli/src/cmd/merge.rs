@@ -26,7 +26,7 @@ impl RunCmd for MergeCmd {
             .arg(
                 Arg::new("abort")
                     .long("abort")
-                    .help("Abandon an interrupted or in-conflict merge and restore HEAD.")
+                    .help("Abandon an interrupted or in-conflict merge and restore HEAD, discarding every uncommitted change to a tracked file.")
                     .action(clap::ArgAction::SetTrue)
                     .conflicts_with("BRANCH"),
             )

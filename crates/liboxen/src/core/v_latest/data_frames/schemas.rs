@@ -14,6 +14,7 @@ use std::str;
 
 use crate::constants;
 use crate::core::db;
+use crate::core::merge::node_merge_conflict_writer::reopen_conflicts_in_db;
 
 use crate::core::staged::staged_db_manager::get_staged_db_manager;
 use crate::core::v_latest::index::CommitMerkleTree;
@@ -181,6 +182,7 @@ pub fn rm(repo: &LocalRepository, path: impl AsRef<Path>, staged: bool) -> Resul
     }
 
     let path = path.as_ref();
+    reopen_conflicts_in_db(repo, &[path.to_path_buf()])?;
     let staged_db_manager = get_staged_db_manager(repo)?;
     let db = staged_db_manager.lock_for_write();
     let key = path.to_string_lossy();

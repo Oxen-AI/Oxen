@@ -5,6 +5,11 @@ use rocksdb::{DB, IteratorMode};
 use std::path::Path;
 use std::str;
 
+/// Starts the key of a resolved conflict, which is kept until the merge ends so that unstaging its
+/// resolution can make it unresolved again. No path contains a NUL byte.
+pub(super) const RESOLVED_KEY_PREFIX: u8 = 0;
+
+/// Reads the conflicts that are not resolved.
 pub struct NodeMergeConflictDBReader {}
 
 impl NodeMergeConflictDBReader {
@@ -39,7 +44,7 @@ impl NodeMergeConflictDBReader {
     }
 
     pub fn has_conflicts(db: &DB) -> Result<bool, OxenError> {
-        Ok(db.iterator(IteratorMode::Start).count() > 0)
+        Ok(!Self::list_conflicts(db)?.is_empty())
     }
 
     pub fn list_conflicts(db: &DB) -> Result<Vec<NodeMergeConflict>, OxenError> {
@@ -47,6 +52,7 @@ impl NodeMergeConflictDBReader {
         let iter = db.iterator(IteratorMode::Start);
         for item in iter {
             match item {
+                Ok((key, _)) if key.first() == Some(&RESOLVED_KEY_PREFIX) => {}
                 Ok((_, value)) => {
                     let entry: NodeMergeConflict = serde_json::from_str(str::from_utf8(&value)?)?;
                     conflicts.push(entry);
