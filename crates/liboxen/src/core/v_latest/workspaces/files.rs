@@ -2,6 +2,7 @@ use bytes::{Bytes, BytesMut};
 use filetime::FileTime;
 use futures::StreamExt;
 use parking_lot::{Mutex, RwLockWriteGuard};
+use rayon::prelude::*;
 use reqwest::Client;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::HeaderValue;
@@ -16,6 +17,7 @@ use std::iter::successors;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use url::{Host, Url};
 use zip::ZipArchive;
 
@@ -27,8 +29,8 @@ use crate::core::staged::staged_db_manager::{
     live_staged_db_manager, read_from_db, staged_entries_under,
 };
 use crate::core::v_latest::add::{
-    get_file_node, process_add_file_with_staged_db_manager, stage_version_files,
-    status_against_node, version_file_node,
+    FileStatus, get_file_node, stage_files, stage_version_files, status_against_node,
+    version_file_node,
 };
 use crate::core::v_latest::index::CommitMerkleTree;
 use crate::core::v_latest::workspaces::data_frames::IndexReplacement;
@@ -45,6 +47,7 @@ use crate::repositories;
 use crate::repositories::metadata::{StoredVersion, inspect_bytes, inspect_file, inspect_stored};
 use crate::repositories::tree::get_dir_with_children;
 use crate::storage::VersionLocation;
+use crate::storage::version_store::store_all_versions_from_paths;
 use crate::tasks;
 use crate::util;
 use crate::util::fs::{LineCounts, metadata as fs_metadata, path_relative_to_dir};
@@ -57,25 +60,22 @@ const MAX_COMPRESSION_RATIO: u64 = 100; // Maximum allowed
 
 // TODO: Do we deprecate this, if we always upload to version store?
 pub async fn add(workspace: &Workspace, filepath: impl AsRef<Path>) -> Result<PathBuf, OxenError> {
-    let filepath = filepath.as_ref().to_path_buf();
-    repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
-        add_locked(&workspace, &filepath, &guard).await
-    })
-    .await
-}
-
-/// [`add`] for a caller that holds `workspace`'s lock.
-pub(crate) async fn add_locked(
-    workspace: &Workspace,
-    filepath: &Path,
-    _guard: &WorkspaceGuard,
-) -> Result<PathBuf, OxenError> {
-    // Stage the file using the repositories::add method
-    p_add_file(workspace, filepath).await?;
+    let filepath = filepath.as_ref();
+    add_many(workspace, vec![filepath.to_path_buf()]).await?;
 
     // Return the relative path of the file in the workspace
-    let relative_path = util::fs::path_relative_to_dir(filepath, &workspace.workspace_repo.path)?;
-    Ok(relative_path)
+    util::fs::path_relative_to_dir(filepath, &workspace.workspace_repo.path)
+}
+
+/// Store the version files of the files at `paths`, which are in `workspace`'s directory, then stage
+/// them all. A path with no file at it, such as a directory, is skipped. A file that can't be read
+/// or stored, or that would make a path both a file and a folder, fails the call with nothing
+/// staged, while an error once staging has begun can leave some of them staged.
+pub async fn add_many(workspace: &Workspace, paths: Vec<PathBuf>) -> Result<(), OxenError> {
+    repo_locks::with_workspace_lock(workspace, move |workspace, guard| async move {
+        add_many_locked(&workspace, paths, &guard).await
+    })
+    .await
 }
 
 /// Stage each of `paths` for removal and return the ones that could not be staged. An error on one
@@ -827,23 +827,15 @@ pub async fn upload_zip(
     workspace: &Workspace,
     branch: &Branch,
 ) -> Result<Commit, OxenError> {
-    // Unzip the files and add
-    for temp_file in temp_files {
-        let files = decompress_zip(&temp_file.temp_file_path)?;
-
-        for file in files.iter() {
-            // Skip files in __MACOSX directories
-            if file
-                .components()
-                .any(|component| component.as_os_str().to_string_lossy() == "__MACOSX")
-            {
-                log::debug!("Skipping __MACOSX file: {file:?}");
-                continue;
-            }
-
-            repositories::workspaces::files::add(workspace, file).await?;
+    let files = tasks::spawn_blocking(move || {
+        let mut files = vec![];
+        for temp_file in &temp_files {
+            files.extend(decompress_zip(&temp_file.temp_file_path)?);
         }
-    }
+        Ok::<_, OxenError>(files)
+    })
+    .await??;
+    add_many(workspace, files).await?;
 
     let data = NewCommitBody {
         message: commit_message.to_string(),
@@ -1061,22 +1053,12 @@ async fn fetch_file(
     }
 
     // decompress and stage file
-    if is_zip {
-        let files = decompress_zip(&save_path)?;
-        log::debug!("workspace::files::import_file unzipped file");
-
-        for file in files.iter() {
-            log::debug!("file::import add file {file:?}");
-            let path = repositories::workspaces::files::add(workspace, file).await?;
-            log::debug!("file::import add file ✅ success! staged file {path:?}");
-        }
+    let files = if is_zip {
+        tasks::spawn_blocking(move || decompress_zip(&save_path)).await??
     } else {
-        log::debug!("file::import add file {:?}", filepath);
-        let path = repositories::workspaces::files::add(workspace, &save_path).await?;
-        log::debug!("file::import add file ✅ success! staged file {path:?}");
-    }
-
-    Ok(())
+        vec![save_path]
+    };
+    add_many(workspace, files).await
 }
 
 fn delete_file(workspace: &Workspace, path: impl AsRef<Path>) -> Result<(), OxenError> {
@@ -1144,8 +1126,9 @@ pub async fn save_stream(
     Ok(full_dir)
 }
 
-/// Extracts the archive into the directory that holds it, then removes the archive whether or not
-/// extraction succeeded.
+/// Extracts the archive into the directory that holds it, leaving out the `__MACOSX` directories
+/// where macOS keeps resource forks, then removes the archive whether or not extraction succeeded.
+/// Blocks.
 pub fn decompress_zip(zip_filepath: &PathBuf) -> Result<Vec<PathBuf>, OxenError> {
     let extracted = extract_zip(zip_filepath);
     log::debug!("files::decompress_zip removing zip file: {zip_filepath:?}");
@@ -1153,6 +1136,11 @@ pub fn decompress_zip(zip_filepath: &PathBuf) -> Result<Vec<PathBuf>, OxenError>
     let files = extracted?;
     removed?;
     Ok(files)
+}
+
+/// Whether the zip entry `name` is in a `__MACOSX` directory, which is never extracted.
+fn is_macos_metadata(name: &Path) -> bool {
+    name.iter().any(|part| part == "__MACOSX")
 }
 
 fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
@@ -1174,6 +1162,9 @@ fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
         })?;
         // Refuse the whole archive before anything is written if any entry would be refused.
         util::fs::normalize_relative_path(&name)?;
+        if is_macos_metadata(&name) {
+            continue;
+        }
 
         let uncompressed_size = zip_file.size();
         let compressed_size = zip_file.compressed_size();
@@ -1212,6 +1203,7 @@ fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
     };
 
     // iterate thru zip archive and save the decompressed file
+    let mut buffer = vec![0; BUFFER_SIZE_THRESHOLD];
     for i in 0..archive.len() {
         let mut zip_file = archive.by_index(i).map_err(|e| {
             OxenError::basic_str(format!("Failed to access zip file at index {i}: {e}"))
@@ -1220,6 +1212,9 @@ fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
         let mut zipfile_name = zip_file.mangled_name().map_err(|e| {
             OxenError::basic_str(format!("Failed to read the name of zip entry {i}: {e}"))
         })?;
+        if is_macos_metadata(&zipfile_name) {
+            continue;
+        }
 
         // Sanitize filename
         if let Some(zipfile_name_str) = zipfile_name.to_str()
@@ -1253,7 +1248,6 @@ fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
             util::fs::create_dir_all(&outpath)?;
         } else {
             let mut outfile = File::create(&outpath)?;
-            let mut buffer = vec![0; BUFFER_SIZE_THRESHOLD];
 
             loop {
                 let n = zip_file.read(&mut buffer)?;
@@ -1270,51 +1264,86 @@ fn extract_zip(zip_filepath: &Path) -> Result<Vec<PathBuf>, OxenError> {
     Ok(files)
 }
 
-async fn p_add_file(workspace: &Workspace, path: &Path) -> Result<(), OxenError> {
+async fn add_many_locked(
+    workspace: &Workspace,
+    paths: Vec<PathBuf>,
+    _guard: &WorkspaceGuard,
+) -> Result<(), OxenError> {
     let mtime_tolerance = workspace.base_repo.mtime_tolerance().await;
-    let (ws, file_path) = (workspace.clone(), path.to_path_buf());
-    // The file's status against the commit, or None when there is no file at `path`.
-    let file_status = tasks::spawn_blocking(move || {
-        let relative_path = path_relative_to_dir(&file_path, &ws.workspace_repo.path)?;
-        let full_path = ws.workspace_repo.path.join(&relative_path);
-        if !full_path.is_file() {
+    let ws = workspace.clone();
+    let (files, dirs) =
+        tasks::spawn_blocking(move || statuses_against_commit(&ws, &paths, mtime_tolerance))
+            .await??;
+
+    // A file the commit has at its path is stored only when the store has lost the commit's copy.
+    let version_store = workspace.base_repo.version_store();
+    let committed_hashes: Vec<String> = files
+        .iter()
+        .filter(|file| file.status == StagedEntryStatus::Unmodified)
+        .map(|file| file.hash.to_string())
+        .collect();
+    let lost = version_store
+        .find_missing_versions(&committed_hashes)
+        .await?;
+    let lost: HashSet<String> = lost.into_iter().collect();
+    let to_store = files
+        .iter()
+        .filter(|file| {
+            file.status != StagedEntryStatus::Unmodified || lost.contains(&file.hash.to_string())
+        })
+        .map(|file| (file.hash, file.data_path.clone()))
+        .collect();
+    store_all_versions_from_paths(&*version_store, to_store).await?;
+
+    let workspace = workspace.clone();
+    tasks::spawn_blocking(move || stage_files(&workspace, files, &dirs)).await?
+}
+
+/// The status of the file at each of `paths` against `workspace`'s commit, leaving out a path with
+/// no file at it, and the commit's directories, which are empty when no path has a file. Blocks
+/// while it hashes the files in parallel.
+fn statuses_against_commit(
+    workspace: &Workspace,
+    paths: &[PathBuf],
+    mtime_tolerance: Duration,
+) -> Result<(Vec<FileStatus>, HashMap<PathBuf, MerkleHash>), OxenError> {
+    let root = &workspace.workspace_repo.path;
+    // Grouped by directory, so each directory's committed files are read once
+    let mut by_dir: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
+    for path in paths {
+        let relative_path = path_relative_to_dir(path, root)?;
+        let data_path = root.join(&relative_path);
+        if !data_path.is_file() {
             tracing::debug!(
                 oxen.file_path = %relative_path.display(),
                 "Skipping a workspace add of a path that is not a file"
             );
-            return Ok(None);
+            continue;
         }
-        let parent_path = relative_path.parent().unwrap_or(Path::new(""));
-        let dirs = CommitMerkleTree::dir_hashes(&ws.base_repo, &ws.commit)?;
-        let maybe_dir_node =
-            get_dir_with_children(&ws.base_repo, &ws.commit, parent_path, Some(&dirs))?;
-        let file_name = file_path.file_name().unwrap_or_default().to_string_lossy();
-        let file_node = get_file_node(&maybe_dir_node, &*file_name)?;
-        status_against_node(file_node, &full_path, mtime_tolerance)
-            .map(|status| Some((status, dirs)))
-    })
-    .await??;
-    let Some((file_status, dirs)) = file_status else {
-        return Ok(());
-    };
-
-    // Store the file in the version store using the hash as the key. A file the commit has at this
-    // path is stored only when the store has lost the commit's copy.
-    let version_store = workspace.base_repo.version_store();
-    let hash = file_status.hash;
-    if file_status.status != StagedEntryStatus::Unmodified
-        || !version_store.version_exists(&hash.to_string()).await?
-    {
-        version_store
-            .store_version_from_path(hash, &file_status.data_path)
-            .await?;
+        let dir = relative_path.parent().unwrap_or(Path::new(""));
+        by_dir.entry(dir.to_path_buf()).or_default().push(data_path);
+    }
+    if by_dir.is_empty() {
+        return Ok((vec![], HashMap::new()));
     }
 
-    let (workspace, path) = (workspace.clone(), path.to_path_buf());
-    tasks::spawn_blocking(move || {
-        process_add_file_with_staged_db_manager(&workspace, file_status, &path, &dirs)
-    })
-    .await?
+    let (repo, commit) = (&workspace.base_repo, &workspace.commit);
+    let dir_hashes = CommitMerkleTree::dir_hashes(repo, commit)?;
+    let statuses: Vec<Vec<FileStatus>> = by_dir
+        .into_par_iter()
+        .map(|(dir, files)| {
+            let dir_node = get_dir_with_children(repo, commit, dir, Some(&dir_hashes))?;
+            files
+                .into_par_iter()
+                .map(|data_path| {
+                    let file_name = data_path.file_name().unwrap_or_default().to_string_lossy();
+                    let file_node = get_file_node(&dir_node, &*file_name)?;
+                    status_against_node(file_node, &data_path, mtime_tolerance)
+                })
+                .collect()
+        })
+        .collect::<Result<_, OxenError>>()?;
+    Ok((statuses.into_iter().flatten().collect(), dir_hashes))
 }
 
 fn p_rm(workspace: &Workspace, path: &Path) -> Result<Vec<ErrorFileInfo>, OxenError> {

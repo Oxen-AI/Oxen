@@ -368,6 +368,9 @@ impl VersionStore for LocalVersionStore {
     }
 
     async fn find_missing_versions(&self, hashes: &[String]) -> Result<Vec<String>, OxenError> {
+        if hashes.is_empty() {
+            return Ok(vec![]);
+        }
         let store = LocalVersionStore::new(&self.root_path);
         let hashes: HashSet<String> = hashes.iter().cloned().collect();
         tasks::spawn_blocking(move || {

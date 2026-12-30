@@ -2,6 +2,7 @@ use filetime::FileTime;
 use futures::stream::{self, StreamExt};
 use par_stream::prelude::*;
 use parking_lot::Mutex;
+use rayon::prelude::*;
 use rocksdb::{DB, Direction, IteratorMode, WriteBatch};
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -901,8 +902,13 @@ fn process_add_file(
         return Ok(AddOutcome::Unstaged(relative_path));
     }
 
-    let (mime_type, data_type, metadata) =
-        inspect_file_for_staging(&full_path, path, file_status.previous_metadata.as_ref())?;
+    let (mime_type, data_type, metadata) = repositories::metadata::inspect_file(&full_path, path)?;
+    let (mime_type, data_type, metadata) = contents_to_stage(
+        mime_type,
+        data_type,
+        metadata,
+        file_status.previous_metadata.as_ref(),
+    );
 
     let file_extension = relative_path
         .extension()
@@ -943,111 +949,90 @@ fn process_add_file(
     })))
 }
 
-/// Stage the file at `path`, whose status against the workspace's commit is `file_status`, in
-/// `workspace`'s staged db, keeping metadata edits staged on it and marking a merge conflict at its
-/// path resolved. A file matching the commit is not staged, and drops a staged removal or a staged
-/// edit of that path. Blocks.
+/// Stage each of `files`, whose statuses are against `workspace`'s commit, in its staged db as
+/// [`stage_version_file`] does, marking a merge conflict at its path resolved. `dirs` holds that
+/// commit's directories. Every path is checked, and the files are inspected in parallel, before any
+/// is staged, so one that would be both a file and a folder, or that can't be read, leaves nothing
+/// staged. An error while staging one stops the rest, leaving the files before it staged. Blocks.
 /// TODO: Migrate all staged db actions to use the manager
-pub(super) fn process_add_file_with_staged_db_manager(
+pub(super) fn stage_files(
     workspace: &Workspace,
-    mut file_status: FileStatus, // All the metadata including if the file is added, modified, or deleted
-    path: &Path,                 // Path to the file in the repository, or path defined by the user
+    files: Vec<FileStatus>,
     dirs: &HashMap<PathBuf, MerkleHash>,
 ) -> Result<(), OxenError> {
-    log::debug!("process_add_file {path:?}");
-    let repo = &workspace.workspace_repo;
-    let relative_path = path_relative_to_dir(path, &repo.path)?;
-    let full_path = repo.path.join(&relative_path);
-    if !full_path.is_file() {
-        // If it's not a file - no need to add it
-        // We handle directories by traversing the parents of files below
-        log::debug!("file is not a file - skipping add on {full_path:?}");
+    if files.is_empty() {
         return Ok(());
     }
-
+    let repo = &workspace.workspace_repo;
     let merge_conflicts: HashSet<PathBuf> = repositories::merge::list_conflicts(repo)?
         .into_iter()
         .map(|conflict| conflict.merge_entry.path)
         .collect();
-    let seen_dirs = &Arc::new(Mutex::new(HashSet::new()));
-    let staged_db_manager = &get_staged_db_manager(repo)?;
-    let db = staged_db_manager.lock_for_write();
-    let base = &workspace.base_repo;
-    let check_path = util::fs::validate_and_normalize_path(util::fs::to_unix_str(&relative_path))?;
-    check_file_path(base, &db, &check_path, dirs, &mut HashMap::new())?;
-    drop(db);
-    if let Some(metadata) = staged_file_metadata(staged_db_manager, &relative_path)? {
-        file_status.previous_metadata = Some(metadata);
+    let staged_db_manager = get_staged_db_manager(repo)?;
+    {
+        let db = staged_db_manager.lock_for_write();
+        let paths = files
+            .iter()
+            .map(|file| {
+                let path = path_relative_to_dir(&file.data_path, &repo.path)?;
+                fs::validate_and_normalize_path(fs::to_unix_str(&path))
+            })
+            .collect::<Result<Vec<_>, OxenError>>()?;
+        let mut is_file = paths.iter().map(|path| (path.as_path(), true)).collect();
+        for path in &paths {
+            check_file_path(&workspace.base_repo, &db, path, dirs, &mut is_file)?;
+        }
     }
+    let files = files
+        .into_par_iter()
+        .map(|file| file_to_stage(&repo.path, file, &merge_conflicts))
+        .collect::<Result<Vec<_>, OxenError>>()?;
 
-    let mut status = file_status.status.clone();
-    let hash = file_status.hash;
-    let num_bytes = file_status.num_bytes;
-    let mtime = file_status.mtime;
-    let maybe_file_node = file_status.previous_file_node.clone();
-
-    log::debug!(
-        "status {status:?} hash {hash:?} num_bytes {num_bytes:?} mtime {mtime:?} file_node {maybe_file_node:?}"
-    );
-
-    if maybe_file_node.is_some() && merge_conflicts.contains(&relative_path) {
-        log::debug!("merge conflict resolved: {relative_path:?}");
-        status = StagedEntryStatus::Modified; // Mark as modified if there's a conflict
-        repositories::merge::mark_conflict_as_resolved(repo, &relative_path)?;
+    let seen_dirs = Arc::new(Mutex::new(HashSet::new()));
+    for (file, resolves_conflict) in files {
+        if resolves_conflict {
+            log::debug!("merge conflict resolved: {:?}", file.dst_path());
+            repositories::merge::mark_conflict_as_resolved(repo, file.dst_path())?;
+        }
+        stage_version_file(workspace, &staged_db_manager, file, &seen_dirs)?;
     }
+    Ok(())
+}
 
-    // A file that matches HEAD is not staged, and drops a staged removal or a staged edit of it
-    if status == StagedEntryStatus::Unmodified {
-        return unstage_reverted(
-            workspace,
-            staged_db_manager,
-            &relative_path,
-            hash,
-            seen_dirs,
-        );
+/// `file`, which is in the workspace directory `root`, inspected for staging unless the commit has
+/// its content, and whether staging it resolves one of `merge_conflicts`.
+fn file_to_stage(
+    root: &Path,
+    file: FileStatus,
+    merge_conflicts: &HashSet<PathBuf>,
+) -> Result<(VersionFileToStage, bool), OxenError> {
+    let dst_path = path_relative_to_dir(&file.data_path, root)?;
+    let hash = file.hash;
+    let resolves_conflict =
+        file.previous_file_node.is_some() && merge_conflicts.contains(&dst_path);
+    // A file that resolves a conflict is staged even when it matches the commit
+    if file.status == StagedEntryStatus::Unmodified && !resolves_conflict {
+        return Ok((
+            VersionFileToStage::AlreadyCommitted { dst_path, hash },
+            false,
+        ));
     }
-
     let (mime_type, data_type, metadata) =
-        inspect_file_for_staging(&full_path, path, file_status.previous_metadata.as_ref())?;
-
-    let file_extension = relative_path
-        .extension()
-        .unwrap_or_default()
-        .to_string_lossy();
-    let relative_path_str = relative_path.to_str().unwrap_or_default();
-    let (hash, metadata_hash, combined_hash) = if let Some(metadata) = &metadata {
-        let metadata_hash = util::hasher::get_metadata_hash(&Some(metadata.clone()))?;
-        let metadata_hash = MerkleHash::new(metadata_hash);
-        let combined_hash =
-            util::hasher::get_combined_hash(Some(metadata_hash.to_u128()), hash.to_u128())?;
-        let combined_hash = MerkleHash::new(combined_hash);
-        (hash, Some(metadata_hash), combined_hash)
-    } else {
-        (hash, None, hash)
-    };
-    let file_node = FileNode::new(FileNodeOpts {
-        name: relative_path_str.to_string(),
+        repositories::metadata::inspect_file(&file.data_path, &dst_path)?;
+    let inspected = InspectedVersionFile {
+        dst_path,
         hash,
-        combined_hash,
-        metadata_hash,
-        num_bytes,
-        last_modified_seconds: mtime.unix_seconds(),
-        last_modified_nanoseconds: mtime.nanoseconds(),
+        num_bytes: file.num_bytes,
+        mtime: file.mtime,
+        mime_type,
         data_type,
         metadata,
-        mime_type: mime_type.clone(),
-        extension: file_extension.to_string(),
-    })?;
-
-    // The file replaces what a data frame's index holds, as in `stage_version_file`.
-    unindex_if_staged_table(workspace, &relative_path)?;
-    add_file_node_and_parent_dir(
-        &file_node,
-        status,
-        relative_path_str,
-        staged_db_manager,
-        seen_dirs,
-    )
+    };
+    let changed = VersionFileToStage::Changed {
+        file: inspected,
+        committed: file.previous_file_node.map(Box::new),
+    };
+    Ok((changed, resolves_conflict))
 }
 
 /// Refuse a file at `new_path` when the workspace's commit or staged changes hold a folder there
@@ -1303,23 +1288,6 @@ pub(super) fn version_file_node(
         mime_type,
         extension: file_extension.to_string(),
     })
-}
-
-/// Reads the MIME type, data type, and metadata to stage for the file at `data_path`, whose name is
-/// `file_path`, keeping the column metadata `previous_metadata` records for a tabular file.
-fn inspect_file_for_staging(
-    data_path: &Path,
-    file_path: &Path,
-    previous_metadata: Option<&GenericMetadata>,
-) -> Result<(String, EntryDataType, Option<GenericMetadata>), OxenError> {
-    let (mime_type, data_type, metadata) =
-        repositories::metadata::inspect_file(data_path, file_path)?;
-    Ok(contents_to_stage(
-        mime_type,
-        data_type,
-        metadata,
-        previous_metadata,
-    ))
 }
 
 /// The MIME type, data type, and metadata to stage for a file whose contents give `mime_type`,

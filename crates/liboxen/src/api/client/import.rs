@@ -95,9 +95,7 @@ pub async fn import_url(
 #[cfg(test)]
 mod tests {
     use crate::test;
-    use bytes::Bytes;
     use std::path::Path;
-    use tokio_stream::StreamExt;
 
     use crate::constants::DEFAULT_BRANCH_NAME;
     use crate::error::OxenError;
@@ -105,7 +103,7 @@ mod tests {
 
     use super::{import_url, upload_zip};
     use crate::api;
-    use crate::api::client::{branches, file};
+    use crate::api::client::branches;
 
     use std::io::Write;
 
@@ -128,6 +126,8 @@ mod tests {
                 zip.write_all(b"fake png data 1")?;
                 zip.start_file("image2.png", options).unwrap();
                 zip.write_all(b"fake png data 2")?;
+                zip.start_file("__MACOSX/image1.png", options).unwrap();
+                zip.write_all(b"resource fork")?;
                 zip.finish().unwrap();
             }
 
@@ -165,6 +165,8 @@ mod tests {
                 let options: zip::write::FileOptions<()> = zip::write::FileOptions::default();
                 zip.start_file("image3.png", options).unwrap();
                 zip.write_all(b"fake png data 3")?;
+                zip.start_file("__MACOSX/image1.png", options).unwrap();
+                zip.write_all(b"resource fork")?;
                 zip.finish().unwrap();
             }
             let (result, more) = tokio::join!(
@@ -198,19 +200,12 @@ mod tests {
                 ("images/image2.png", b"fake png data 2"),
                 ("images/image3.png", b"fake png data 3"),
             ] {
-                let mut stream = api::client::file::get_file(
-                    &remote_repo,
-                    branch_name,
-                    Path::new(path),
-                    api::client::file::GetFileOpts::default(),
-                )
-                .await?;
-                let mut bytes = Vec::new();
-                while let Some(chunk) = stream.next().await {
-                    bytes.extend_from_slice(&chunk?);
-                }
-                assert_eq!(bytes, Bytes::from_static(contents), "{path}");
+                let bytes = test::file_bytes(&remote_repo, branch_name, Path::new(path)).await?;
+                assert_eq!(bytes, contents, "{path}");
             }
+            let path = Path::new("images/__MACOSX/image1.png");
+            let entry = api::client::entries::get_entry(&remote_repo, path, branch_name).await?;
+            assert!(entry.is_none(), "{path:?} should not be committed");
 
             Ok(remote_repo)
         })
@@ -284,6 +279,12 @@ mod tests {
             zip.write_all(b"fake png data 1")?;
             zip.start_file("image2.png", options).unwrap();
             zip.write_all(b"fake png data 2")?;
+            zip.add_directory("nested", options).unwrap();
+            zip.start_file("nested/same as image1.png", options)
+                .unwrap();
+            zip.write_all(b"fake png data 1")?;
+            zip.start_file("__MACOSX/image1.png", options).unwrap();
+            zip.write_all(b"resource fork")?;
             zip.finish().unwrap();
             drop(zip_file);
 
@@ -303,20 +304,55 @@ mod tests {
             let commit = result.unwrap();
             assert!(commit.message.contains("Upload test ZIP"));
 
-            let mut stream = file::get_file(
+            // Only the archive's own __MACOSX entries are left out, not a directory it goes into
+            upload_zip(
                 &remote_repo,
                 branch_name,
-                Path::new("images/image1.png"),
-                file::GetFileOpts::default(),
+                "__MACOSX",
+                &zip_path,
+                "Test User",
+                "test@oxen.ai",
+                Some("Upload into __MACOSX"),
             )
             .await?;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = stream.next().await {
-                bytes.extend_from_slice(&chunk?);
-            }
 
-            assert!(!bytes.is_empty());
-            assert_eq!(bytes, Bytes::from_static(b"fake png data 1"));
+            // A zip imported by URL is unzipped too
+            let _zip_mock = server
+                .mock("GET", "/archives/test.zip")
+                .with_status(200)
+                .with_header("content-type", "application/zip")
+                .with_body(std::fs::read(&zip_path)?)
+                .create_async()
+                .await;
+            import_url(
+                &remote_repo,
+                branch_name,
+                "from-url",
+                format!("{}/archives/test.zip", server.url()),
+                &commit_body,
+            )
+            .await?;
+
+            for (path, contents) in [
+                ("images/image1.png", b"fake png data 1"),
+                ("images/image2.png", b"fake png data 2"),
+                ("images/nested/same_as_image1.png", b"fake png data 1"),
+                ("__MACOSX/image1.png", b"fake png data 1"),
+                ("from-url/image2.png", b"fake png data 2"),
+                ("from-url/nested/same_as_image1.png", b"fake png data 1"),
+            ] {
+                let bytes = test::file_bytes(&remote_repo, branch_name, Path::new(path)).await?;
+                assert_eq!(bytes, contents, "{path}");
+            }
+            for path in [
+                "images/__MACOSX/image1.png",
+                "from-url/__MACOSX/image1.png",
+                "images/test.zip",
+            ] {
+                let entry =
+                    api::client::entries::get_entry(&remote_repo, path, branch_name).await?;
+                assert!(entry.is_none(), "{path} should not be committed");
+            }
 
             Ok(remote_repo)
         })
