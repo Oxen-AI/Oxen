@@ -7,7 +7,7 @@ use crate::core::merge::node_merge_conflict_reader::NodeMergeConflictReader;
 use crate::core::merge::{clear_merge_record, db_path, has_merge_head, node_merge_conflict_writer};
 use crate::core::refs::with_ref_manager;
 use crate::core::staged::get_staged_db_manager;
-use crate::core::staged::staged_db_manager::{StagedWriteBatch, existing_staged_db_manager};
+use crate::core::staged::staged_db_manager::existing_staged_db_manager;
 use crate::core::v_latest::branches::OnConflict;
 use crate::core::v_latest::commits::{get_commit_or_head, list_between, list_from_with_depth};
 use crate::core::v_latest::merge_marker;
@@ -26,7 +26,7 @@ use crate::repositories::merge::MergeCommits;
 use crate::tasks;
 use crate::util;
 
-use rocksdb::DB;
+use rocksdb::{DB, WriteBatch};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -1572,15 +1572,24 @@ fn stage_entries(
     repo: &LocalRepository,
     analysis: &MergeConflictAnalysis,
 ) -> Result<(), OxenError> {
-    let mut batch = StagedWriteBatch::default();
+    // Each key is the platform's path string, as `oxen add`, `oxen rm`, and `oxen restore` have it,
+    // so that on Windows they replace and remove these entries rather than leave a second one
+    let mut batch = WriteBatch::default();
     let mut dirs: HashSet<&Path> = HashSet::new();
     for entry in &analysis.entries {
         dirs.extend(entry.path.ancestors().skip(1));
-        batch.upsert_staged_node(&entry.path, entry.to_staged_node());
+        let key = entry.path.to_string_lossy();
+        batch.put(key.as_bytes(), rmp_serde::to_vec(&entry.to_staged_node())?);
     }
     for dir in dirs {
-        batch.add_directory(dir);
+        let node = StagedMerkleTreeNode {
+            status: StagedEntryStatus::Added,
+            node: MerkleTreeNode::default_dir_from_path(dir),
+        };
+        let key = dir.to_string_lossy();
+        batch.put(key.as_bytes(), rmp_serde::to_vec(&node)?);
     }
     let staged_db = get_staged_db_manager(repo)?;
-    batch.write(&staged_db.lock_for_write())
+    staged_db.lock_for_write().write(batch)?;
+    Ok(())
 }

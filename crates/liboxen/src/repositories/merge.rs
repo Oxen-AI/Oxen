@@ -1953,6 +1953,7 @@ mod tests {
         write("removed_by_us.txt", "feature")?;
         write("rows.csv", "id,name\n1,a\n2,b\n")?;
         write("sub/kept_deleted.txt", "feature")?;
+        write("sub/extra.txt", "feature")?;
         repositories::add(repo, &repo.path).await?;
         let metadata = json!({ "description": "feature" });
         repositories::data_frames::schemas::add_schema_metadata(repo, "rows.csv", &metadata)?;
@@ -1997,6 +1998,14 @@ mod tests {
         // Nor is it committed with a conflict unresolved. Adding everything keeps the metadata
         let err = repositories::commit(repo, "resolve").expect_err("nothing is resolved");
         assert!(matches!(&err, OxenError::UnresolvedMergeConflicts(paths) if paths.len() == 3));
+
+        // What the merge staged in a directory is unstaged by its own path
+        let extra = repo.path.join("sub").join("extra.txt");
+        repositories::restore(repo, RestoreOpts::from_staged_path(&extra)).await?;
+        let staged_files = repositories::status(repo).await?.staged_files;
+        assert!(!staged_files.contains_key(Path::new("sub/extra.txt")));
+        write("sub/extra.txt", "edited")?;
+
         repositories::rm(repo, &RmOpts::from_path("removed_by_us.txt")).await?;
         write("shared.txt", "resolved")?;
         repositories::add(repo, &repo.path).await?;
@@ -2059,10 +2068,14 @@ mod tests {
             "{err}"
         );
         repositories::add(repo, &shared).await?;
+        repositories::add(repo, &extra).await?;
 
         let merged = repositories::commit(repo, "resolve")?;
         assert_eq!(merged.parent_ids, [base.id, feature.id]);
         assert!(tree::get_file_by_path(repo, &merged, "new.txt")?.is_some());
+        let merged_extra = tree::get_file_by_path(repo, &merged, "sub/extra.txt")?.unwrap();
+        let edited_hash = util::hasher::hash_buffer_128bit(b"edited");
+        assert_eq!(merged_extra.hash().to_u128(), edited_hash);
         for path in ["gone.txt", "sub/kept_deleted.txt", "removed_by_us.txt"] {
             assert!(
                 tree::get_file_by_path(repo, &merged, path)?.is_none(),
