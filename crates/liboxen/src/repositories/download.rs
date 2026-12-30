@@ -64,21 +64,32 @@ pub async fn download_dir_to_repo(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::io::Read;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use super::*;
 
-    use crate::constants::DEFAULT_BRANCH_NAME;
+    use crate::constants::{DEFAULT_BRANCH_NAME, DEFAULT_REMOTE_NAME};
 
     use crate::api::client::entries::{ChunkStore, download_large_file};
+    use crate::core::v_latest::fetch::maybe_fetch_missing_entries;
     use crate::model::MerkleHash;
     use crate::repositories;
+    use crate::storage::StorageKind;
     use crate::test;
     use crate::util;
+    use crate::view::http::{MSG_RESOURCE_FOUND, STATUS_SUCCESS};
+    use crate::view::repository::{RepositoryResponse, RepositoryView};
 
     use crate::constants;
 
+    use flate2::Compression;
+    use flate2::read::GzDecoder;
+    use flate2::write::GzEncoder;
     use mockito::Matcher;
+    use parking_lot::Mutex;
 
     #[cfg_attr(windows, ignore = "oxen-server is not supported on Windows")]
     #[tokio::test]
@@ -116,6 +127,17 @@ mod tests {
             let chunked_file = "data/a/chunked.bin";
             let chunked_file_size = constants::stream_segment_size() as usize + 1;
             std::fs::write(repo.path.join(chunked_file), vec![1u8; chunked_file_size])?;
+
+            // And two directories, each with a file of its own and one that is the same in both
+            let nested = [
+                ("nested/a/own.txt", "in a"),
+                ("nested/a/same.txt", "in both"),
+                ("nested/b/own.txt", "in b"),
+                ("nested/b/same.txt", "in both"),
+            ];
+            for (path, contents) in nested {
+                util::fs::write_to_path(repo.path.join(path), contents)?;
+            }
 
             repositories::add(&repo, &repo.path).await?;
             let commit = repositories::commit(&repo, "adding text files and large file")?;
@@ -274,6 +296,86 @@ mod tests {
             );
             assert!(!chunks_dir.exists(), "the first chunk is removed");
             assert!(!path.exists(), "no partial file is left");
+
+            // Files in several directories come in one batch, both for a download into a repository
+            // that has the tree and for a checkout of a commit whose version files are missing
+            let version_store = repo.version_store();
+            let mut version_files = HashMap::new();
+            for (path, contents) in nested {
+                let file = repositories::tree::get_file_by_path(&repo, &commit, path)?
+                    .expect("the file is in the commit");
+                version_files.insert(file.hash().to_string(), contents);
+            }
+            let served = version_files.clone();
+            let batch_sizes = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&batch_sizes);
+            server
+                .mock("QUERY", "/api/repos/ox/chunks/versions")
+                .with_body_from_request(move |request| {
+                    let body = request.body().expect("the request has a body");
+                    let mut hashes = String::new();
+                    GzDecoder::new(body.as_slice())
+                        .read_to_string(&mut hashes)
+                        .expect("the body is gzipped text");
+                    recorded.lock().push(hashes.lines().count());
+                    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+                    let mut archive = tar::Builder::new(encoder);
+                    for hash in hashes.lines() {
+                        let contents = served[hash].as_bytes();
+                        let mut header = tar::Header::new_gnu();
+                        header.set_size(contents.len() as u64);
+                        archive
+                            .append_data(&mut header, hash, contents)
+                            .expect("the archive is in memory");
+                    }
+                    let encoder = archive.into_inner().expect("the archive is in memory");
+                    encoder.finish().expect("the archive is in memory")
+                })
+                .create_async()
+                .await;
+
+            util::fs::remove_dir_all(repo.path.join("nested"))?;
+            let entry = repositories::entries::get_meta_entry(&repo, &commit, "nested")?;
+            download_dir_to_repo(&repo, &mocked, &entry, "nested", "nested").await?;
+            for (path, contents) in nested {
+                assert_eq!(
+                    util::fs::read_from_path(repo.path.join(path))?,
+                    contents,
+                    "the download writes every path, including those that share a version file"
+                );
+            }
+
+            let found = RepositoryResponse {
+                status: STATUS_SUCCESS.to_string(),
+                status_message: MSG_RESOURCE_FOUND.to_string(),
+                repository: RepositoryView {
+                    namespace: "ox".to_string(),
+                    name: "chunks".to_string(),
+                    min_version: None,
+                    is_empty: false,
+                    storage_kind: StorageKind::Local,
+                    repo_uuid: None,
+                },
+            };
+            server
+                .mock("GET", "/api/repos/ox/chunks")
+                .with_body(serde_json::to_string(&found)?)
+                .create_async()
+                .await;
+            let hashes: Vec<String> = version_files.into_keys().collect();
+            version_store.delete_versions(hashes.clone()).await?;
+            let mut unfetched = repo.clone();
+            unfetched.set_remote(DEFAULT_REMOTE_NAME, &mocked.remote.url);
+            maybe_fetch_missing_entries(&unfetched, &commit).await?;
+            assert!(
+                version_store.find_missing_versions(&hashes).await?.is_empty(),
+                "the checkout fetches every version file the commit lacks"
+            );
+            assert_eq!(
+                *batch_sizes.lock(),
+                [nested.len(), hashes.len()],
+                "one batch each, with a file for every path to download and every hash to fetch"
+            );
 
             Ok(remote_repo)
         })

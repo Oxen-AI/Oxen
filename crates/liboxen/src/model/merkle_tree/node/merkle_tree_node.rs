@@ -61,11 +61,6 @@ impl MerkleTreeNode {
         )
     }
 
-    /// Check if the node has children
-    pub fn has_children(&self) -> bool {
-        !self.children.is_empty()
-    }
-
     /// Check if it is a file
     pub fn is_file(&self) -> bool {
         matches!(self.node, EMerkleTreeNode::File(_))
