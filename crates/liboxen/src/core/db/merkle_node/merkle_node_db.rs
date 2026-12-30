@@ -50,6 +50,7 @@ use std::cell::Cell;
 use std::io::Read;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::mem;
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -337,9 +338,9 @@ impl MerkleNodeLookup {
 /// The on-engine format is owned here (the `node` blob header + child lookup table, and the
 /// concatenated `children` blob); *where* those two blobs are persisted is delegated to a
 /// [`MerkleNodeStore`]. In read-write mode the blobs are accumulated in memory and persisted as one
-/// unit by [`close`](Self::close) — there is no incremental flushing, so a node is written exactly
-/// once and atomically. A write-mode db dropped without `close` discards its buffers unwritten (see
-/// the `Drop` impl) rather than risk persisting a partial node.
+/// unit, by [`close`](Self::close) or with a [`NodeBatch`] — there is no incremental flushing, so a
+/// node is written exactly once and atomically. A write-mode db dropped without either discards its
+/// buffers unwritten (see the `Drop` impl) rather than risk persisting a partial node.
 pub(crate) struct MerkleNodeDB {
     pub dtype: MerkleTreeNodeType,
     pub node_id: MerkleHash,
@@ -352,9 +353,6 @@ pub(crate) struct MerkleNodeDB {
     /// `children` blob accumulator (concatenated child node data). `Some`/`None` in lockstep with
     /// `node_buf`.
     children_buf: Option<BytesMut>,
-    /// True once the write buffers have been persisted by `close`. A write-mode db must reach this
-    /// state before being dropped; `Drop` checks it to detect (and assert on) a forgotten `close`.
-    flushed: bool,
     /// Decoded `node` blob; `Some` only in read-only mode.
     lookup: Option<MerkleNodeLookup>,
     /// Running length of `children_buf`, written into each child's lookup entry.
@@ -401,7 +399,6 @@ impl MerkleNodeDB {
             store,
             node_buf: None,
             children_buf: None,
-            flushed: true,
             lookup: Some(lookup),
             data_offset: 0,
         })
@@ -420,7 +417,6 @@ impl MerkleNodeDB {
             store,
             node_buf: Some(BytesMut::new()),
             children_buf: Some(BytesMut::new()),
-            flushed: false,
             lookup: None,
             data_offset: 0,
         };
@@ -436,20 +432,18 @@ impl MerkleNodeDB {
         if self.read_only {
             return Ok(());
         }
-        self.flush()
+        let node = self.take_blobs()?;
+        self.store.write_nodes(vec![node], true)?;
+        Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), MerkleDbError> {
+    /// The node's hash and its finished `node` and `children` blobs, leaving nothing to persist.
+    fn take_blobs(&mut self) -> Result<(MerkleHash, Bytes, Bytes), MerkleDbError> {
         let (Some(node_buf), Some(children_buf)) = (self.node_buf.take(), self.children_buf.take())
         else {
             return Err(MerkleDbError::CloseBeforeOpen);
         };
-        self.store.write_nodes(
-            vec![(self.node_id, node_buf.freeze(), children_buf.freeze())],
-            true,
-        )?;
-        self.flushed = true;
-        Ok(())
+        Ok((self.node_id, node_buf.freeze(), children_buf.freeze()))
     }
 
     /// Writes the node header (type, parent id, data) into the `node` blob buffer.
@@ -570,16 +564,16 @@ impl MerkleNodeDB {
 }
 
 impl Drop for MerkleNodeDB {
-    /// A write-mode db must be explicitly `close`d so its buffered node is persisted as one unit and
-    /// any persist error can propagate. `Drop` deliberately does **not** flush: a flush here could
+    /// A write-mode db must be explicitly `close`d, or pushed to a [`NodeBatch`], so its buffered node
+    /// is persisted as one unit and any persist error can propagate. `Drop` deliberately does **not** flush: a flush here could
     /// only ever persist whatever children happened to be buffered before an early return — a
     /// silently truncated node. Instead the buffers are dropped unwritten (no write is issued), so a
     /// forgotten `close()` trips a debug assertion (failing the test) rather than corrupting the
     /// store; in release it is logged and the node is simply never written, surfacing downstream as
     /// a missing node.
     fn drop(&mut self) {
-        // Normal drop: read-only, already flushed, or buffers already taken — nothing to do.
-        if self.read_only || self.flushed || self.node_buf.is_none() {
+        // Normal drop: read-only, or buffers already taken — nothing to do.
+        if self.read_only || self.node_buf.is_none() {
             return;
         }
         // Reached Drop in write mode without close(): a bug. Don't mask an in-flight panic by
@@ -595,6 +589,53 @@ impl Drop for MerkleNodeDB {
             "MerkleNodeDB for node {} dropped without close(); buffered node discarded unwritten",
             self.node_id
         );
+    }
+}
+
+/// Persists finished nodes through one store a batch at a time, in the order they were added, so
+/// writing many nodes takes a few transactions rather than one each. A batch dropped without
+/// [`finish`](Self::finish) discards the nodes it has not yet written.
+pub(crate) struct NodeBatch {
+    store: Arc<dyn MerkleNodeStore>,
+    nodes: Vec<(MerkleHash, Bytes, Bytes)>,
+    bytes: usize,
+}
+
+impl NodeBatch {
+    /// 64 MiB of buffered blobs, past which the batch is written.
+    const FLUSH_THRESHOLD_BYTES: usize = 64 * 1024 * 1024;
+
+    pub(crate) fn new(store: Arc<dyn MerkleNodeStore>) -> Self {
+        Self {
+            store,
+            nodes: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    /// Persists `db`'s node with the batch, in place of [`MerkleNodeDB::close`].
+    pub(crate) fn push(&mut self, mut db: MerkleNodeDB) -> Result<(), MerkleDbError> {
+        let (hash, node, children) = db.take_blobs()?;
+        self.bytes += node.len() + children.len();
+        self.nodes.push((hash, node, children));
+        if self.bytes >= Self::FLUSH_THRESHOLD_BYTES {
+            self.write()?;
+        }
+        Ok(())
+    }
+
+    /// Persists every node not yet written.
+    pub(crate) fn finish(mut self) -> Result<(), MerkleDbError> {
+        self.write()
+    }
+
+    fn write(&mut self) -> Result<(), MerkleDbError> {
+        if self.nodes.is_empty() {
+            return Ok(());
+        }
+        self.store.write_nodes(mem::take(&mut self.nodes), true)?;
+        self.bytes = 0;
+        Ok(())
     }
 }
 

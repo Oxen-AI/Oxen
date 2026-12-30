@@ -20,7 +20,7 @@ use crate::constants::MERGE_HEAD_FILE;
 use crate::constants::ORIG_HEAD_FILE;
 use crate::core::db;
 use crate::core::db::key_val::str_val_db;
-use crate::core::db::merkle_node::MerkleNodeDB;
+use crate::core::db::merkle_node::{MerkleNodeDB, NodeBatch};
 use crate::core::refs::with_ref_manager;
 use crate::core::staged::get_staged_db_manager;
 use crate::core::v_latest::index::CommitMerkleTree;
@@ -193,6 +193,9 @@ pub struct EntryVNode {
     pub id: MerkleHash,
     pub entries: Vec<StagedMerkleTreeNode>,
     pub removed_entries: Vec<StagedMerkleTreeNode>,
+    /// The parent commit has a vnode with this id in the same directory, and every entry carries
+    /// over from it unchanged, so the stored vnode already holds exactly these entries.
+    unchanged: bool,
 }
 
 impl std::fmt::Debug for EntryVNode {
@@ -216,6 +219,7 @@ impl EntryVNode {
             id,
             entries: vec![],
             removed_entries: vec![],
+            unchanged: false,
         }
     }
 }
@@ -346,19 +350,16 @@ pub(crate) fn commit_dir_entries_with_parents(
     let dir_hash_db: DB = DB::open(&opts, dunce::simplified(&dir_hash_db_path))?;
 
     let dir_hashes = CommitMerkleTree::dir_hashes(repo, base)?;
-    put_dir_hashes(&dir_hash_db, &dir_hashes)?;
-
-    let mut commit_db =
+    let commit_db =
         MerkleNodeDB::open_read_write(repo.merkle_node_store(), node, Some(base.hash()?))?;
     write_commit_entries(
         repo,
         commit_id,
-        &mut commit_db,
+        commit_db,
         &dir_hash_db,
         &dir_hashes,
         &vnode_entries,
     )?;
-    commit_db.close()?;
 
     Ok(node.to_commit())
 }
@@ -420,19 +421,16 @@ pub fn commit_dir_entries_new(
         None => (HashMap::new(), None),
     };
 
-    put_dir_hashes(&dir_hash_db, &dir_hashes)?;
-
-    let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), node, parent_id)?;
+    let commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), node, parent_id)?;
 
     write_commit_entries(
         repo,
         commit_id,
-        &mut commit_db,
+        commit_db,
         &dir_hash_db,
         &dir_hashes,
         &vnode_entries,
     )?;
-    commit_db.close()?;
 
     // Remove all the directories that are staged for removal
     cache_invalidate_dir_hash_db(&dir_hash_db, dir_entries.values())?;
@@ -525,18 +523,15 @@ pub(crate) fn commit_dir_entries(
 
     let dir_hashes = CommitMerkleTree::dir_hashes(repo, parent)?;
 
-    put_dir_hashes(&dir_hash_db, &dir_hashes)?;
-
-    let mut commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), node, None)?;
+    let commit_db = MerkleNodeDB::open_read_write(repo.merkle_node_store(), node, None)?;
     write_commit_entries(
         repo,
         commit_id,
-        &mut commit_db,
+        commit_db,
         &dir_hash_db,
         &dir_hashes,
         &vnode_entries,
     )?;
-    commit_db.close()?;
 
     // Remove all the directories that are staged for removal
     cache_invalidate_dir_hash_db(&dir_hash_db, dir_entries.values())?;
@@ -719,6 +714,16 @@ fn split_into_vnodes(
         );
         let mut vnode_children: Vec<EntryVNode> =
             vec![EntryVNode::new(MerkleHash::new(0)); num_vnodes as usize];
+        let parent_vnode_ids: HashSet<MerkleHash> = existing_nodes
+            .get(directory)
+            .map(|node| {
+                node.children
+                    .iter()
+                    .filter(|child| matches!(child.node, EMerkleTreeNode::VNode(_)))
+                    .map(|child| child.hash)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Split entries into vnodes
         for child in children.into_iter() {
@@ -744,6 +749,17 @@ fn split_into_vnodes(
                     .cmp(&b.node.maybe_path().unwrap())
             });
             vnode.id = vnode_id(directory, &vnode.entries, &dir_ids)?;
+            // Entries the commit leaves alone were read from the parent's vnodes, so a parent vnode
+            // with this id holds exactly them. A staged subdirectory still has to be written.
+            let mut unchanged = parent_vnode_ids.contains(&vnode.id);
+            for entry in &vnode.entries {
+                if !unchanged {
+                    break;
+                }
+                unchanged = entry.status == StagedEntryStatus::Unmodified
+                    && !(entry.node.is_dir() && entries.contains_key(&entry.node.maybe_path()?));
+            }
+            vnode.unchanged = unchanged;
         }
         dir_ids.insert(directory.to_owned(), dir_id(directory, &vnode_children));
 
@@ -856,11 +872,15 @@ pub fn compute_commit_id(new_commit: &NewCommit) -> Result<MerkleHash, OxenError
 fn write_commit_entries(
     repo: &LocalRepository,
     commit_id: MerkleHash,
-    commit_db: &mut MerkleNodeDB,
+    mut commit_db: MerkleNodeDB,
     dir_hash_db: &DB,
     dir_hashes: &HashMap<PathBuf, MerkleHash>,
     entries: &HashMap<PathBuf, (Vec<EntryVNode>, Vec<StagedMerkleTreeNode>)>,
 ) -> Result<(), OxenError> {
+    // Start from the parent's directory hashes, which already hold every directory this commit
+    // carries over unchanged
+    put_dir_hashes(dir_hash_db, dir_hashes)?;
+
     // Write the root dir, then recurse into the vnodes and subdirectories
     let mut total_written = 0;
     let root_path = PathBuf::from("");
@@ -871,20 +891,22 @@ fn write_commit_entries(
     put_dir_hash(dir_hash_db, &root_path, dir_node.hash())?;
     let dir_db =
         MerkleNodeDB::open_read_write(repo.merkle_node_store(), &dir_node, Some(commit_id))?;
-    let mut maybe_dir_db = Some(dir_db);
+    // Every node is added after its children, so a batch written alone leaves no node listing a
+    // child that is missing from the store.
+    let mut batch = NodeBatch::new(repo.merkle_node_store());
     r_create_dir_node(
         repo,
         commit_id,
-        &mut maybe_dir_db,
+        dir_db,
+        &mut batch,
         dir_hash_db,
         dir_hashes,
         entries,
         root_path,
         &mut total_written,
     )?;
-    if let Some(mut dir_db) = maybe_dir_db {
-        dir_db.close()?;
-    }
+    batch.push(commit_db)?;
+    batch.finish()?;
 
     // The dir_hash_db was pre-populated from the previous commit, so
     // removed directories still have stale entries that must be deleted;
@@ -922,7 +944,8 @@ fn cache_invalidate_dir_hash_db<'a>(
 fn r_create_dir_node(
     repo: &LocalRepository,
     commit_id: MerkleHash,
-    maybe_dir_db: &mut Option<MerkleNodeDB>,
+    mut dir_db: MerkleNodeDB,
+    batch: &mut NodeBatch,
     dir_hash_db: &DB,
     dir_hashes: &HashMap<PathBuf, MerkleHash>,
     entries: &HashMap<PathBuf, (Vec<EntryVNode>, Vec<StagedMerkleTreeNode>)>,
@@ -947,10 +970,8 @@ fn r_create_dir_node(
             num_entries: vnode.entries.len() as u64,
         };
         let vnode_obj = VNode::new(opts)?;
-        if let Some(dir_db) = maybe_dir_db {
-            dir_db.add_child(&vnode_obj)?;
-            *total_written += 1;
-        }
+        dir_db.add_child(&vnode_obj)?;
+        *total_written += 1;
 
         // log::debug!(
         //     "Processing vnode {} with {} entries",
@@ -958,10 +979,14 @@ fn r_create_dir_node(
         //     vnode.entries.len()
         // );
 
+        if vnode.unchanged {
+            continue;
+        }
+
         let mut vnode_db = MerkleNodeDB::open_read_write(
             repo.merkle_node_store(),
             &vnode_obj,
-            maybe_dir_db.as_ref().map(|db| db.node_id),
+            Some(dir_db.node_id),
         )?;
         for entry in vnode.entries.iter() {
             // log::debug!("Processing entry {} in vnode {}", entry.node, vnode.id);
@@ -981,25 +1006,23 @@ fn r_create_dir_node(
 
                         // if the vnode is new, we need a new dir db
                         // let mut child_db = if maybe_vnode_db.is_some() {
-                        let mut child_db = Some(MerkleNodeDB::open_read_write(
+                        let child_db = MerkleNodeDB::open_read_write(
                             repo.merkle_node_store(),
                             &dir_node,
                             Some(vnode.id),
-                        )?);
+                        )?;
 
                         r_create_dir_node(
                             repo,
                             commit_id,
-                            &mut child_db,
+                            child_db,
+                            batch,
                             dir_hash_db,
                             dir_hashes,
                             entries,
                             &dir_path,
                             total_written,
                         )?;
-                        if let Some(mut child_db) = child_db {
-                            child_db.close()?;
-                        }
                         dir_node
                     } else {
                         // log::debug!("r_create_dir_node skipping {:?}", dir_path);
@@ -1019,6 +1042,10 @@ fn r_create_dir_node(
                         vnode_db.add_child(&dir_node)?;
                         *total_written += 1;
                         // }
+                        // The parent's directory hashes already hold one carried over unchanged.
+                        if entry.status == StagedEntryStatus::Unmodified {
+                            continue;
+                        }
                         dir_node
                     };
 
@@ -1059,8 +1086,9 @@ fn r_create_dir_node(
                 }
             }
         }
-        vnode_db.close()?;
+        batch.push(vnode_db)?;
     }
+    batch.push(dir_db)?;
 
     log::debug!("Finished processing dir {path:?} total written {total_written} entries");
 
@@ -1329,6 +1357,7 @@ mod tests {
     use crate::core::v_latest::index::CommitMerkleTree;
     use crate::error::OxenError;
     use crate::model::MerkleHash;
+    use crate::model::merkle_tree::node::MerkleTreeNode;
     use crate::opts::RmOpts;
     use crate::repositories;
 
@@ -1698,6 +1727,101 @@ mod tests {
                 let file_node =
                     repositories::tree::get_node_by_path(&repo, &second_commit, &file_path)?;
                 assert!(file_node.is_some());
+            }
+
+            // Edit one file in dir_0, leaving its other vnodes and all of dir_1 unchanged
+            let edited_file = Path::new("files").join("dir_0").join("file0.txt");
+            util::fs::write_to_path(repo.path.join(&edited_file), "Edited file 0")?;
+            repositories::add(&repo, repo.path.join(&edited_file)).await?;
+            let third_commit = super::commit(&repo, "Third commit")?;
+            let third_tree = CommitMerkleTree::from_commit(&repo, &third_commit)?;
+
+            // A record's parent id is the directory version that last wrote it, so this counts a
+            // directory's vnodes carried over from `before` and those `after` wrote
+            let kept_and_rewritten = |before: &MerkleTreeNode, after: &MerkleTreeNode| {
+                let mut counts = (0, 0);
+                for vnode in &after.children {
+                    let parent_id = MerkleTreeNode::from_hash(&repo, &vnode.hash)?.parent_id;
+                    if parent_id == Some(before.hash) {
+                        counts.0 += 1;
+                    } else if parent_id == Some(after.hash) {
+                        counts.1 += 1;
+                    }
+                }
+                Ok::<_, OxenError>(counts)
+            };
+            let second_dir_0 = second_tree.get_by_path(Path::new("files/dir_0"))?.unwrap();
+            let third_dir_0 = third_tree.get_by_path(Path::new("files/dir_0"))?.unwrap();
+            // 12 + 5 = 17 files, 17 / 5 = 3.4 -> 4 vnodes
+            assert_eq!(third_dir_0.num_vnodes(), 4);
+            assert_eq!(
+                kept_and_rewritten(&second_dir_0, &third_dir_0)?,
+                (3, 1),
+                "the commit writes only the vnode holding the edited file"
+            );
+            let edited = third_tree.get_by_path(&edited_file)?.unwrap().file()?;
+            assert_eq!(*edited.last_commit_id(), third_commit.hash()?);
+
+            let untouched_file = Path::new("files").join("dir_1").join("file1.txt");
+            let second_dir_hashes = CommitMerkleTree::dir_hashes(&repo, &second_commit)?;
+            let third_dir_hashes = CommitMerkleTree::dir_hashes(&repo, &third_commit)?;
+            let dir_1_hash = third_dir_hashes.get(Path::new("files/dir_1"));
+            assert!(dir_1_hash.is_some());
+            assert_eq!(
+                dir_1_hash,
+                second_dir_hashes.get(Path::new("files/dir_1")),
+                "an unchanged directory keeps its hash in the next commit's directory hashes"
+            );
+            let read_untouched = |commit| -> Result<_, OxenError> {
+                Ok(
+                    repositories::tree::get_file_by_path(&repo, commit, &untouched_file)?
+                        .map(|file| (*file.hash(), *file.last_commit_id())),
+                )
+            };
+            let untouched = read_untouched(&third_commit)?;
+            assert!(untouched.is_some());
+            assert_eq!(
+                untouched,
+                read_untouched(&second_commit)?,
+                "a file in an unchanged directory reads the same in the next commit"
+            );
+
+            // Split `files` into vnodes that hold subdirectories, then edit a file in dir_0 again
+            for i in 0..6 {
+                let new_file = repo
+                    .path
+                    .join("files")
+                    .join(format!("extra_{i}"))
+                    .join("f.txt");
+                util::fs::write_to_path(&new_file, format!("Extra file {i}"))?;
+                repositories::add(&repo, &new_file).await?;
+            }
+            let fourth_commit = super::commit(&repo, "Fourth commit")?;
+            util::fs::write_to_path(repo.path.join(&edited_file), "Edited file 0 again")?;
+            repositories::add(&repo, repo.path.join(&edited_file)).await?;
+            let fifth_commit = super::commit(&repo, "Fifth commit")?;
+
+            let fourth_tree = CommitMerkleTree::from_commit(&repo, &fourth_commit)?;
+            let fifth_tree = CommitMerkleTree::from_commit(&repo, &fifth_commit)?;
+            let fourth_files = fourth_tree.get_by_path(Path::new("files"))?.unwrap();
+            let fifth_files = fifth_tree.get_by_path(Path::new("files"))?.unwrap();
+            // 8 subdirectories / 5 = 1.6 -> 2 vnodes
+            assert_eq!(fifth_files.num_vnodes(), 2);
+            assert_eq!(
+                kept_and_rewritten(&fourth_files, &fifth_files)?,
+                (1, 1),
+                "the commit leaves the vnode of unchanged subdirectories in place"
+            );
+            let fourth_dir_hashes = CommitMerkleTree::dir_hashes(&repo, &fourth_commit)?;
+            let fifth_dir_hashes = CommitMerkleTree::dir_hashes(&repo, &fifth_commit)?;
+            for i in 0..6 {
+                let dir = Path::new("files").join(format!("extra_{i}"));
+                let hash = fifth_dir_hashes.get(&dir);
+                assert!(hash.is_some());
+                assert_eq!(hash, fourth_dir_hashes.get(&dir));
+                let file =
+                    repositories::tree::get_file_by_path(&repo, &fifth_commit, dir.join("f.txt"))?;
+                assert_eq!(*file.unwrap().last_commit_id(), fourth_commit.hash()?);
             }
 
             Ok(())
