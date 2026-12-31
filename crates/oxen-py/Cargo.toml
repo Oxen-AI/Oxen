@@ -45,9 +45,9 @@ production = ["metrics", "otel", "liboxen/production", "default", "dep:hyper-uti
 # defaults of `chrono` and `console`, which oxen-cli turns on everywhere, and below, what
 # oxen-server turns on, which Windows CI leaves out of its workspace build. `regex` is a
 # build-dependency because a build script under oxen-server turns on its features, and bindgen,
-# which generates rocksdb's bindings, gets them too. CI fails when maturin compiles any crate but
-# oxen-py and the pyo3 crates. Cargo's `resolver.feature-unification = "workspace"` would make all
-# of these but `hyper-util` unnecessary once it is stable.
+# which generates rocksdb's bindings, gets them too. `.github/actions/check-maturin-reuse` fails CI
+# when maturin compiles a crate again. Cargo's `resolver.feature-unification = "workspace"` would
+# make all of these but `hyper-util` unnecessary once it is stable.
 chrono = { workspace = true }
 console = { workspace = true }
 # Only for `production`: the features metrics-exporter-prometheus turns on in oxen-server.

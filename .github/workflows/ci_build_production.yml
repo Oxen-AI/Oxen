@@ -90,11 +90,10 @@ jobs:
       - name: Build oxen-python with production features
         id: maturin
         if: steps.changes.outputs.code == 'true'
+        working-directory: oxen-python
         run: |
-          cd oxen-python
           uv sync --no-install-project
-          source .venv/bin/activate
-          maturin develop --features "oxen-py/production" 2>&1 | tee maturin.log
+          uv run --no-sync maturin develop --features oxen-py/production 2>&1 | tee maturin.log
 
       # ── Test 1: Log file writing (OXEN_LOG_DIR + NDJSON) ──────────────
       - name: Test log file writing
@@ -111,17 +110,12 @@ jobs:
         if: steps.changes.outputs.code == 'true'
         run: bin/otel-metrics-test
 
-      # maturin compiles oxen-py, the pyo3 crates, and target-lexicon, which only oxen-py uses. Any
-      # other crate it compiles is one the workspace build already compiled with different features:
-      # make them match in crates/oxen-py/Cargo.toml, as its comment on `chrono` explains. Last, and
-      # run even when a test fails, so neither result hides the other.
+      # Last, and run even when a test fails, so neither result hides the other.
       - name: Check that maturin reuses the workspace build
         if: ${{ !cancelled() && steps.maturin.outcome == 'success' }}
-        run: |
-          awk '{ gsub(/\033\[[0-9;]*m/, "") }
-            $1 == "Compiling" && $2 !~ /^(oxen-py|pyo3.*|target-lexicon)$/ {
-              print "::error::maturin compiled " $2 " again"; failed = 1 }
-            END { exit failed }' oxen-python/maturin.log
+        uses: ./.github/actions/check-maturin-reuse
+        with:
+          log: oxen-python/maturin.log
 
       - name: Record the pass
         if: steps.changes.outputs.code == 'true'

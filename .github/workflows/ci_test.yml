@@ -299,20 +299,15 @@ jobs:
           uv sync
           uv run pytest tests -v
 
-      # Oxen Python Tests
-      - name: Setup Python venv
-        if: steps.changes.outputs.code == 'true'
-        run: |
-          cd ${{ github.workspace }}/oxen-python
-          uv sync --no-install-project
-
-      # bash on every platform, so the check at the end can read maturin's output from the log.
+      # Oxen Python Tests. bash on every platform, so the check at the end can read maturin's log.
       - name: Build Python extension
         id: maturin
         if: steps.changes.outputs.code == 'true'
-        shell: bash -eo pipefail {0}
+        shell: bash
         working-directory: oxen-python
-        run: uv run --no-sync maturin develop 2>&1 | tee maturin.log
+        run: |
+          uv sync --no-install-project
+          uv run --no-sync maturin develop 2>&1 | tee maturin.log
 
       - name: Configure oxen user (Linux/macOS)
         if: steps.changes.outputs.code == 'true' && matrix.platform != 'windows'
@@ -344,18 +339,12 @@ jobs:
           .venv\Scripts\Activate.ps1
           pytest -s tests --ignore=tests/test_data_frame.py --ignore=tests/test_embeddings.py --ignore=tests/test_fsspec_backend.py
 
-      # maturin compiles oxen-py, the pyo3 crates, and target-lexicon, which only oxen-py uses. Any
-      # other crate it compiles is one the workspace build already compiled with different features:
-      # make them match in crates/oxen-py/Cargo.toml, as its comment on `chrono` explains. Last, and
-      # run even when a test fails, so neither result hides the other.
+      # Last, and run even when a test fails, so neither result hides the other.
       - name: Check that maturin reuses the workspace build
         if: ${{ !cancelled() && steps.maturin.outcome == 'success' }}
-        shell: bash -eo pipefail {0}
-        run: |
-          awk '{ gsub(/\033\[[0-9;]*m/, "") }
-            $1 == "Compiling" && $2 !~ /^(oxen-py|pyo3.*|target-lexicon)$/ {
-              print "::error::maturin compiled " $2 " again"; failed = 1 }
-            END { exit failed }' oxen-python/maturin.log
+        uses: ./.github/actions/check-maturin-reuse
+        with:
+          log: oxen-python/maturin.log
 
       - name: Record the pass
         if: steps.changes.outputs.code == 'true'
