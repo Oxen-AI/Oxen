@@ -304,7 +304,6 @@ fn child_entries(
                     entry.children = nested_entries(
                         repo,
                         dir,
-                        &parsed_resource.path.join(dir.name()),
                         parsed_resource,
                         found_commits,
                         sort_opts,
@@ -317,13 +316,12 @@ fn child_entries(
         .collect()
 }
 
-/// The sorted entries of `dir_node`, which is at `path`, `depth` levels down.
+/// The sorted entries of `dir_node`, which is inside `parent`, `depth` levels down.
 /// None when the directory is missing or empty.
 fn nested_entries(
     repo: &LocalRepository,
     dir_node: &DirNode,
-    path: &Path,
-    parsed_resource: &ParsedResource,
+    parent: &ParsedResource,
     found_commits: &mut HashMap<MerkleHash, Option<Commit>>,
     sort_opts: &SortOpts,
     depth: usize,
@@ -333,9 +331,9 @@ fn nested_entries(
         return Ok(None);
     };
 
-    let mut resource = parsed_resource.clone();
-    resource.path = path.to_path_buf();
-    resource.resource = parsed_resource.version.join(path);
+    let mut resource = parent.clone();
+    resource.path.push(dir_node.name());
+    resource.resource = resource.version.join(&resource.path);
 
     let children = sorted_children(repo, &dir, sort_opts, found_commits)?;
     let entries = child_entries(repo, &children, &resource, found_commits, sort_opts, depth)?;
