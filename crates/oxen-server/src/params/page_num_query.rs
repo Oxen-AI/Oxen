@@ -15,7 +15,7 @@ pub struct PageNumVersionQuery {
     pub page: Option<usize>,
     pub page_size: Option<usize>,
     pub api_version: Option<String>,
-    /// Depth of nested directory traversal. 0 = current directory only (default), 1 = include immediate children, -1 = unlimited.
+    /// Depth of nested directory traversal. 0 = current directory only (default), 1 = include immediate children, -1 = every level.
     pub depth: Option<isize>,
     /// Sort entries by "name" (default) or "date" (latest commit timestamp).
     pub sort_by: Option<String>,

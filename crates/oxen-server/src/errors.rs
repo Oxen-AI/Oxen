@@ -330,6 +330,14 @@ impl error::ResponseError for OxenHttpError {
                         HttpResponse::BadRequest()
                             .json(StatusMessageDescription::bad_request(error.to_string()))
                     }
+                    OxenError::ListingOverLimit => {
+                        tracing::warn!(
+                            exception.message = %error,
+                            "Refused a directory listing over the entry limit"
+                        );
+                        HttpResponse::BadRequest()
+                            .json(StatusMessageDescription::bad_request(error.to_string()))
+                    }
                     OxenError::JsonCellsOverLimit { cells, .. } => {
                         tracing::warn!(
                             oxen.data_frame_cell_count = cells,
@@ -1522,6 +1530,7 @@ mod tests {
                 StatusCode::BAD_REQUEST,
             ),
             (OxenError::NoChanges, StatusCode::UNPROCESSABLE_ENTITY),
+            (OxenError::ListingOverLimit, StatusCode::BAD_REQUEST),
             (
                 OxenError::DestinationAlreadyStaged(PathBuf::from("a.txt").into()),
                 StatusCode::CONFLICT,

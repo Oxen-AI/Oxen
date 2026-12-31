@@ -48,12 +48,15 @@ pub fn get_file(
     Ok(file_node)
 }
 
+/// Fails when the page's entries and the ones nested in them are over `max_entries`.
+/// Entries a workspace adds are not counted.
 pub fn list_directory_with_depth(
     repo: &LocalRepository,
     parsed_resource: &ParsedResource,
     paginate_opts: &PaginateOpts,
     sort_opts: &SortOpts,
     depth: usize,
+    max_entries: usize,
 ) -> Result<PaginatedDirEntries, OxenError> {
     let _perf = crate::perf_guard!("core::entries::list_directory");
 
@@ -117,11 +120,13 @@ pub fn list_directory_with_depth(
     drop(_perf_paginate);
 
     let _perf_entries = crate::perf_guard!("core::entries::collect_dir_entries");
+    let mut remaining_entries = max_entries;
     let entries = child_entries(
         repo,
         &children,
         parsed_resource,
         &mut found_commits,
+        &mut remaining_entries,
         sort_opts,
         depth,
     )?;
@@ -283,14 +288,21 @@ fn sorted_children<'a>(
 }
 
 /// Each directory's entry holds its own sorted children, `depth` levels down.
+/// Takes every entry off `remaining_entries`, and fails when there are too few left.
 fn child_entries(
     repo: &LocalRepository,
     children: &[Child],
     parsed_resource: &ParsedResource,
     found_commits: &mut HashMap<MerkleHash, Option<Commit>>,
+    remaining_entries: &mut usize,
     sort_opts: &SortOpts,
     depth: usize,
 ) -> Result<Vec<MetadataEntry>, OxenError> {
+    // Counts the children themselves because older releases stored a num_entries that runs high.
+    *remaining_entries = remaining_entries
+        .checked_sub(children.len())
+        .ok_or(OxenError::ListingOverLimit)?;
+
     children
         .iter()
         .map(|child| match child {
@@ -306,6 +318,7 @@ fn child_entries(
                         dir,
                         parsed_resource,
                         found_commits,
+                        remaining_entries,
                         sort_opts,
                         depth - 1,
                     )?;
@@ -323,6 +336,7 @@ fn nested_entries(
     dir_node: &DirNode,
     parent: &ParsedResource,
     found_commits: &mut HashMap<MerkleHash, Option<Commit>>,
+    remaining_entries: &mut usize,
     sort_opts: &SortOpts,
     depth: usize,
 ) -> Result<Option<Vec<MetadataEntry>>, OxenError> {
@@ -336,7 +350,15 @@ fn nested_entries(
     resource.resource = resource.version.join(&resource.path);
 
     let children = sorted_children(repo, &dir, sort_opts, found_commits)?;
-    let entries = child_entries(repo, &children, &resource, found_commits, sort_opts, depth)?;
+    let entries = child_entries(
+        repo,
+        &children,
+        &resource,
+        found_commits,
+        remaining_entries,
+        sort_opts,
+        depth,
+    )?;
     Ok((!entries.is_empty()).then_some(entries))
 }
 
