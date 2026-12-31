@@ -15,7 +15,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt;
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
+use image::metadata::Orientation;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 #[cfg(feature = "ffmpeg")]
 use image::{ImageBuffer, Rgb};
 use tokio_stream::Stream;
@@ -146,6 +147,38 @@ fn check_resize_dimensions(width: Option<u32>, height: Option<u32>) -> Result<()
 /// 65,536 at 16 bits, overflows. A step of at most 16 per side keeps a block to a few hundred.
 const MAX_THUMBNAIL_STEP: u32 = 16;
 
+/// The image `image_data` encodes, turned the way its orientation tag says to show it and resized
+/// as [`resize_within_source`] does. The width and height are those of the turned image.
+fn resize_upright(
+    image_data: &[u8],
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<DynamicImage, OxenError> {
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(MAX_RESIZE_DECODE_BYTES);
+    let mut reader = ImageReader::new(Cursor::new(image_data)).with_guessed_format()?;
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    // `into_decoder` leaves the decoded image's own buffer out of the limit, unlike `decode`.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    // An image whose tag cannot be read still gets a copy, as it is stored.
+    let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+    let img = DynamicImage::from_decoder(decoder)?;
+
+    let (width, height) = match orientation {
+        Orientation::Rotate90
+        | Orientation::Rotate270
+        | Orientation::Rotate90FlipH
+        | Orientation::Rotate270FlipH => (height, width),
+        _ => (width, height),
+    };
+    // A quarter turn copies the image, so it runs on the shrunk one.
+    let mut img = resize_within_source(img, width, height);
+    img.apply_orientation(orientation);
+    Ok(img)
+}
+
 /// `img` resized as a request asks, never past its own size. A width and a height give the exact
 /// size, and one of them alone gives a square the image is fitted into, keeping its aspect ratio.
 fn resize_within_source(
@@ -243,13 +276,8 @@ async fn resize_cache_image_version_store(
     let image_data = version_store.get_version(&img_hash_str).await?;
 
     let buf = tasks::spawn_blocking(move || -> Result<Vec<u8>, OxenError> {
-        let mut reader = ImageReader::new(Cursor::new(&image_data)).with_guessed_format()?;
-        let mut limits = Limits::default();
-        limits.max_alloc = Some(MAX_RESIZE_DECODE_BYTES);
-        reader.limits(limits);
-        let img = reader.decode()?;
         let mut buf = Vec::new();
-        resize_within_source(img, resize.width, resize.height)
+        resize_upright(&image_data, resize.width, resize.height)?
             .write_to(&mut Cursor::new(&mut buf), output_format)?;
         Ok(buf)
     })
@@ -533,6 +561,47 @@ mod tests {
             (2, 1),
             "a box that is not square fits the image's tighter side"
         );
+    }
+
+    #[test]
+    fn test_resize_upright_turns_a_tagged_photo() {
+        // Stored 32 x 16, white on the left half and black on the right.
+        let stored =
+            image::DynamicImage::ImageLuma8(image::ImageBuffer::from_fn(32, 16, |x, _| {
+                image::Luma([if x < 16 { 255 } else { 0 }])
+            }));
+        for (tag, width, height, size, starts_white) in [
+            (1, Some(16), Some(8), (16, 8), true),
+            (3, Some(16), Some(8), (16, 8), false),
+            (5, Some(8), Some(16), (8, 16), true),
+            (6, Some(8), Some(16), (8, 16), true),
+            (6, Some(8), None, (4, 8), true),
+            (7, Some(8), Some(16), (8, 16), false),
+            (8, Some(8), Some(16), (8, 16), false),
+        ] {
+            // A little endian TIFF header, then one entry: tag 0x0112 as a single 16 bit value.
+            let exif = [
+                b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 0x01, 3, 0, 1, 0, 0, 0, tag, 0, 0, 0, 0,
+                0, 0, 0,
+            ];
+            let mut jpeg = Vec::new();
+            let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+            image::ImageEncoder::set_exif_metadata(&mut encoder, exif.to_vec())
+                .expect("a JPEG should take an orientation tag");
+            stored
+                .write_with_encoder(encoder)
+                .expect("the tagged photo should encode");
+
+            let upright = super::resize_upright(&jpeg, width, height)
+                .expect("the tagged photo should resize")
+                .into_luma8();
+            assert_eq!(upright.dimensions(), size, "tag {tag}");
+            assert_eq!(
+                upright.get_pixel(0, 0).0[0] > 127,
+                starts_white,
+                "the top left corner under tag {tag}"
+            );
+        }
     }
 
     #[test]
