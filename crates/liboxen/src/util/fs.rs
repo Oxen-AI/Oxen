@@ -1284,6 +1284,23 @@ pub(crate) fn compare_to_node(
     }
 }
 
+/// [`compare_to_node`] with the mtimes compared here, allowing for `mtime_tolerance` as
+/// [`mtimes_match`] does.
+pub(crate) fn compare_to_node_within(
+    path: &Path,
+    node: &FileNode,
+    metadata: &std::fs::Metadata,
+    mtime_tolerance: Duration,
+) -> Result<NodeComparison, OxenError> {
+    let disk_mtime = FileTime::from_last_modification_time(metadata);
+    let node_mtime = last_modified_time(
+        node.last_modified_seconds(),
+        node.last_modified_nanoseconds(),
+    );
+    let mtime_matched = mtimes_match(disk_mtime, node_mtime, mtime_tolerance);
+    compare_to_node(path, node, metadata, mtime_matched)
+}
+
 /// Whether the mtimes `disk` and `node` are equal, allowing for `tolerance`, the filesystem's
 /// rounding as [`crate::model::LocalRepository::mtime_tolerance`] measures it.
 pub(crate) fn mtimes_match(disk: FileTime, node: FileTime, tolerance: Duration) -> bool {

@@ -96,7 +96,8 @@ mod tests {
     use crate::constants::DEFAULT_BRANCH_NAME;
     use crate::constants::DEFAULT_REMOTE_NAME;
     use crate::error::OxenError;
-    use crate::opts::PushOpts;
+    use crate::model::diff::DiffResult;
+    use crate::opts::{DiffOpts, PushOpts};
     use crate::repositories;
     use crate::test;
     use crate::util;
@@ -254,6 +255,45 @@ mod tests {
                         .exists()
                 );
                 assert!(!multiple_repo.path.join("train").exists());
+
+                for repo in [&root_repo, &annotations_repo, &multiple_repo] {
+                    let opts = DiffOpts {
+                        repo_dir: Some(repo.path.clone()),
+                        ..Default::default()
+                    };
+                    let results = repositories::diffs::diff(opts).await?;
+                    assert!(
+                        results.is_empty(),
+                        "files outside what was cloned are not deleted, got {results:?}"
+                    );
+                }
+                let deleted = PathBuf::from("annotations")
+                    .join("test")
+                    .join("annotations.csv");
+                util::fs::remove_file(multiple_repo.path.join(&deleted))?;
+                let opts = DiffOpts {
+                    repo_dir: Some(multiple_repo.path.clone()),
+                    ..Default::default()
+                };
+                let results = repositories::diffs::diff(opts).await?;
+                let [DiffResult::Tabular(diff)] = results.as_slice() else {
+                    panic!("expected the deleted CSV's diff, got {results:?}");
+                };
+                assert_eq!(diff.filename1.as_deref(), deleted.to_str());
+                assert_eq!(diff.filename2, None);
+                let not_cloned = PathBuf::from("train");
+                for path_1 in [not_cloned.join("dog_1.jpg"), not_cloned] {
+                    let opts = DiffOpts {
+                        repo_dir: Some(multiple_repo.path.clone()),
+                        path_1,
+                        ..Default::default()
+                    };
+                    let result = repositories::diffs::diff(opts).await;
+                    assert!(
+                        matches!(&result, Err(err) if err.to_string().contains("missing from")),
+                        "what the clone left out cannot be diffed, got {result:?}"
+                    );
+                }
 
                 // A default clone fetches the files a checkout needs that it did not download, and
                 // a clone with --all holds them from the start.

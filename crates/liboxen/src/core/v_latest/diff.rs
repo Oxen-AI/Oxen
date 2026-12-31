@@ -5,8 +5,8 @@ use crate::model::diff::diff_entries_counts::DiffEntriesCounts;
 use crate::model::diff::diff_entry_status::DiffEntryStatus;
 use crate::model::diff::diff_file_node::DiffFileNode;
 use crate::model::diff::generic_diff_summary::GenericDiffSummary;
-use crate::model::merkle_tree::node::{DirNodeWithPath, FileNode, FileNodeWithDir};
-use crate::model::{Commit, DiffEntry, LocalRepository, MerkleHash, MerkleTreeNodeType};
+use crate::model::merkle_tree::node::{DirNodeWithPath, EMerkleTreeNode, FileNode, MerkleTreeNode};
+use crate::model::{Commit, DiffEntry, LocalRepository, MerkleHash};
 use crate::opts::DFOpts;
 use crate::repositories;
 use crate::tasks;
@@ -37,124 +37,21 @@ pub async fn list_diff_entries(
             let base_commit = &base_commit;
             let head_commit = &head_commit;
 
-            let base_tree =
-                CommitMerkleTree::read_from_path_maybe(repo, base_commit, &base_path, true)?;
-            let head_tree =
-                CommitMerkleTree::read_from_path_maybe(repo, head_commit, &head_path, true)?;
-
-            let mut base_files: HashSet<FileNodeWithDir> = HashSet::new();
-            let mut head_files: HashSet<FileNodeWithDir> = HashSet::new();
-            let mut base_dirs: HashSet<DirNodeWithPath> = HashSet::new();
-            let mut head_dirs: HashSet<DirNodeWithPath> = HashSet::new();
-
-            match (base_tree, head_tree) {
-                (Some(base_tree), Some(head_tree)) => {
-                    //we found some nodes
-
-                    match (base_tree.node.node_type(), head_tree.node.node_type()) {
-                        (MerkleTreeNodeType::File, MerkleTreeNodeType::File) => {
-                            base_files.insert(FileNodeWithDir {
-                                file_node: base_tree.file()?,
-                                dir: base_path
-                                    .parent()
-                                    .unwrap_or(&PathBuf::from(""))
-                                    .to_path_buf(),
-                            });
-                            head_files.insert(FileNodeWithDir {
-                                file_node: head_tree.file()?,
-                                dir: head_path
-                                    .parent()
-                                    .unwrap_or(&PathBuf::from(""))
-                                    .to_path_buf(),
-                            });
-                        }
-                        (MerkleTreeNodeType::Dir, MerkleTreeNodeType::Dir) => {
-                            let (files, dirs) =
-                                repositories::tree::list_files_and_dirs(&base_tree)?;
-
-                            base_files.extend(files);
-                            base_dirs.extend(dirs);
-
-                            let (files, dirs) =
-                                repositories::tree::list_files_and_dirs(&head_tree)?;
-
-                            head_files.extend(files);
-                            head_dirs.extend(dirs);
-                        }
-                        _ => {
-                            return Err(OxenError::basic_str(format!(
-                                "Failed to get base tree for commit: {base_commit}"
-                            )));
-                        }
-                    }
-                }
-
-                (Some(base_tree), None) => match base_tree.node.node_type() {
-                    MerkleTreeNodeType::File => {
-                        base_files.insert(FileNodeWithDir {
-                            file_node: base_tree.file()?,
-                            dir: base_path
-                                .parent()
-                                .unwrap_or(&PathBuf::from(""))
-                                .to_path_buf(),
-                        });
-                    }
-                    MerkleTreeNodeType::Dir => {
-                        let (files, dirs) = repositories::tree::list_files_and_dirs(&base_tree)?;
-
-                        base_files.extend(files);
-                        base_dirs.extend(dirs);
-                    }
-                    _ => {
-                        return Err(OxenError::basic_str(format!(
-                            "Failed to get base tree for commit: {base_commit}"
-                        )));
-                    }
-                },
-
-                (None, Some(head_tree)) => match head_tree.node.node_type() {
-                    MerkleTreeNodeType::File => {
-                        head_files.insert(FileNodeWithDir {
-                            file_node: head_tree.file()?,
-                            dir: head_path
-                                .parent()
-                                .unwrap_or(&PathBuf::from(""))
-                                .to_path_buf(),
-                        });
-                    }
-                    MerkleTreeNodeType::Dir => {
-                        let (files, dirs) = repositories::tree::list_files_and_dirs(&head_tree)?;
-
-                        head_files.extend(files);
-                        head_dirs.extend(dirs);
-                    }
-                    _ => {
-                        return Err(OxenError::basic_str(format!(
-                            "Failed to get head tree for commit: {head_commit}"
-                        )));
-                    }
-                },
-
-                (None, None) => {
-                    log::debug!("no trees found");
-                }
-            };
-
-            log::debug!(
-                "list_diff_entries dir: '{:?}' collected {} head_dirs",
-                base_path,
-                head_dirs.len()
-            );
-            log::debug!(
-                "list_diff_entries dir: '{:?}' collected {} base_files",
-                base_path,
-                base_files.len()
-            );
-            log::debug!(
-                "list_diff_entries dir: '{:?}' collected {} base_dirs",
-                base_path,
-                base_dirs.len()
-            );
+            let base_tree = read_tree(
+                repo,
+                base_commit,
+                &dir_hashes(repo, base_commit)?,
+                &base_path,
+            )?;
+            let head_tree = read_tree(
+                repo,
+                head_commit,
+                &dir_hashes(repo, head_commit)?,
+                &head_path,
+            )?;
+            let (base_files, base_dirs) = files_and_dirs(base_tree.as_ref())?;
+            let (head_files, head_dirs) = files_and_dirs(head_tree.as_ref())?;
+            let mut changed_files = pair_changed_files(base_files, head_files);
 
             let mut dir_entries: Vec<DiffEntry> = vec![];
             collect_added_directories(
@@ -193,8 +90,7 @@ pub async fn list_diff_entries(
                 head_commit,
                 &mut dir_entries,
                 &base_path,
-                &base_files,
-                &head_files,
+                &changed_files,
             )?;
             dir_entries.sort_by(|a, b| a.filename.cmp(&b.filename));
             log::debug!(
@@ -203,66 +99,14 @@ pub async fn list_diff_entries(
                 dir_entries.len()
             );
 
-            // the DiffEntry takes a little bit of time to compute, so want to just find the commit entries
-            // then filter them down to the ones we need
-            let mut added_commit_entries: Vec<DiffFileNode> = vec![];
-            collect_added_entries(
-                &base_files,
-                &head_files,
-                &mut added_commit_entries,
-                &base_path,
-            )?;
-            log::debug!(
-                "list_diff_entries dir: '{:?}' collected {} collect_added_entries",
-                base_path,
-                added_commit_entries.len()
-            );
+            let counts = count_changes(&changed_files);
+            for file in &mut changed_files {
+                file.path = path_under(&base_path, &file.path);
+            }
 
-            let mut removed_commit_entries: Vec<DiffFileNode> = vec![];
-            collect_removed_entries(
-                &base_files,
-                &head_files,
-                &mut removed_commit_entries,
-                &base_path,
-            )?;
-            log::debug!(
-                "list_diff_entries dir: '{:?}' collected {} collect_removed_entries",
-                base_path,
-                removed_commit_entries.len()
-            );
-
-            let mut modified_commit_entries: Vec<DiffFileNode> = vec![];
-            collect_modified_entries(
-                &base_files,
-                &head_files,
-                &mut modified_commit_entries,
-                &base_path,
-            )?;
-            log::debug!(
-                "list_diff_entries dir: '{:?}' collected {} collect_modified_entries",
-                base_path,
-                modified_commit_entries.len()
-            );
-            let counts = AddRemoveModifyCounts {
-                added: added_commit_entries.len(),
-                removed: removed_commit_entries.len(),
-                modified: modified_commit_entries.len(),
-            };
-            let mut combined: Vec<_> = added_commit_entries
-                .into_iter()
-                .chain(removed_commit_entries)
-                .chain(modified_commit_entries)
-                .collect();
-            combined.sort_by(|a, b| a.path.cmp(&b.path));
-
-            log::debug!(
-                "list_diff_entries dir: '{:?}' got {} combined files",
-                base_path,
-                combined.len()
-            );
-
+            // A DiffEntry takes a little time to compute, so pick the page's files first
             let (files, pagination) = util::paginate::paginate_files_assuming_dirs(
-                &combined,
+                &changed_files,
                 dir_entries.len(),
                 page,
                 page_size,
@@ -277,7 +121,7 @@ pub async fn list_diff_entries(
                 base_path,
                 files.len()
             );
-            Ok((files, pagination, dir_entries, counts, combined.len()))
+            Ok((files, pagination, dir_entries, counts, changed_files.len()))
         })
         .await??
     };
@@ -318,6 +162,167 @@ pub async fn list_diff_entries(
         counts,
         pagination,
     })
+}
+
+/// The files at and under `path` in `commit`, keyed by their paths from `path`, which is empty for
+/// a file at `path` itself. In a clone of some subtrees, a directory above one of them holds only
+/// what was cloned.
+pub(crate) fn files_at(
+    repo: &LocalRepository,
+    commit: &Commit,
+    path: &Path,
+) -> Result<HashMap<PathBuf, FileNode>, OxenError> {
+    let dir_hashes = dir_hashes(repo, commit)?;
+    // Such a clone can lack the directories between the root and a subtree, which cuts the subtree
+    // off from the root, so each one is read from its own path
+    let subtrees = repo.subtree_paths().unwrap_or_default();
+    let subtrees: Vec<_> = subtrees
+        .iter()
+        .filter_map(|subtree| subtree.strip_prefix(path).ok())
+        .filter(|subtree| !subtree.as_os_str().is_empty())
+        .collect();
+    let is_missing = match dir_hashes.get(path) {
+        Some(hash) => !repo.merkle_node_store().exists(hash)?,
+        None => false,
+    };
+    let mut files = if is_missing && !subtrees.is_empty() {
+        HashMap::new()
+    } else {
+        files_and_dirs(read_tree(repo, commit, &dir_hashes, path)?.as_ref())?.0
+    };
+    for subtree in subtrees {
+        let tree = read_tree(repo, commit, &dir_hashes, &path.join(subtree))?;
+        let (subtree_files, _) = files_and_dirs(tree.as_ref())?;
+        files.extend(
+            subtree_files
+                .into_iter()
+                .map(|(file, node)| (path_under(subtree, &file), node)),
+        );
+    }
+    Ok(files)
+}
+
+/// The path of the file that [`files_at`] keys by `file` when it lists `path`.
+pub(crate) fn path_under(path: &Path, file: &Path) -> PathBuf {
+    // Joining an empty path would add a trailing separator
+    if file.as_os_str().is_empty() {
+        path.to_path_buf()
+    } else {
+        path.join(file)
+    }
+}
+
+/// The files that only one of `base` and `head` has, or whose contents differ between them, in
+/// order of their paths. Both are keyed as [`files_at`] keys them, and so are the paths returned.
+pub(crate) fn pair_changed_files(
+    base: HashMap<PathBuf, FileNode>,
+    mut head: HashMap<PathBuf, FileNode>,
+) -> Vec<DiffFileNode> {
+    let mut changed = Vec::new();
+    for (path, base_entry) in base {
+        let head_entry = head.remove(&path);
+        let status = match &head_entry {
+            Some(head_entry) if head_entry.hash() == base_entry.hash() => continue,
+            Some(_) => DiffEntryStatus::Modified,
+            None => DiffEntryStatus::Removed,
+        };
+        changed.push(DiffFileNode {
+            status,
+            path,
+            head_entry,
+            base_entry: Some(base_entry),
+        });
+    }
+    changed.extend(head.into_iter().map(|(path, head_entry)| DiffFileNode {
+        status: DiffEntryStatus::Added,
+        path,
+        head_entry: Some(head_entry),
+        base_entry: None,
+    }));
+    changed.sort_by(|a, b| a.path.cmp(&b.path));
+    changed
+}
+
+fn count_changes<'a>(files: impl IntoIterator<Item = &'a DiffFileNode>) -> AddRemoveModifyCounts {
+    let mut counts = AddRemoveModifyCounts::default();
+    for file in files {
+        match file.status {
+            DiffEntryStatus::Added => counts.added += 1,
+            DiffEntryStatus::Removed => counts.removed += 1,
+            DiffEntryStatus::Modified => counts.modified += 1,
+        }
+    }
+    counts
+}
+
+/// The hash of each directory in `commit`.
+fn dir_hashes(
+    repo: &LocalRepository,
+    commit: &Commit,
+) -> Result<HashMap<PathBuf, MerkleHash>, OxenError> {
+    CommitMerkleTree::dir_hashes(repo, commit).map_err(|err| match err {
+        // Raised with the path of the index in `.oxen`, which is not a path the caller asked for
+        OxenError::PathDoesNotExist(_) => OxenError::internal_error(format!(
+            "The directory index of commit {} is missing from this repository",
+            commit.id
+        )),
+        err => err,
+    })
+}
+
+/// The file or directory at `path` in `commit`, whose directories are `dir_hashes`, with everything
+/// under it, or `None` when the commit has nothing there. It is an error when this repository lacks
+/// the directory at `path`, or the one that would hold a file there. One further down that it lacks
+/// is left empty.
+fn read_tree(
+    repo: &LocalRepository,
+    commit: &Commit,
+    dir_hashes: &HashMap<PathBuf, MerkleHash>,
+    path: &Path,
+) -> Result<Option<MerkleTreeNode>, OxenError> {
+    let path = if path == Path::new(".") {
+        Path::new("")
+    } else {
+        path
+    };
+    let missing = |dir: &Path| {
+        OxenError::internal_error(format!(
+            "The tree of {dir:?} in commit {} is missing from this repository",
+            commit.id
+        ))
+    };
+    if let Some(hash) = dir_hashes.get(path) {
+        let tree = CommitMerkleTree::read_depth(repo, hash, -1)?;
+        return Ok(Some(tree.ok_or_else(|| missing(path))?));
+    }
+    if let Some(parent) = path.parent()
+        && let Some(hash) = dir_hashes.get(parent)
+        && !repo.merkle_node_store().exists(hash)?
+    {
+        return Err(missing(parent));
+    }
+    CommitMerkleTree::read_file(repo, dir_hashes, path)
+}
+
+/// The files of `tree`, keyed as [`files_at`] keys them, and the directories under it.
+fn files_and_dirs(
+    tree: Option<&MerkleTreeNode>,
+) -> Result<(HashMap<PathBuf, FileNode>, HashSet<DirNodeWithPath>), OxenError> {
+    let Some(tree) = tree else {
+        return Ok(Default::default());
+    };
+    if let EMerkleTreeNode::File(file) = &tree.node {
+        return Ok((
+            HashMap::from([(PathBuf::new(), file.clone())]),
+            HashSet::new(),
+        ));
+    }
+    let (files, dirs) = repositories::tree::list_files_and_dirs(tree)?;
+    let files = files
+        .into_iter()
+        .map(|file| (file.dir.join(file.file_node.name()), file.file_node))
+        .collect();
+    Ok((files, dirs))
 }
 
 pub async fn list_changed_dirs(
@@ -621,8 +626,7 @@ fn collect_modified_directories(
     head_commit: &Commit,
     diff_entries: &mut Vec<DiffEntry>,
     base_path: impl AsRef<Path>,
-    base_files: &HashSet<FileNodeWithDir>,
-    head_files: &HashSet<FileNodeWithDir>,
+    changed_files: &[DiffFileNode],
 ) -> Result<(), OxenError> {
     let base_path = base_path.as_ref();
     for head_dir in head_dirs {
@@ -642,135 +646,21 @@ fn collect_modified_directories(
             if diff_entry.has_changes() {
                 // Compute accurate per-directory counts from actual file diffs
                 // rather than relying on net file-count differences.
-                let dir_path = &head_dir.path;
-                let dir_base: HashSet<FileNodeWithDir> = base_files
-                    .iter()
-                    .filter(|f| f.dir.starts_with(dir_path))
-                    .cloned()
-                    .collect();
-                let dir_head: HashSet<FileNodeWithDir> = head_files
-                    .iter()
-                    .filter(|f| f.dir.starts_with(dir_path))
-                    .cloned()
-                    .collect();
-
-                let added = dir_head.difference(&dir_base).count();
-                let removed = dir_base.difference(&dir_head).count();
-                let modified = dir_head
-                    .intersection(&dir_base)
-                    .filter(|f| {
-                        // FileNodeWithDir equality is by name — check if
-                        // the actual content hash changed.
-                        dir_base
-                            .get(f)
-                            .is_some_and(|b| b.file_node.hash() != f.file_node.hash())
-                    })
-                    .count();
+                let file_counts = count_changes(
+                    changed_files
+                        .iter()
+                        .filter(|file| file.path.starts_with(&head_dir.path)),
+                );
 
                 diff_entry.diff_summary = Some(GenericDiffSummary::DirDiffSummary(
                     crate::model::diff::dir_diff_summary::DirDiffSummary {
                         dir: crate::model::diff::dir_diff_summary::DirDiffSummaryImpl {
-                            file_counts: AddRemoveModifyCounts {
-                                added,
-                                removed,
-                                modified,
-                            },
+                            file_counts,
                         },
                     },
                 ));
 
                 diff_entries.push(diff_entry);
-            }
-        }
-    }
-    Ok(())
-}
-
-// Find the entries that are in HEAD but not in BASE
-fn collect_added_entries(
-    base_entries: &HashSet<FileNodeWithDir>,
-    head_entries: &HashSet<FileNodeWithDir>,
-    diff_entries: &mut Vec<DiffFileNode>,
-    base_path: impl AsRef<Path>,
-) -> Result<(), OxenError> {
-    // log::debug!(
-    //     "collect_added_entries Computing difference for add entries head {} base {}",
-    //     head_entries.len(),
-    //     base_entries.len()
-    // );
-
-    // for base in base_entries.iter() {
-    //     log::debug!("collect_added_entries BASE {:?}", base);
-    // }
-
-    // for head in head_entries.iter() {
-    //     log::debug!("collect_added_entries HEAD {:?}", head);
-    // }
-    let base_path = base_path.as_ref();
-    let diff = head_entries.difference(base_entries);
-    for head_entry in diff {
-        // HEAD entry is *not* in BASE
-        diff_entries.push(DiffFileNode {
-            path: base_path.join(head_entry.dir.join(head_entry.file_node.name())),
-            base_entry: None,
-            head_entry: Some(head_entry.file_node.to_owned()),
-            status: DiffEntryStatus::Added,
-        });
-    }
-    Ok(())
-}
-
-// Find the entries that are in BASE but not in HEAD
-fn collect_removed_entries(
-    base_entries: &HashSet<FileNodeWithDir>,
-    head_entries: &HashSet<FileNodeWithDir>,
-    diff_entries: &mut Vec<DiffFileNode>,
-    base_path: impl AsRef<Path>,
-) -> Result<(), OxenError> {
-    let base_path = base_path.as_ref();
-    for base_entry in base_entries {
-        // BASE entry is *not* in HEAD
-        if !head_entries.contains(base_entry) {
-            diff_entries.push(DiffFileNode {
-                path: base_path.join(base_entry.dir.join(base_entry.file_node.name())),
-                base_entry: Some(base_entry.file_node.to_owned()),
-                head_entry: None,
-                status: DiffEntryStatus::Removed,
-            });
-        }
-    }
-    Ok(())
-}
-
-// Find the entries that are in both base and head, but have different hashes
-fn collect_modified_entries(
-    base_entries: &HashSet<FileNodeWithDir>,
-    head_entries: &HashSet<FileNodeWithDir>,
-    diff_entries: &mut Vec<DiffFileNode>,
-    base_path: impl AsRef<Path>,
-) -> Result<(), OxenError> {
-    let base_path = base_path.as_ref();
-    log::debug!(
-        "collect_modified_entries modified entries base.len() {} head.len() {}",
-        base_entries.len(),
-        head_entries.len()
-    );
-    for head_entry in head_entries {
-        // HEAD entry *is* in BASE
-        if let Some(base_entry) = base_entries.get(head_entry) {
-            // log::debug!(
-            //     "collect_modified_entries found in base! {:?} != {:?}",
-            //     head_entry.file_node,
-            //     base_entry.file_node
-            // );
-            // HEAD entry has a different hash than BASE entry
-            if head_entry.file_node.hash() != base_entry.file_node.hash() {
-                diff_entries.push(DiffFileNode {
-                    path: base_path.join(base_entry.dir.join(base_entry.file_node.name())),
-                    base_entry: Some(base_entry.file_node.to_owned()),
-                    head_entry: Some(head_entry.file_node.to_owned()),
-                    status: DiffEntryStatus::Modified,
-                });
             }
         }
     }

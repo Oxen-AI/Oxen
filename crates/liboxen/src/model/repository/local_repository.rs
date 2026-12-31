@@ -325,6 +325,22 @@ impl LocalRepository {
         self.vfs = is_vfs;
     }
 
+    /// Whether a checkout writes the tracked file at `path`, which is relative to the repository.
+    /// It writes none in a remote-mode repository, whose files stay on the server until they are
+    /// downloaded, and in a clone of some subtrees, or to a limited depth, only those within them.
+    pub(crate) fn checks_out(&self, path: &Path) -> bool {
+        if self.is_remote_mode() {
+            return false;
+        }
+        let subtrees = self.subtree_paths().unwrap_or_else(|| vec![PathBuf::new()]);
+        subtrees.iter().any(|subtree| {
+            path.strip_prefix(subtree).is_ok_and(|rest| {
+                self.depth
+                    .is_none_or(|depth| rest.components().count() as i64 <= i64::from(depth))
+            })
+        })
+    }
+
     /// Save the repository configuration to disk
     pub fn save(&self) -> Result<(), OxenError> {
         let config_path = util::fs::config_filepath(&self.path);

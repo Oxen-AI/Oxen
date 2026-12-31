@@ -79,14 +79,16 @@ mod test_helpers {
 #[cfg(test)]
 mod tests {
 
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     use crate::api;
     use crate::config::UserConfig;
     use crate::constants;
     use crate::error::OxenError;
-    use crate::model::NewCommitBody;
+    use crate::model::diff::{DiffResult, UndiffableFiles, UndiffableReason};
     use crate::model::staged_data::StagedDataOpts;
+    use crate::model::{Commit, NewCommitBody};
+    use crate::opts::DiffOpts;
     use crate::opts::clone_opts::CloneOpts;
     use crate::repositories;
     use crate::test;
@@ -97,6 +99,8 @@ mod tests {
     async fn test_remote_mode_list_tabular_files() -> Result<(), OxenError> {
         test::run_remote_repo_test_bounding_box_csv_pushed(|local_repo, remote_repo| async move {
             let remote_repo_copy = remote_repo.clone();
+
+            let first_commit = repositories::commits::head_commit(&local_repo)?;
 
             // Replace the first commit's file, so its version file is only in history
             let bounding_box_path = local_repo
@@ -140,6 +144,41 @@ mod tests {
                     versions_iter.next().is_none(),
                     "the clone downloads no version files, from HEAD or from history"
                 );
+
+                let diff =
+                    |path: &Path, revision_1: Option<&Commit>, revision_2: Option<&Commit>| {
+                        repositories::diffs::diff(DiffOpts {
+                            repo_dir: Some(remote_mode_repo.path.clone()),
+                            path_1: path.to_path_buf(),
+                            revision_1: revision_1.map(|commit| commit.id.clone()),
+                            revision_2: revision_2.map(|commit| commit.id.clone()),
+                            ..Default::default()
+                        })
+                    };
+                let root = Path::new("");
+                for revision in [None, Some(&first_commit)] {
+                    let results = diff(root, revision, None).await?;
+                    assert!(
+                        results.is_empty(),
+                        "files that were never downloaded are not deleted, got {results:?}"
+                    );
+                }
+                let commits = (Some(&first_commit), Some(&cloned_head_commit));
+                let results = diff(root, commits.0, commits.1).await?;
+                assert!(
+                    matches!(
+                        results.as_slice(),
+                        [DiffResult::Undiffable(UndiffableFiles {
+                            reason: UndiffableReason::Failed(_),
+                            ..
+                        })]
+                    ),
+                    "a file whose content is only on the server still differs, got {results:?}"
+                );
+                let bounding_box = Path::new("annotations")
+                    .join("train")
+                    .join("bounding_box.csv");
+                assert!(diff(&bounding_box, commits.0, commits.1).await.is_err());
 
                 let workspace_identifier = remote_mode_repo.workspace_name.clone().unwrap();
                 let workspace =

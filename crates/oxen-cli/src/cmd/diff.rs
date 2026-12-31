@@ -5,7 +5,7 @@ use colored::ColoredString;
 use colored::Colorize;
 use minus::Pager;
 use std::fmt::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use liboxen::core::df::pretty_print;
 use liboxen::core::df::tabular;
@@ -103,90 +103,35 @@ impl DiffCmd {
             .map(|values| values.cloned().collect())
             .unwrap_or_default();
 
-        // Parse the different forms of diff commands
-        let (file1, file2, revision1, revision2) = match commits_or_files.len() {
-            0 => {
-                // oxen diff [--] [<path>…​] - compare working tree with what is staged, or HEAD
-                let path = if !paths.is_empty() {
-                    PathBuf::from(&paths[0])
-                } else {
-                    PathBuf::from("")
-                };
-                (path, None, None, None)
-            }
-            1 => {
-                let arg = &commits_or_files[0];
-                if arg.contains(DIFFSEP) {
-                    // oxen diff <commit>..<commit> [--] [<path>…​]
-                    let parts: Vec<&str> = arg.split(DIFFSEP).collect();
-                    if parts.len() == 2 {
-                        let path = if !paths.is_empty() {
-                            PathBuf::from(&paths[0])
-                        } else {
-                            PathBuf::from("")
-                        };
-                        (
-                            path.clone(),
-                            Some(path),
-                            Some(parts[0].to_string()),
-                            Some(parts[1].to_string()),
-                        )
-                    } else {
-                        // Invalid range format, treat as single commit
-                        let path = if !paths.is_empty() {
-                            PathBuf::from(&paths[0])
-                        } else {
-                            PathBuf::from("")
-                        };
-                        (path, None, Some(arg.clone()), Some("HEAD".to_string()))
-                    }
-                } else {
-                    // oxen diff <revision1> [--] [<path>…​] - compare revision1 with HEAD
-                    let path = if !paths.is_empty() {
-                        PathBuf::from(&paths[0])
-                    } else {
-                        PathBuf::from("")
-                    };
-                    (path, None, Some("HEAD".to_string()), Some(arg.clone()))
-                }
-            }
-            2 => {
-                // Check if both arguments are local files
-                let arg1_path = PathBuf::from(&commits_or_files[0]);
-                let arg2_path = PathBuf::from(&commits_or_files[1]);
-
-                if arg1_path.exists() && arg2_path.exists() {
-                    // oxen diff file1 file2 - compare two local files
-                    (arg1_path, Some(arg2_path), None, None)
-                } else {
-                    // oxen diff revision1 revision2 [--] [<path>…​] - compare two revisions
-                    let path = if !paths.is_empty() {
-                        PathBuf::from(&paths[0])
-                    } else {
-                        PathBuf::from("")
-                    };
-                    (
-                        path.clone(),
-                        Some(path),
-                        Some(commits_or_files[0].clone()),
-                        Some(commits_or_files[1].clone()),
-                    )
-                }
-            }
-            _ => {
-                // Too many arguments, use first two as revisions
-                let path = if !paths.is_empty() {
-                    PathBuf::from(&paths[0])
-                } else {
-                    PathBuf::from("")
-                };
-                (
-                    path.clone(),
-                    Some(path),
-                    Some(commits_or_files[0].clone()),
-                    Some(commits_or_files[1].clone()),
-                )
-            }
+        let path = paths.first().map(PathBuf::from).unwrap_or_default();
+        let (path_1, path_2, revision_1, revision_2) = match commits_or_files.as_slice() {
+            // oxen diff [-- <path>]: what is staged, or HEAD, with the working tree
+            [] => (path, None, None, None),
+            [arg] => match arg.split_once(DIFFSEP) {
+                // oxen diff <revision1>..<revision2> [-- <path>]
+                Some((revision_1, revision_2)) => (
+                    path,
+                    None,
+                    Some(revision_1.to_string()),
+                    Some(revision_2.to_string()),
+                ),
+                // oxen diff <revision> [-- <path>]: the revision with the working tree
+                None => (path, None, Some(arg.clone()), None),
+            },
+            // oxen diff <file1> <file2>: two files on disk
+            [file_1, file_2] if Path::new(file_1).exists() && Path::new(file_2).exists() => (
+                PathBuf::from(file_1),
+                Some(PathBuf::from(file_2)),
+                None,
+                None,
+            ),
+            // oxen diff <revision1> <revision2> [-- <path>], leaving out any further arguments
+            [revision_1, revision_2, ..] => (
+                path,
+                None,
+                Some(revision_1.clone()),
+                Some(revision_2.clone()),
+            ),
         };
 
         let keys: Vec<String> = args
@@ -203,14 +148,13 @@ impl DiffCmd {
 
         DiffOpts {
             repo_dir: None,
-            path_1: file1,
-            path_2: file2,
+            path_1,
+            path_2,
             keys,
             targets,
-            revision_1: revision1,
-            revision_2: revision2,
+            revision_1,
+            revision_2,
             output,
-            ..Default::default()
         }
     }
 
@@ -347,5 +291,35 @@ impl DiffCmd {
         // Save to disk if we have an output
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_args_revisions() {
+        let cases: [(&[&str], _, _, _); 5] = [
+            (&["diff"], None, None, ""),
+            (&["diff", "main"], Some("main"), None, ""),
+            (
+                &["diff", "main", "--", "a.txt"],
+                Some("main"),
+                None,
+                "a.txt",
+            ),
+            (&["diff", "main..HEAD"], Some("main"), Some("HEAD"), ""),
+            (&["diff", "main", "HEAD"], Some("main"), Some("HEAD"), ""),
+        ];
+        for (args, revision_1, revision_2, path) in cases {
+            let opts = DiffCmd::parse_args(&DiffCmd.args().get_matches_from(args));
+            assert_eq!(
+                (opts.revision_1.as_deref(), opts.revision_2.as_deref()),
+                (revision_1, revision_2),
+                "{args:?}"
+            );
+            assert_eq!(opts.path_1, Path::new(path), "{args:?}");
+        }
     }
 }

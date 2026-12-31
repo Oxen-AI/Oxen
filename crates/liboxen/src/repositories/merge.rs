@@ -98,7 +98,7 @@ mod tests {
     use crate::core::v_latest::merge_marker;
     use crate::error::OxenError;
     use crate::model::{Commit, LocalRepository, User};
-    use crate::opts::DFOpts;
+    use crate::opts::{DFOpts, DiffOpts};
     use crate::repositories;
     use crate::repositories::merge::{lowest_common_ancestor_from_commits, merge_into_base};
     use crate::repositories::{branches, tree};
@@ -472,6 +472,8 @@ mod tests {
         // Checkout merge branch (B) to make another change
         repositories::checkout(repo, merge_branch_name).await?;
 
+        let first_on_branch = repositories::commits::head_commit(repo)?;
+
         // Add another branch
         let e_path = repo.path.join("e.txt");
         util::fs::write_to_path(&e_path, "e")?;
@@ -492,6 +494,17 @@ mod tests {
 
         let local_a_path = util::fs::path_relative_to_dir(&a_path, &repo.path)?;
         assert_eq!(conflicts[0].base_entry.1, local_a_path);
+
+        // The merge in progress does not stand in for a revision a diff is given
+        let diff = repositories::diffs::diff(DiffOpts {
+            repo_dir: Some(repo.path.clone()),
+            path_1: PathBuf::from("e.txt"),
+            revision_1: Some(a_branch.name.clone()),
+            revision_2: Some(first_on_branch.id.clone()),
+            ..Default::default()
+        })
+        .await?;
+        assert!(diff.is_empty(), "neither revision has e.txt, got {diff:?}");
 
         Ok(())
     }
