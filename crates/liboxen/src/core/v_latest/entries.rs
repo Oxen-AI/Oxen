@@ -327,7 +327,7 @@ fn nested_entries(
     depth: usize,
 ) -> Result<Option<Vec<MetadataEntry>>, OxenError> {
     // Loading by path would read every directory hash in the commit to find this one.
-    let Some(dir) = CommitMerkleTree::read_depth(repo, dir_node.hash(), 1)? else {
+    let Some(dir) = CommitMerkleTree::read_depth(repo, dir_node.hash(), 0)? else {
         return Ok(None);
     };
 
