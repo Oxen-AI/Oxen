@@ -63,9 +63,9 @@ pub use crate::core::v_latest::status::status_from_dir;
 #[cfg(test)]
 mod tests {
     use crate::error::OxenError;
-    use crate::model::StagedEntryStatus;
     use crate::model::diff::{ChangeType, DiffResult};
     use crate::model::staged_data::StagedDataOpts;
+    use crate::model::{Commit, StagedEntryStatus};
     use crate::opts::DiffOpts;
     use crate::opts::RestoreOpts;
     use crate::opts::RmOpts;
@@ -74,7 +74,7 @@ mod tests {
 
     use crate::util;
 
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     use std::path::Path;
     use std::path::PathBuf;
 
@@ -630,11 +630,6 @@ mod tests {
                 HashSet::from([PathBuf::from("README2.md")]),
                 "a moved file edited after staging is modified"
             );
-            assert_eq!(
-                status.unstaged_files(),
-                [PathBuf::from("README2.md")],
-                "a moved file edited after staging is listed once"
-            );
 
             // Restore one file and break the pair
             repositories::restore(&repo, RestoreOpts::from_staged_path(og_basename)).await?;
@@ -1018,7 +1013,7 @@ mod tests {
             let new_path = util::fs::path_relative_to_dir(&new_file, repo_path)?;
             assert_eq!(
                 status.modified_files,
-                HashSet::from([relative_path, new_path.clone()]),
+                HashSet::from([relative_path.clone(), new_path.clone()]),
                 "a staged edit or addition edited again is modified"
             );
 
@@ -1058,10 +1053,124 @@ mod tests {
             repositories::add(&repo, &new_file).await?;
             repositories::rm(&repo, &RmOpts::from_staged_path(&new_file)).await?;
             repositories::add(&repo, &new_file).await?;
-            let commit = repositories::commit(&repo, "staged after a diff")?;
+            let first_commit = repositories::commits::head_commit(&repo)?;
+            let second_commit = repositories::commit(&repo, "staged after a diff")?;
             assert!(
-                repositories::entries::get_file(&repo, &commit, &new_path)?.is_some(),
+                repositories::entries::get_file(&repo, &second_commit, &new_path)?.is_some(),
                 "the commit records the staged addition"
+            );
+
+            // A diff of a directory covers each tracked file that differs from its baseline,
+            // wherever HEAD and the staged area stand
+            let changed_files = async |revision: Option<&Commit>| {
+                let opts = DiffOpts {
+                    repo_dir: Some(repo.path.clone()),
+                    path_1: PathBuf::new(),
+                    revision_1: revision.map(|revision| revision.id.clone()),
+                    ..Default::default()
+                };
+                let diff = repositories::diffs::diff(opts)
+                    .await
+                    .expect("diff of the working tree succeeds");
+                diff.iter()
+                    .map(|result| {
+                        let DiffResult::Text(text) = result else {
+                            panic!("expected text diffs: {diff:?}");
+                        };
+                        let file = text.filename1.clone().or(text.filename2.clone());
+                        let lines = text
+                            .lines
+                            .iter()
+                            .filter(|line| line.modification != ChangeType::Unchanged)
+                            .map(|line| (line.modification, line.text.clone()))
+                            .collect::<Vec<_>>();
+                        let file = file.expect("a text diff carries a file name");
+                        (PathBuf::from(file), lines)
+                    })
+                    .collect::<HashMap<_, _>>()
+            };
+            let new_file_removed = (
+                new_path.clone(),
+                vec![(ChangeType::Removed, "New, edited after staging".to_string())],
+            );
+            test::modify_txt_file(&hello_file, "Hello 2")?;
+            // The older version has the working copy's size, and now its mtime
+            let older = repositories::entries::get_file(&repo, &first_commit, &relative_path)?
+                .expect("the first commit has the file");
+            let (seconds, nanos) = (
+                older.last_modified_seconds(),
+                older.last_modified_nanoseconds(),
+            );
+            let older_mtime = util::fs::last_modified_time(seconds, nanos);
+            filetime::set_file_mtime(&hello_file, older_mtime)?;
+            util::fs::remove_dir_all(&sub_dir)?;
+            test::add_txt_file_to_dir(repo_path, "Untracked")?;
+            // An ignored file that is tracked is still compared
+            util::fs::write_to_path(
+                repo_path.join(crate::constants::OXEN_IGNORE_FILE),
+                relative_path.to_str().expect("a UTF-8 path"),
+            )?;
+            assert_eq!(
+                changed_files(Some(&first_commit)).await,
+                HashMap::from([(
+                    relative_path.clone(),
+                    vec![
+                        (ChangeType::Removed, "Hello 1".to_string()),
+                        (ChangeType::Added, "Hello 2".to_string()),
+                    ]
+                )]),
+                "a file matching HEAD still differs from an older revision, and neither a file \
+                 the revision lacks that is gone nor an untracked file is listed"
+            );
+            for revision in [Some(&second_commit), None] {
+                assert_eq!(
+                    changed_files(revision).await,
+                    HashMap::from([new_file_removed.clone()]),
+                    "a file whose directory was deleted shows as removed"
+                );
+            }
+
+            test::modify_txt_file(&hello_file, "Hello 1")?;
+            repositories::rm(&repo, &RmOpts::from_staged_path(&relative_path)).await?;
+            assert!(
+                changed_files(Some(&first_commit))
+                    .await
+                    .contains_key(&relative_path),
+                "a file whose removal is staged is untracked, though what is on disk matches the \
+                 revision"
+            );
+            #[cfg(unix)]
+            {
+                // The link's target has the same file, unchanged
+                let elsewhere = repo_path.join("elsewhere");
+                util::fs::create_dir_all(&elsewhere)?;
+                let name = new_path.file_name().expect("the new file has a name");
+                util::fs::write_to_path(elsewhere.join(name), "New, edited after staging")?;
+                std::os::unix::fs::symlink(&elsewhere, &sub_dir)?;
+                assert_eq!(
+                    changed_files(None).await,
+                    HashMap::from([new_file_removed.clone()]),
+                    "a file whose directory is now a symlink shows as removed"
+                );
+                util::fs::remove_file(&sub_dir)?;
+            }
+            util::fs::write_to_path(&sub_dir, "A file where the directory was")?;
+            assert_eq!(
+                changed_files(None).await,
+                HashMap::from([new_file_removed.clone()]),
+                "a file whose directory is now a file shows as removed, and one whose removal is \
+                 staged is left out"
+            );
+            assert_eq!(
+                changed_files(Some(&second_commit)).await,
+                HashMap::from([
+                    (
+                        relative_path,
+                        vec![(ChangeType::Removed, "Hello 2".to_string())]
+                    ),
+                    new_file_removed,
+                ]),
+                "a file whose removal is staged differs from a revision that has it"
             );
 
             Ok(())

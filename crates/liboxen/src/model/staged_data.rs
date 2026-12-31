@@ -262,24 +262,6 @@ impl StagedData {
         outputs.push("\n".normal());
     }
 
-    pub fn unstaged_files(&self) -> Vec<PathBuf> {
-        let mut files: Vec<PathBuf> = Vec::new();
-        // files.extend(self.untracked_files.clone());
-        files.extend(self.modified_files.clone());
-        // A move's destination edited after staging is in `modified_files` too
-        files.extend(
-            self.moved_files
-                .iter()
-                .map(|(path, _removed_path, _hash)| path)
-                .filter(|path| !self.modified_files.contains(*path))
-                .cloned(),
-        );
-        // files.extend(self.removed_files.clone());
-
-        // This is a placeholder for the unstaged files logic
-        files
-    }
-
     fn staged_dirs(&self, outputs: &mut Vec<ColoredString>, opts: &StagedDataOpts) {
         let mut dirs: Vec<Vec<ColoredString>> = vec![];
         for (path, staged_dirs) in self.staged_dirs.paths.iter() {

@@ -9,9 +9,6 @@
 //! ```
 
 use crate::constants::{CACHE_DIR, COMPARES_DIR};
-use crate::core::merge::entry_merge_conflict_reader::EntryMergeConflictReader;
-use crate::core::staged::get_staged_db_manager;
-use crate::model::merkle_tree::node::StagedMerkleTreeNode;
 use crate::tasks;
 
 use crate::core::df::tabular;
@@ -19,11 +16,8 @@ use crate::error::OxenError;
 use crate::model::diff::diff_entry_status::DiffEntryStatus;
 use crate::model::diff::tabular_diff::{TabularDiff, TabularDiffParameters};
 
-use crate::model::parsed_resource::ParsedResourceView;
-use crate::model::staged_data::StagedDataOpts;
-use crate::model::{Commit, DataFrameDiff, DiffEntry, LocalRepository, Schema};
-use crate::view::Pagination;
-use crate::{constants, repositories, util};
+use crate::model::{DataFrameDiff, DiffEntry, LocalRepository, Schema};
+use crate::{constants, util};
 
 use polars::prelude::DataFrame;
 use polars::prelude::IntoLazy;
@@ -32,23 +26,36 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use crate::model::diff::AddRemoveModifyCounts;
-use crate::model::diff::DiffResult;
-use crate::model::diff::diff_entries_counts::DiffEntriesCounts;
 use crate::model::diff::schema_diff::SchemaDiff;
+use crate::model::diff::{AddRemoveModifyCounts, DiffResult, UndiffableFiles, UndiffableReason};
 
 use crate::opts::{DFOpts, DiffOpts};
 
+mod changed_files;
 mod file_diff;
 mod join_diff;
 mod utf8_diff;
 
+use changed_files::{changed_between_revisions, changed_in_working_tree};
 pub(crate) use file_diff::diff_files;
 pub use file_diff::{DiffSide, diff_tables};
 
 const TARGETS_HASH_COL: &str = "_targets_hash";
 const KEYS_HASH_COL: &str = "_keys_hash";
 
+/// Compares files in one of four ways, by which options are set:
+///
+/// - `revision_1` and `revision_2`: `path_1` in the first with `path_2`, or without it `path_1`, in
+///   the second.
+/// - `revision_1` alone: that revision with the working tree, at `path_1`.
+/// - Neither revision, and no `path_2`: what is staged, or HEAD where nothing is, with the working
+///   tree, at `path_1`.
+/// - Neither revision, and `path_2`: two files on disk, which need no repository.
+///
+/// Returns one result per file that differs, in order of their paths, however many there are, and
+/// for two files given by their own paths, a result even when they are the same. A file under a
+/// directory that cannot be compared comes back as [`DiffResult::Undiffable`], and one given by its
+/// own path fails with the error.
 pub async fn diff(opts: DiffOpts) -> Result<Vec<DiffResult>, OxenError> {
     log::debug!(
         "Starting diff function with keys: {:?} and targets: {:?}",
@@ -66,7 +73,8 @@ pub async fn diff(opts: DiffOpts) -> Result<Vec<DiffResult>, OxenError> {
     let repo = match &opts.repo_dir {
         Some(dir) => {
             log::debug!("dir: {dir:?}");
-            LocalRepository::from_dir(dir)
+            // Absolute, since a database opened by two spellings of its path is opened twice
+            LocalRepository::from_dir(&std::path::absolute(dir)?)
         }
         None => {
             log::debug!("current dir");
@@ -98,278 +106,59 @@ pub async fn diff(opts: DiffOpts) -> Result<Vec<DiffResult>, OxenError> {
         opts.path_1
     );
 
-    match (&opts.path_2, &opts.revision_1, &opts.revision_2) {
-        (Some(path_2), Some(rev_1), Some(rev_2)) => {
-            diff_revs(&repo, rev_1, &opts.path_1, rev_2, path_2, &opts, parameters).await
+    // A path relative to the repository, given one that is absolute or that `base` may start
+    let path_in_repo = |path: &Path, base: &Path| {
+        let base = if path.is_absolute() {
+            repo.path.as_path()
+        } else {
+            base
+        };
+        util::fs::path_relative_to_dir(path, base)
+    };
+    let path_1 = &opts.path_1;
+    let files = match (&opts.path_2, &opts.revision_1, &opts.revision_2) {
+        (path_2, Some(rev_1), Some(rev_2)) => {
+            let path_2 = path_2.as_ref().unwrap_or(path_1);
+            // A path in a revision that is relative is relative to the repository
+            let path_1 = path_in_repo(path_1, Path::new(""))?;
+            let path_2 = path_in_repo(path_2, Path::new(""))?;
+            changed_between_revisions(&repo, rev_1, &path_1, rev_2, &path_2).await?
         }
 
-        // Compare same path with two revisions
-        (None, Some(rev_1), Some(rev_2)) => {
-            diff_revs(
-                &repo,
-                rev_1,
-                &opts.path_1,
-                rev_2,
-                &opts.path_1,
-                &opts,
-                parameters,
-            )
-            .await
-        }
-
-        // Compare rev_1 with current changes.
-        // (Some(path_2), Some(rev_1), None) => {
-
-        //     // diff_uncommitted(&repo, rev_1, &opts.path_1.clone(), path_2, &opts)
-        // }
-
-        // Compare rev_1, or without it what is staged and else HEAD, with current changes
         (None, rev_1, None) => {
-            diff_uncommitted(&repo, rev_1.as_deref(), &opts.path_1, parameters).await
+            // A path to a working copy can also start with a relative `repo_dir`, as one that opens
+            // the file does
+            let repo_dir = opts.repo_dir.as_deref().unwrap_or(&repo.path);
+            let path = path_in_repo(path_1, repo_dir)?;
+            changed_in_working_tree(&repo, rev_1.as_deref(), &path).await?
         }
 
         (Some(path_2), None, None) => {
-            // Direct file comparison mode
-
-            diff_files_on_disk(opts.path_1, path_2.clone(), parameters).await
+            return diff_files_on_disk(opts.path_1, path_2.clone(), parameters).await;
         }
 
-        _ => Err(OxenError::basic_str(
-            "Single file comparison mode not supported",
-        )),
-    }
-}
-
-/// Diff each file under `path_1` whose working copy has changes against `rev_1`'s version of it.
-/// Without `rev_1`, a file is diffed against the version staged for it, or HEAD's where none is,
-/// as `git diff` compares the working tree with the index.
-async fn diff_uncommitted(
-    repo: &LocalRepository,
-    rev_1: Option<&str>,
-    path_1: &Path,
-    parameters: TabularDiffParameters,
-) -> Result<Vec<DiffResult>, OxenError> {
-    let status_opts = StagedDataOpts::from_paths(&[path_1.to_path_buf()]);
-    let status = repositories::status::status_from_opts(repo, &status_opts).await?;
-    let unstaged_files = status.unstaged_files();
-    log::debug!("unstaged_files: {unstaged_files:?}");
-    let baselines = {
-        let repo = repo.clone();
-        let rev_1 = rev_1.map(str::to_string);
-        // A non-empty staged set means the staged db exists, so reading it creates nothing
-        let compare_staged = rev_1.is_none() && !status.staged_files.is_empty();
-        tasks::spawn_blocking(move || -> Result<Vec<_>, OxenError> {
-            let commit_1 = match &rev_1 {
-                Some(rev_1) => Some(
-                    repositories::revisions::get(&repo, rev_1)?
-                        .ok_or_else(|| OxenError::RevisionNotFound(rev_1.as_str().into()))?,
-                ),
-                None => repositories::commits::head_commit_maybe(&repo)?,
-            };
-            log::debug!("commit_1: {commit_1:?}");
-            let staged_db_manager = compare_staged
-                .then(|| get_staged_db_manager(&repo))
-                .transpose()?;
-            unstaged_files
-                .into_iter()
-                .map(|file| {
-                    let staged_node = match &staged_db_manager {
-                        Some(manager) => manager
-                            .read_staged_entry(&file)?
-                            .and_then(StagedMerkleTreeNode::into_staged_file),
-                        None => None,
-                    };
-                    let node_1 = match (staged_node, &commit_1) {
-                        (Some(node), _) => Some(node),
-                        (None, Some(commit_1)) => {
-                            repositories::entries::get_file(&repo, commit_1, &file)?
-                        }
-                        (None, None) => None,
-                    };
-                    Ok((file, node_1))
-                })
-                .collect()
-        })
-        .await??
-    };
-
-    let mut diff_result = Vec::new();
-    for (file, node_1) in baselines {
-        log::debug!("file: {file:?}, node_1: {node_1:?}");
-        let baseline = node_1.map(|node| DiffSide::version(repo, file.clone(), node));
-        let location = repo.path.join(&file);
-        let working_copy = DiffSide::working_copy(file, location);
-        diff_result
-            .extend(diff_files(baseline.as_ref(), Some(&working_copy), parameters.clone()).await?);
-    }
-
-    Ok(diff_result)
-}
-
-/// Diffs a path between two revisions. A path that is a file in either commit gets that file's
-/// diff or the error it fails with. A directory gets a diff for each changed file under it, leaving
-/// out any file whose diff fails.
-async fn diff_revs(
-    repo: &LocalRepository,
-    rev_1: &str,
-    path_1: &Path,
-    rev_2: &str,
-    path_2: &Path,
-    opts: &DiffOpts,
-    parameters: TabularDiffParameters,
-) -> Result<Vec<DiffResult>, OxenError> {
-    log::debug!(
-        "Comparing revisions: {}:{} with {}:{}",
-        rev_1,
-        path_1.display(),
-        rev_2,
-        path_2.display()
-    );
-    let commit_1 = repositories::revisions::get(repo, rev_1)?
-        .ok_or_else(|| OxenError::RevisionNotFound(rev_1.into()))?;
-    let commit_2 = repositories::revisions::get(repo, rev_2)?
-        .ok_or_else(|| OxenError::RevisionNotFound(rev_2.into()))?;
-
-    if repositories::entries::get_file(repo, &commit_1, path_1)?.is_some()
-        || repositories::entries::get_file(repo, &commit_2, path_2)?.is_some()
-    {
-        let result = diff_commits(repo, &commit_1, path_1, &commit_2, path_2, parameters).await?;
-        return Ok(result.into_iter().collect());
-    }
-
-    let dir_diff = diff_path(repo, &commit_1, &commit_2, path_1, path_2, opts).await?;
-    log::debug!(
-        "Directory structural diff found {} entries",
-        dir_diff.entries.len()
-    );
-
-    let mut content_diffs = vec![];
-
-    for entry in dir_diff.entries {
-        log::debug!("entry: {entry:#?}");
-        if entry.is_dir {
-            continue;
-        }
-
-        let (entry_path_1, entry_path_2) = match (entry.base_resource, entry.head_resource) {
-            (Some(base_res), Some(head_res)) => (base_res.path, head_res.path),
-            (Some(res), None) | (None, Some(res)) => (res.path.clone(), res.path),
-            (None, None) => continue,
-        };
-        match diff_commits(
-            repo,
-            &commit_1,
-            &entry_path_1,
-            &commit_2,
-            &entry_path_2,
-            parameters.clone(),
-        )
-        .await
-        {
-            Ok(result) => content_diffs.extend(result),
-            Err(err) => tracing::warn!(
-                oxen.file_path = %entry_path_1.display(),
-                exception.message = ?err,
-                "Could not compute a file's diff between revisions"
-            ),
-        }
-    }
-    log::debug!(
-        "Directory diff completed with {} content diffs",
-        content_diffs.len()
-    );
-    Ok(content_diffs)
-}
-
-/// Diffs the file at `path_1` in `commit_1` with the one at `path_2` in `commit_2`, or during a
-/// merge with conflicts, in the commit being merged.
-async fn diff_commits(
-    repo: &LocalRepository,
-    commit_1: &Commit,
-    path_1: &Path,
-    commit_2: &Commit,
-    path_2: &Path,
-    parameters: TabularDiffParameters,
-) -> Result<Option<DiffResult>, OxenError> {
-    let (node_1, node_2) = {
-        let repo = repo.clone();
-        let (commit_1, path_1) = (commit_1.clone(), path_1.to_path_buf());
-        let (commit_2, path_2) = (commit_2.clone(), path_2.to_path_buf());
-        tasks::spawn_blocking(move || -> Result<_, OxenError> {
-            let merger = EntryMergeConflictReader::new(&repo)?;
-            let commit_2 = if merger.has_conflicts()? {
-                merger.get_conflict_commit()?.unwrap_or(commit_2)
-            } else {
-                commit_2
-            };
-            Ok((
-                repositories::entries::get_file(&repo, &commit_1, &path_1)?,
-                repositories::entries::get_file(&repo, &commit_2, &path_2)?,
-            ))
-        })
-        .await??
-    };
-    let left = node_1.map(|node| DiffSide::version(repo, path_1.to_path_buf(), node));
-    let right = node_2.map(|node| DiffSide::version(repo, path_2.to_path_buf(), node));
-    diff_files(left.as_ref(), right.as_ref(), parameters).await
-}
-
-/// Diffs a directory between two commits, returning a summary of changes.
-async fn diff_path(
-    repo: &LocalRepository,
-    base_commit: &Commit,
-    head_commit: &Commit,
-    base_path: impl AsRef<Path>,
-    head_path: impl AsRef<Path>,
-    opts: &DiffOpts,
-) -> Result<DiffEntriesCounts, OxenError> {
-    match (base_path.as_ref().is_file(), head_path.as_ref().is_file()) {
-        (true, true) => {
-            let diff_entry = DiffEntry {
-                filename: head_path.as_ref().to_string_lossy().to_string(),
-                head_resource: Some(ParsedResourceView {
-                    commit: Some(head_commit.clone()),
-                    path: head_path.as_ref().to_path_buf(),
-                    ..ParsedResourceView::default()
-                }),
-                base_resource: Some(ParsedResourceView {
-                    commit: Some(base_commit.clone()),
-                    path: base_path.as_ref().to_path_buf(),
-                    ..ParsedResourceView::default() //TODO: Fill in other fields as well
-                }),
-                ..DiffEntry::default()
-            };
-
-            let diff_entries = DiffEntriesCounts {
-                entries: vec![diff_entry],
-                counts: AddRemoveModifyCounts {
-                    added: 0,
-                    removed: 0,
-                    modified: 1, // Since we are comparing two files
-                },
-                pagination: Pagination::default(), // Assuming no pagination needed for file diff
-            };
-            Ok(diff_entries)
-        }
-        (false, false) => {
-            list_diff_entries(
-                repo,
-                base_commit,
-                head_commit,
-                base_path.as_ref().to_path_buf(),
-                head_path.as_ref().to_path_buf(),
-                opts.page,
-                opts.page_size,
-            )
-            .await
-        }
         _ => {
-            println!("Unable to compare directory and file");
-            Err(OxenError::basic_str(
-                "Cannot compare a directory with a file",
-            ))
+            return Err(OxenError::basic_str(
+                "Single file comparison mode not supported",
+            ));
+        }
+    };
+
+    let mut results = Vec::new();
+    for file in files {
+        let (left, right) = (file.left.as_ref(), file.right.as_ref());
+        match diff_files(left, right, parameters.clone()).await {
+            Ok(result) => results.extend(result),
+            Err(err) if file.is_requested => return Err(err),
+            // The rest of the directory's files can still be compared
+            Err(err) => results.push(DiffResult::Undiffable(UndiffableFiles {
+                filename1: left.map(DiffSide::name),
+                filename2: right.map(DiffSide::name),
+                reason: UndiffableReason::Failed(err.to_string()),
+            })),
         }
     }
+    Ok(results)
 }
 
 /// Diffs two files on disk, which need no repository.
@@ -814,9 +603,7 @@ mod tests {
     use crate::test;
     use crate::util;
 
-    use super::diff_commits;
     use crate::model::Commit;
-    use crate::model::diff::tabular_diff::TabularDiffParameters;
     use crate::model::diff::{AddRemoveModifyCounts, ChangeType, DiffResult, UndiffableReason};
 
     // Each case diffs a pair of commits along one history: modify the CSV, add two files, remove
@@ -1074,8 +861,6 @@ train/cat_2.jpg,cat,30.5,44.0,333,396
                 revision_1: None,
                 revision_2: None,
                 output: None,
-                page: 0,
-                page_size: 10,
             };
 
             println!("!!!!!!!!!");
@@ -1113,300 +898,116 @@ train/cat_2.jpg,cat,30.5,44.0,333,396
         .await
     }
 
+    // Each case diffs two CSVs by its keys and targets. The two are at different paths, in one
+    // commit, so this also covers diffing one path against another.
     #[tokio::test]
-    async fn test_compare_one_added_one_removed_no_keys_no_targets() -> Result<(), OxenError> {
+    async fn test_compare_csvs_by_keys_and_targets() -> Result<(), OxenError> {
         test::run_empty_local_repo_test_async(|repo| async move {
-            let csv1 = "a,b,c\n1,2,3\n4,5,6\n";
-            let csv2 = "a,b,c\n1,2,3\n4,5,2\n";
-
-            let path_1 = PathBuf::from("file1.csv");
-            let path_2 = PathBuf::from("file2.csv");
-
-            // Write to file
-            tokio::fs::write(repo.path.join(&path_1), csv1).await?;
-            tokio::fs::write(repo.path.join(&path_2), csv2).await?;
-
-            repositories::add(&repo, repo.path.clone()).await?;
-
-            let commit = repositories::commit(&repo, "two files")?;
-
-            let compare_result = diff_commits(
-                &repo,
-                &commit,
-                &path_1,
-                &commit,
-                &path_2,
-                TabularDiffParameters::default(),
-            )
-            .await?;
-
-            match compare_result {
-                Some(DiffResult::Tabular(result)) => {
-                    let df = result.contents;
-                    assert_eq!(df.height(), 2);
-                    assert_eq!(df.width(), 4); // 3 (inferred) key columns + diff status
-                    let counts = AddRemoveModifyCounts::from_diff_df(&df)?;
-                    assert_eq!(counts.added, 1);
-                    assert_eq!(counts.removed, 1);
-                }
-                _ => panic!("expected tabular result"),
+            type Case<'a> = (
+                &'a str,
+                // The two files
+                &'a str,
+                &'a str,
+                // Keys and targets
+                &'a [&'a str],
+                &'a [&'a str],
+                // Added, removed, and modified rows, then the diff's width, where it is worth
+                // checking
+                (usize, usize, usize),
+                Option<usize>,
+            );
+            let cases: [Case; 6] = [
+                (
+                    "without keys, a changed row is one removed and one added",
+                    "a,b,c\n1,2,3\n4,5,6\n",
+                    "a,b,c\n1,2,3\n4,5,2\n",
+                    &[],
+                    &[],
+                    (1, 1, 0),
+                    // 3 (inferred) key columns and the diff status
+                    Some(4),
+                ),
+                (
+                    "keys and a target",
+                    "a,b,c\n1,2,1\n3,4,1\n5,6,1\n7,8,1",
+                    "a,b,c\n1,2,1\n3,4,1234\n9,10,1",
+                    &["a", "b"],
+                    &["c"],
+                    (1, 2, 1),
+                    // 2 key columns, both versions of the target, and the diff status
+                    Some(5),
+                ),
+                (
+                    "a target no row changed still gets a column for each version",
+                    "a,b,c\n1,2,1\n3,4,1\n5,6,1\n7,8,1",
+                    "a,b,c\n1,2,1\n3,4,1\n9,10,1",
+                    &["a", "b"],
+                    &["c"],
+                    (1, 2, 0),
+                    Some(5),
+                ),
+                (
+                    "identical files, with two targets",
+                    "a,b,c,d\n1,2,3,4\n4,5,6,7\n",
+                    "a,b,c,d\n1,2,3,4\n4,5,6,7\n",
+                    &["a", "b"],
+                    &["c", "d"],
+                    (0, 0, 0),
+                    Some(7),
+                ),
+                (
+                    "without keys, a new column modifies each row both files have",
+                    "a,b,c,d\n1,2,3,4\n4,5,6,7\n8,7,6,5",
+                    "a,b,c,d,e\n1,2,3,4,5\n4,5,6,7,8\n9,8,7,6,5",
+                    &[],
+                    &[],
+                    (1, 1, 2),
+                    None,
+                ),
+                (
+                    "without targets, every shared column that is no key is one",
+                    "a,b,c,d\n1,2,3,4\n4,5,6,7\n0,0,0,0\n",
+                    "a,b,c,d\n1,2,3,4\n4,5,6,8\n1,1,1,1\n",
+                    &["a", "b", "c"],
+                    &[],
+                    (1, 1, 1),
+                    None,
+                ),
+            ];
+            let path = |case: usize, side: &str| PathBuf::from(format!("{case}_{side}.csv"));
+            for (case, (_, left, right, ..)) in cases.iter().enumerate() {
+                util::fs::write_to_path(repo.path.join(path(case, "left")), left)?;
+                util::fs::write_to_path(repo.path.join(path(case, "right")), right)?;
             }
+            repositories::add(&repo, &repo.path).await?;
+            let commit = repositories::commit(&repo, "two files per case")?;
 
-            Ok(())
-        })
-        .await
-    }
-    #[tokio::test]
-    async fn test_compare_all_types_with_keys_and_targets() -> Result<(), OxenError> {
-        test::run_empty_local_repo_test_async(|repo| async move {
-            // Keying on "a" and "b" with target "c"
-            // Removed: -> 5,6 and 7,8
-            // Added: 9,10
-            // Modified: 3,4 (1 -> 1234)
-            // Unchanged: 1,2 (not included)
-
-            let csv1 = "a,b,c\n1,2,1\n3,4,1\n5,6,1\n7,8,1";
-            let csv2 = "a,b,c\n1,2,1\n3,4,1234\n9,10,1";
-
-            let path_1 = PathBuf::from("file1.csv");
-            let path_2 = PathBuf::from("file2.csv");
-
-            // Write to file
-            tokio::fs::write(repo.path.join(&path_1), csv1).await?;
-            tokio::fs::write(repo.path.join(&path_2), csv2).await?;
-
-            repositories::add(&repo, repo.path.clone()).await?;
-
-            let commit = repositories::commit(&repo, "two files")?;
-
-            let compare_result = diff_commits(
-                &repo,
-                &commit,
-                &path_1,
-                &commit,
-                &path_2,
-                TabularDiffParameters {
-                    keys: vec!["a".to_string(), "b".to_string()],
-                    targets: vec!["c".to_string()],
-                    display: vec![],
-                },
-            )
-            .await?;
-
-            match compare_result {
-                Some(DiffResult::Tabular(result)) => {
-                    let df = result.contents;
-                    assert_eq!(df.height(), 4);
-                    assert_eq!(df.width(), 5); // 2 key columns, 1 target column * 2 views each, and diff status
-                    let counts = AddRemoveModifyCounts::from_diff_df(&df)?;
-                    assert_eq!(counts.added, 1);
-                    assert_eq!(counts.removed, 2);
-                    assert_eq!(counts.modified, 1);
+            let owned = |columns: &[&str]| columns.iter().map(|it| it.to_string()).collect();
+            for (case, (name, _, _, keys, targets, counts, width)) in cases.iter().enumerate() {
+                let results = repositories::diffs::diff(DiffOpts {
+                    repo_dir: Some(repo.path.clone()),
+                    path_1: path(case, "left"),
+                    path_2: Some(path(case, "right")),
+                    keys: owned(keys),
+                    targets: owned(targets),
+                    revision_1: Some(commit.id.clone()),
+                    revision_2: Some(commit.id.clone()),
+                    ..Default::default()
+                })
+                .await?;
+                let [DiffResult::Tabular(diff)] = results.as_slice() else {
+                    panic!("{name}: expected one tabular diff, got {results:?}");
+                };
+                let rows = AddRemoveModifyCounts::from_diff_df(&diff.contents)?;
+                assert_eq!((rows.added, rows.removed, rows.modified), *counts, "{name}");
+                assert_eq!(
+                    diff.contents.height(),
+                    counts.0 + counts.1 + counts.2,
+                    "{name}: only the rows that differ are listed"
+                );
+                if let Some(width) = width {
+                    assert_eq!(diff.contents.width(), *width, "{name}");
                 }
-                _ => panic!("expected tabular result"),
-            }
-
-            Ok(())
-        })
-        .await
-    }
-
-    #[tokio::test]
-    async fn test_compare_all_types_with_keys_and_same_targets() -> Result<(), OxenError> {
-        test::run_empty_local_repo_test_async(|repo| async move {
-            // If all the targets are 1 - aka, using targets but none are unchanged, we want to make sure that
-            // the column namings of .left and .right are consistently handled
-
-            let csv1 = "a,b,c\n1,2,1\n3,4,1\n5,6,1\n7,8,1";
-            let csv2 = "a,b,c\n1,2,1\n3,4,1\n9,10,1";
-
-            let path_1 = PathBuf::from("file1.csv");
-            let path_2 = PathBuf::from("file2.csv");
-
-            // Write to file
-            tokio::fs::write(repo.path.join(&path_1), csv1).await?;
-            tokio::fs::write(repo.path.join(&path_2), csv2).await?;
-
-            repositories::add(&repo, repo.path.clone()).await?;
-
-            let commit = repositories::commit(&repo, "two files")?;
-
-            let compare_result = diff_commits(
-                &repo,
-                &commit,
-                &path_1,
-                &commit,
-                &path_2,
-                TabularDiffParameters {
-                    keys: vec!["a".to_string(), "b".to_string()],
-                    targets: vec!["c".to_string()],
-                    display: vec![],
-                },
-            )
-            .await?;
-
-            match compare_result {
-                Some(DiffResult::Tabular(result)) => {
-                    let df = result.contents;
-                    assert_eq!(df.height(), 3);
-                    assert_eq!(df.width(), 5); // 2 key columns, 1 target column * 2 views each, and diff status
-                    let counts = AddRemoveModifyCounts::from_diff_df(&df)?;
-                    assert_eq!(counts.added, 1);
-                    assert_eq!(counts.removed, 2);
-                    assert_eq!(counts.modified, 0);
-                }
-                _ => panic!("expected tabular result"),
-            }
-
-            Ok(())
-        })
-        .await
-    }
-
-    #[tokio::test]
-    async fn test_compare_same_files_with_targets() -> Result<(), OxenError> {
-        if std::env::consts::OS == "windows" {
-            return Ok(());
-        }
-        test::run_empty_local_repo_test_async(|repo| async move {
-            let csv1 = "a,b,c,d\n1,2,3,4\n4,5,6,7\n";
-            let csv2 = "a,b,c,d\n1,2,3,4\n4,5,6,7\n";
-
-            let path_1 = PathBuf::from("file1.csv");
-            let path_2 = PathBuf::from("file2.csv");
-
-            // Write to file
-            tokio::fs::write(repo.path.join(&path_1), csv1).await?;
-            tokio::fs::write(repo.path.join(&path_2), csv2).await?;
-
-            repositories::add(&repo, repo.path.clone()).await?;
-
-            let commit = repositories::commit(&repo, "two files")?;
-
-            let compare_result = diff_commits(
-                &repo,
-                &commit,
-                &path_1,
-                &commit,
-                &path_2,
-                TabularDiffParameters {
-                    keys: vec!["a".to_string(), "b".to_string()],
-                    targets: vec!["c".to_string(), "d".to_string()],
-                    display: vec![],
-                },
-            )
-            .await?;
-
-            // Should return empty df
-            match compare_result {
-                Some(DiffResult::Tabular(result)) => {
-                    let df = result.contents;
-                    assert_eq!(df.height(), 0);
-                    assert_eq!(df.width(), 7); // 2 key columns, 2 targets * 2(right+left) + diff status
-                    let counts = AddRemoveModifyCounts::from_diff_df(&df)?;
-                    assert_eq!(counts.added, 0);
-                    assert_eq!(counts.removed, 0);
-                    assert_eq!(counts.modified, 0);
-                }
-                _ => panic!("expected tabular result"),
-            }
-
-            Ok(())
-        })
-        .await
-    }
-
-    #[tokio::test]
-    async fn compare_no_keys_no_targets_added_column() -> Result<(), OxenError> {
-        test::run_empty_local_repo_test_async(|repo| async move {
-            let csv1 = "a,b,c,d\n1,2,3,4\n4,5,6,7\n8,7,6,5";
-            let csv2 = "a,b,c,d,e\n1,2,3,4,5\n4,5,6,7,8\n9,8,7,6,5";
-            // 2 modified (added row) 1 added 1 removed
-
-            let path_1 = PathBuf::from("file1.csv");
-            let path_2 = PathBuf::from("file2.csv");
-
-            // Write to file
-            tokio::fs::write(repo.path.join(&path_1), csv1).await?;
-            tokio::fs::write(repo.path.join(&path_2), csv2).await?;
-
-            repositories::add(&repo, repo.path.clone()).await?;
-
-            let commit = repositories::commit(&repo, "two files")?;
-
-            let compare_result = diff_commits(
-                &repo,
-                &commit,
-                &path_1,
-                &commit,
-                &path_2,
-                TabularDiffParameters::default(),
-            )
-            .await?;
-
-            // Should return only the rows that differ
-            match compare_result {
-                Some(DiffResult::Tabular(result)) => {
-                    let df = result.contents;
-                    assert_eq!(df.height(), 4);
-                    let counts = AddRemoveModifyCounts::from_diff_df(&df)?;
-                    assert_eq!(counts.added, 1);
-                    assert_eq!(counts.removed, 1);
-                    assert_eq!(counts.modified, 2);
-                }
-                _ => panic!("expected tabular result"),
-            }
-
-            Ok(())
-        })
-        .await
-    }
-
-    #[tokio::test]
-    async fn test_compare_keys_no_targets_implies_modified() -> Result<(), OxenError> {
-        test::run_empty_local_repo_test_async(|repo| async move {
-            // We'll key on a, b, and c.
-            // D will then be an implicit target bc it's a shared column
-            // (1 added, 1 removed, 1 modified)
-            let csv1 = "a,b,c,d\n1,2,3,4\n4,5,6,7\n0,0,0,0\n";
-            let csv2 = "a,b,c,d\n1,2,3,4\n4,5,6,8\n1,1,1,1\n";
-
-            let path_1 = PathBuf::from("file1.csv");
-            let path_2 = PathBuf::from("file2.csv");
-
-            // Write to file
-            tokio::fs::write(repo.path.join(&path_1), csv1).await?;
-            tokio::fs::write(repo.path.join(&path_2), csv2).await?;
-
-            repositories::add(&repo, repo.path.clone()).await?;
-
-            let commit = repositories::commit(&repo, "two files")?;
-
-            let compare_result = diff_commits(
-                &repo,
-                &commit,
-                &path_1,
-                &commit,
-                &path_2,
-                TabularDiffParameters {
-                    keys: vec!["a".to_string(), "b".to_string(), "c".to_string()],
-                    targets: vec![],
-                    display: vec![],
-                },
-            )
-            .await?;
-
-            // Should return only the rows that differ
-            match compare_result {
-                Some(DiffResult::Tabular(result)) => {
-                    let df = result.contents;
-                    assert_eq!(df.height(), 3);
-                    let counts = AddRemoveModifyCounts::from_diff_df(&df)?;
-                    assert_eq!(counts.added, 1);
-                    assert_eq!(counts.removed, 1);
-                    assert_eq!(counts.modified, 1);
-                }
-                _ => panic!("expected tabular result"),
             }
 
             Ok(())
@@ -1681,6 +1282,82 @@ train/cat_2.jpg,cat,30.5,44.0,333,396
             );
             let result = working_tree_diff(jsonl, &by_a).await;
             assert!(result.is_err(), "its rows have no keys, got {result:?}");
+            let results = working_tree_diff(Path::new(""), &by_a).await?;
+            let failed: Vec<_> = results
+                .iter()
+                .filter_map(|result| match result {
+                    DiffResult::Undiffable(files) => match &files.reason {
+                        UndiffableReason::Failed(_) => files.filename1.as_deref(),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                failed,
+                ["rows.jsonl"],
+                "through its directory, a file that fails to compare is still listed as differing"
+            );
+
+            // Two directories in one commit, whose files pair up by their paths from each, with
+            // more of them changed than a page of the compare route holds
+            let count = crate::constants::DEFAULT_PAGE_SIZE + 1;
+            test::populate_dir_with_txt_files(repo.path.join("left").join("sub"), "left", count)?;
+            util::fs::write_to_path(repo.path.join("left").join("both.txt"), "left\n")?;
+            util::fs::create_dir_all(repo.path.join("right"))?;
+            util::fs::write_to_path(repo.path.join("right").join("both.txt"), "right\n")?;
+            repositories::add(&repo, &repo.path.join("left")).await?;
+            repositories::add(&repo, &repo.path.join("right")).await?;
+            let dirs = repositories::commit(&repo, "two directories")?;
+            let results = repositories::diffs::diff(DiffOpts {
+                repo_dir: Some(repo.path.clone()),
+                path_1: PathBuf::from("left"),
+                path_2: Some(PathBuf::from("right")),
+                revision_1: Some(dirs.id.clone()),
+                revision_2: Some(dirs.id.clone()),
+                ..Default::default()
+            })
+            .await?;
+            assert_eq!(results.len(), count + 1, "every changed file is listed");
+            let DiffResult::Text(both) = &results[0] else {
+                panic!("expected the text file in both first, got {:?}", results[0]);
+            };
+            assert_eq!(
+                (both.filename1.as_deref(), both.filename2.as_deref()),
+                (
+                    Path::new("left").join("both.txt").to_str(),
+                    Path::new("right").join("both.txt").to_str()
+                )
+            );
+            let count_of = |change| {
+                let lines = both.lines.iter();
+                lines.filter(|line| line.modification == change).count()
+            };
+            let changes = (count_of(ChangeType::Added), count_of(ChangeType::Removed));
+            assert_eq!(changes, (1, 1));
+
+            // A file in place of a directory
+            let (file, dir) = (Path::new("left").join("both.txt"), PathBuf::from("right"));
+            let results = repositories::diffs::diff(DiffOpts {
+                repo_dir: Some(repo.path.clone()),
+                path_1: file.clone(),
+                path_2: Some(dir.clone()),
+                revision_1: Some(dirs.id.clone()),
+                revision_2: Some(dirs.id.clone()),
+                ..Default::default()
+            })
+            .await?;
+            assert!(
+                matches!(
+                    results.as_slice(),
+                    [DiffResult::Text(_), DiffResult::Text(_)]
+                ),
+                "the file is removed and the directory's file added, got {results:?}"
+            );
+            let entries =
+                repositories::diffs::list_diff_entries(&repo, &dirs, &dirs, file, dir, 1, 10)
+                    .await?;
+            assert_eq!((entries.counts.added, entries.counts.removed), (1, 1));
 
             Ok(())
         })

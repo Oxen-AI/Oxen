@@ -821,12 +821,7 @@ pub(super) fn status_against_node(
             metadata.len(),
         ),
         Some(file_node) => {
-            let node_mtime = fs::last_modified_time(
-                file_node.last_modified_seconds(),
-                file_node.last_modified_nanoseconds(),
-            );
-            let mtime_matched = fs::mtimes_match(mtime, node_mtime, mtime_tolerance);
-            match fs::compare_to_node(data_path, file_node, &metadata, mtime_matched)? {
+            match fs::compare_to_node_within(data_path, file_node, &metadata, mtime_tolerance)? {
                 NodeComparison::Unmodified => (
                     StagedEntryStatus::Unmodified,
                     *file_node.hash(),

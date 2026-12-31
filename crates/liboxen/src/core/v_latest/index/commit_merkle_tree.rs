@@ -422,20 +422,6 @@ impl CommitMerkleTree {
         CommitMerkleTree::read_depth_from_path(repo, commit, path, depth)
     }
 
-    pub fn read_from_path_maybe(
-        repo: &LocalRepository,
-        commit: &Commit,
-        path: impl AsRef<Path>,
-        load_recursive: bool,
-    ) -> Result<Option<MerkleTreeNode>, OxenError> {
-        let maybe_tree_node = CommitMerkleTree::read_from_path(repo, commit, path, load_recursive);
-
-        match maybe_tree_node {
-            Ok(node) => Ok(node),
-            Err(_) => Ok(None),
-        }
-    }
-
     pub fn read_depth_from_path(
         repo: &LocalRepository,
         commit: &Commit,

@@ -25,19 +25,21 @@ pub struct UndiffableFiles {
     pub reason: UndiffableReason,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UndiffableReason {
     /// At least one file is not text.
     Binary,
     /// At least one file is over the line diff's size limits.
     TooLarge,
+    /// Comparing them failed with this error.
+    Failed(String),
 }
 
 impl fmt::Display for UndiffableFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let filename1 = self.filename1.as_deref().unwrap_or(MISSING_FILE_NAME);
         let filename2 = self.filename2.as_deref().unwrap_or(MISSING_FILE_NAME);
-        match self.reason {
+        match &self.reason {
             UndiffableReason::Binary => {
                 write!(f, "Binary files {filename1} and {filename2} differ")
             }
@@ -46,6 +48,10 @@ impl fmt::Display for UndiffableFiles {
                 "Files {filename1} and {filename2} differ (too large to compare line by line: the \
                  limits are {} MiB and {MAX_TEXT_DIFF_LINES} lines)",
                 MAX_TEXT_DIFF_BYTES / (1024 * 1024),
+            ),
+            UndiffableReason::Failed(error) => write!(
+                f,
+                "Files {filename1} and {filename2} differ (could not compare them: {error})"
             ),
         }
     }
