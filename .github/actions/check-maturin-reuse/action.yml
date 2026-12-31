@@ -1,0 +1,25 @@
+name: Check that maturin reuses the workspace build
+description: >
+  Fail on each crate maturin compiled other than oxen-py, the pyo3 crates, and target-lexicon, which
+  only oxen-py uses. Any other crate is a second copy of one the workspace build compiled, either
+  because oxen-py asks for it with different features (make them match in
+  crates/oxen-py/Cargo.toml, as its comment on `chrono` explains) or because the maturin step's
+  environment (RUSTFLAGS, a CARGO_ variable, the profile) differs from the build step's. A crate
+  that oxen-py alone comes to depend on fails it too, and goes in the list below. Only what maturin
+  compiled counts, so a second copy that the restored cache already holds passes until the cache is
+  rebuilt.
+inputs:
+  log:
+    description: The file holding maturin's output, stderr included.
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        LOG: ${{ inputs.log }}
+      run: |
+        awk '{ gsub(/\033\[[0-9;]*m/, "") }
+          $1 == "Compiling" && $2 !~ /^(oxen-py|pyo3.*|target-lexicon)$/ {
+            print "::error::maturin compiled " $2 " again"; failed = 1 }
+          END { exit failed }' "$LOG"

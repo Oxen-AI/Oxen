@@ -299,26 +299,15 @@ jobs:
           uv sync
           uv run pytest tests -v
 
-      # Oxen Python Tests
-      - name: Setup Python venv
+      # Oxen Python Tests. bash on every platform, so the check at the end can read maturin's log.
+      - name: Build Python extension
+        id: maturin
         if: steps.changes.outputs.code == 'true'
+        shell: bash
+        working-directory: oxen-python
         run: |
-          cd ${{ github.workspace }}/oxen-python
           uv sync --no-install-project
-
-      - name: Build Python extension (Linux/macOS)
-        if: steps.changes.outputs.code == 'true' && matrix.platform != 'windows'
-        run: |
-          cd ${{ github.workspace }}/oxen-python
-          source .venv/bin/activate
-          maturin develop
-
-      - name: Build Python extension (Windows)
-        if: steps.changes.outputs.code == 'true' && matrix.platform == 'windows'
-        run: |
-          cd ${{ github.workspace }}\oxen-python
-          .venv\Scripts\Activate.ps1
-          maturin develop
+          uv run --no-sync maturin develop 2>&1 | tee maturin.log
 
       - name: Configure oxen user (Linux/macOS)
         if: steps.changes.outputs.code == 'true' && matrix.platform != 'windows'
@@ -352,8 +341,10 @@ jobs:
 
       # Last, and run even when a test fails, so neither result hides the other.
       - name: Check that maturin reuses the workspace build
-        if: ${{ !cancelled() && steps.changes.outputs.code == 'true' }}
-        run: uv run --no-project bin/check-oxen-py-features.py ${{ matrix.workspace-build-args }}
+        if: ${{ !cancelled() && steps.maturin.outcome == 'success' }}
+        uses: ./.github/actions/check-maturin-reuse
+        with:
+          log: oxen-python/maturin.log
 
       - name: Record the pass
         if: steps.changes.outputs.code == 'true'
