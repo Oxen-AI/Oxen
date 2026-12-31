@@ -234,6 +234,9 @@ pub const DEFAULT_VNODE_SIZE: u64 = 10_000;
 
 /// Pagination page size of 10
 pub const DEFAULT_PAGE_SIZE: usize = 100;
+/// The most entries a directory listing holds, nested ones included.
+/// Files a workspace adds are not counted.
+pub const MAX_LISTING_ENTRIES: usize = 10_000;
 /// Pagination page number of 1
 pub const DEFAULT_PAGE_NUM: usize = 1;
 

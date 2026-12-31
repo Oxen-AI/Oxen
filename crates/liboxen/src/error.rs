@@ -326,6 +326,13 @@ pub enum OxenError {
     )]
     InvalidResizeDimension { param: &'static str, value: u32 },
 
+    /// A directory listing would hold more entries, nested ones included, than the server returns.
+    #[error(
+        "This listing holds more than {max} entries, counting those in nested directories: list one directory at a time, or ask for fewer levels with `depth` or a smaller `page_size`",
+        max = crate::constants::MAX_LISTING_ENTRIES
+    )]
+    ListingOverLimit,
+
     /// Decoding a JSON document into a data frame would fill more cells than the server allows.
     /// Carries how many it would fill and how many it may.
     #[error("The JSON would fill {cells} data frame cells, over the limit of {limit}")]
@@ -1220,6 +1227,7 @@ impl OxenError {
             | OxenError::DataFrameError(DataFrameError::InvalidFileType { .. }) => true,
             OxenError::PathOutsideWorkingTree { .. } | OxenError::EmptyPath => true,
             OxenError::InvalidResizeDimension { .. } => true,
+            OxenError::ListingOverLimit => true,
             OxenError::JsonCellsOverLimit { .. } => true,
             OxenError::MalformedArrowFile(_) | OxenError::MalformedParquetFile(_) => true,
             OxenError::InvalidTreePath(_) => true,

@@ -1,6 +1,7 @@
 //! Entries are the files and directories that are stored in a commit.
 //!
 
+use crate::constants::MAX_LISTING_ENTRIES;
 use crate::core;
 use crate::core::v_latest::commits::list_head_only;
 use crate::error::OxenError;
@@ -62,6 +63,7 @@ fn list_directory_w_workspace_depth(
         paginate_opts,
         sort_opts,
         depth,
+        MAX_LISTING_ENTRIES,
     )
 }
 
@@ -225,6 +227,7 @@ mod tests {
     use uuid::Uuid;
 
     use crate::constants::DEFAULT_BRANCH_NAME;
+    use crate::core::v_latest::entries::list_directory_with_depth;
     use crate::error::OxenError;
     use crate::model::{LocalRepository, MerkleHash, ParsedResource};
     use crate::opts::{PaginateOpts, RmOpts, SortBy, SortOpts};
@@ -640,6 +643,45 @@ mod tests {
                 assert_eq!(sub_children.len(), 1);
                 assert_eq!(sub_children[0].filename, "file_sub.txt");
             }
+
+            let list_within = |max_entries, page_size, depth| {
+                list_directory_with_depth(
+                    &repo,
+                    &resource_at(&repo, &commit.id),
+                    &PaginateOpts {
+                        page_num: 1,
+                        page_size,
+                    },
+                    &SortOpts::default(),
+                    depth,
+                    max_entries,
+                )
+            };
+            assert_eq!(
+                list_within(10, 3, usize::MAX)?.entries.len(),
+                3,
+                "the tree's ten entries fit a limit of ten"
+            );
+            assert!(
+                matches!(
+                    list_within(9, 3, usize::MAX),
+                    Err(OxenError::ListingOverLimit)
+                ),
+                "ten entries are over a limit of nine"
+            );
+            assert_eq!(list_within(5, 1, usize::MAX)?.entries.len(), 1);
+            assert!(
+                matches!(
+                    list_within(4, 1, usize::MAX),
+                    Err(OxenError::ListingOverLimit)
+                ),
+                "a page of only dir_a holds five entries once nested ones count"
+            );
+            assert_eq!(
+                list_within(3, 1000, 0)?.entries.len(),
+                3,
+                "a page may be larger than the limit when what it holds is not"
+            );
 
             // Indexing one data frame in a workspace on the commit that last changed it makes only
             // that one queryable.

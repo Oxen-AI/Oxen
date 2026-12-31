@@ -15,7 +15,7 @@ use utoipa;
     get,
     path = "/api/repos/{namespace}/{repo_name}/dir/{resource}",
     tag = "Directories",
-    description = "List paginated contents of a directory at a specific revision, with optional workspace support.",
+    description = "List paginated contents of a directory at a specific revision, with optional workspace support. An answer holds at most 10,000 entries, counting nested ones but not files a workspace adds.",
     params(
         ("namespace" = String, Path, description = "Namespace of the repository", example = "ox"),
         ("repo_name" = String, Path, description = "Name of the repository", example = "ImageNet-1k"),
@@ -24,6 +24,7 @@ use utoipa;
     ),
     responses(
         (status = 200, description = "Paginated list of directory entries", body = PaginatedDirEntriesResponse),
+        (status = 400, description = "Invalid `sort_by`, or more than 10,000 entries once nested ones are counted"),
         (status = 404, description = "Directory or repository not found")
     )
 )]
