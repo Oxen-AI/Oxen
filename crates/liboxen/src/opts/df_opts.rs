@@ -295,6 +295,26 @@ impl DFOpts {
         Ok(None)
     }
 
+    /// How many of a file's first rows hold a read's result, or `None` when it selects every row or
+    /// does more than select rows and columns, such as sort or filter.
+    pub(crate) fn first_rows_needed(&self) -> Result<Option<usize>, OxenError> {
+        // `page` and `page_size` reach a reader as a `slice`, and select nothing by themselves.
+        let rest = DFOpts {
+            slice: None,
+            row: None,
+            page: None,
+            page_size: None,
+            columns: None,
+            ..self.clone()
+        };
+        if rest.has_transform() {
+            return Ok(None);
+        }
+        Ok(self
+            .slice_indices()?
+            .and_then(|range| usize::try_from(range.end).ok()))
+    }
+
     pub fn take_indices(&self) -> Result<Option<Vec<u32>>, OxenError> {
         if let Some(take) = self.take.clone() {
             let split = take
