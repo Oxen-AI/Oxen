@@ -4,6 +4,7 @@ use polars::io::cloud::CloudOptions;
 use polars::io::csv::read::count_rows_from_slice_par;
 use polars::io::json::remove_bom;
 use polars::io::mmap::ReaderBytes;
+use polars::io::prelude::_csv_read_internal::CountLines;
 use polars::polars_utils::slice_enum::Slice;
 use polars::prelude::DataType as PolarsDataType;
 use polars::prelude::*;
@@ -49,8 +50,16 @@ const READ_ERROR: &str = "Could not read tabular data";
 
 /// How many rows a CSV's schema is inferred from.
 const CSV_INFER_SCHEMA_LENGTH: usize = 10_000;
-/// The most of a stored CSV fetched into memory to infer its schema from, 64 MiB.
+/// The most of a stored CSV fetched into memory to infer its schema from when it is staged, 64 MiB.
 const MAX_CSV_HEAD_LEN: u64 = 64 * 1024 * 1024;
+/// The largest stored CSV read by fetching all of it into memory, 32 MiB.
+const MAX_CSV_IN_MEMORY_LEN: u64 = 32 * 1024 * 1024;
+/// How much of the start of a larger stored CSV is fetched to read a page of its first rows, 4 MiB.
+const CSV_FIRST_ROWS_LEN: u64 = 4 * 1024 * 1024;
+/// How far into those bytes the rows the schema is inferred from may run, 3 MiB. Polars parses
+/// them all in one batch, a multiple of 2,000,000 bytes and 32 KiB more, which then ends within the
+/// 4 MiB and holds the same rows it does in a read of the whole file.
+const CSV_INFERRED_ROWS_LEN: usize = 3 * 1024 * 1024;
 /// How many rows a JSON or JSON lines file's schema is inferred from.
 const JSON_INFER_SCHEMA_LENGTH: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
@@ -216,7 +225,7 @@ async fn stored_schema(
     extension: &str,
 ) -> Result<Result<SchemaRef, OxenError>, OxenError> {
     let extension = extension.to_string();
-    if !matches!(extension.as_str(), "csv" | "tsv" | "data") {
+    if !is_csv(&extension) {
         let version = version.clone();
         return Ok(tasks::spawn_blocking(move || {
             scan_schema(&ByteSource::Stored(&version), Some(&extension)).map(|(_, schema)| schema)
@@ -279,6 +288,47 @@ async fn csv_head(version: &StoredVersion, quote_char: Option<u8>) -> Result<Byt
             .await?;
     }
     Ok(head)
+}
+
+/// The bytes to read `version`, a CSV with `extension`, from with `opts`: all of it, or the whole
+/// rows at its start when it is large and they hold the page `opts` select. `None` when it is too
+/// large to fetch and they do not.
+///
+/// Scanning a CSV in S3, Polars infers its schema with a chain of small requests before it reads
+/// any rows. Do not hand it the schema to skip them: it then splits the file into other batches,
+/// and pages of a CSV with unescaped quotes hold other rows than they do read from a local file.
+async fn csv_in_memory(
+    version: &StoredVersion,
+    extension: &str,
+    opts: &DFOpts,
+) -> Result<Option<Bytes>, OxenError> {
+    if version.size() <= MAX_CSV_IN_MEMORY_LEN {
+        return Ok(Some(version.fetch_head(version.size()).await?));
+    }
+    if (opts.first_rows_needed()?).is_none_or(|rows| rows > CSV_INFER_SCHEMA_LENGTH) {
+        return Ok(None);
+    }
+    let head = version.fetch_head(CSV_FIRST_ROWS_LEN).await?;
+    let extension = extension.to_string();
+    let opts = opts.clone();
+    tasks::spawn_blocking(move || {
+        let source = ByteSource::Memory(head.clone());
+        let dialect = CsvDialect::sniff(&source, &extension, &opts)?;
+        let lines = CountLines::new(dialect.quote_char, b'\n', None);
+        // Polars skips the blank lines above the header, which is a line too.
+        let header_at = (head.iter())
+            .position(|byte| !matches!(byte, b'\n' | b'\r'))
+            .unwrap_or(head.len());
+        let inferred_rows = &head[header_at..head.len().min(CSV_INFERRED_ROWS_LEN).max(header_at)];
+        if lines.count_rows(inferred_rows, false).0 <= CSV_INFER_SCHEMA_LENGTH + 1 {
+            return Ok(None);
+        }
+        // Nothing past the page's batch is needed, but Polars fails a read that parses a row cut
+        // short inside a quoted field.
+        let (_, rows_end) = lines.count_rows(&head, false);
+        Ok(Some(head.slice(..rows_end)))
+    })
+    .await?
 }
 
 fn scan_df_jsonl(source: &ByteSource, n_rows: Option<usize>) -> Result<LazyFrame, OxenError> {
@@ -1289,10 +1339,18 @@ pub async fn read_version_df(
                 endpoint_url.as_deref(),
             )
             .await?;
+            let in_memory = if is_csv(extension) {
+                csv_in_memory(&version, extension, opts).await?
+            } else {
+                None
+            };
             let extension = extension.to_string();
             let scan_opts = opts.clone();
             tasks::spawn_blocking(move || {
-                let source = ByteSource::Stored(&version);
+                let source = match in_memory {
+                    Some(bytes) => ByteSource::Memory(bytes),
+                    None => ByteSource::Stored(&version),
+                };
                 scan_df_with_extension(&source, Some(&extension), &scan_opts, None)
             })
             .await??
@@ -1367,7 +1425,7 @@ fn scan_df_with_extension(
             scan_df_jsonl(source, n_rows)
         }
         Some("json") => read_json(source),
-        Some(extension @ ("csv" | "data" | "tsv")) => {
+        Some(extension) if is_csv(extension) => {
             scan_df_csv(source, CsvDialect::sniff(source, extension, opts)?, n_rows)
         }
         Some("parquet") => scan_df_parquet(source, n_rows),
@@ -1414,6 +1472,11 @@ pub(crate) fn get_size_and_schema_with_extension(
         },
         schema,
     ))
+}
+
+/// Whether a data frame file with `extension` is read as a CSV.
+fn is_csv(extension: &str) -> bool {
+    matches!(extension, "csv" | "tsv" | "data")
 }
 
 /// The lines before the first row of a data frame file with `extension` whose rows are counted from

@@ -2508,8 +2508,8 @@ pub(crate) mod tests {
     }
 
     /// Tabular reads served directly from S3 via `tabular::read_version_df`. Exercises the Polars
-    /// cloud-scan paths (Parquet/CSV/TSV/JSONL/IPC), the in-memory JSON path, and head-sample CSV
-    /// dialect sniffing — all against the s3s fixture.
+    /// cloud-scan paths (Parquet/JSONL/IPC, and a large CSV) and the in-memory paths (JSON, and any
+    /// other CSV or TSV), all against the s3s fixture.
     ///
     /// Each test's `setup()` mints a UUID-tagged bucket so `polars-io`'s cloud-store cache (keyed
     /// by bucket) never collides — without that, a second test's cloud scan reuses the first
@@ -2519,7 +2519,7 @@ pub(crate) mod tests {
         use crate::core::df::tabular;
         use crate::model::EntryDataType;
         use crate::model::metadata::generic_metadata::GenericMetadata;
-        use crate::opts::DFOpts;
+        use crate::opts::{DFOpts, SliceRange};
         use crate::repositories::metadata::{
             MIN_FETCH, StoredVersion, inspect_bytes, inspect_stored,
         };
@@ -2630,17 +2630,17 @@ pub(crate) mod tests {
             let cases = [
                 ("parquet", sample_parquet(), "Parquet cloud scan"),
                 ("arrow", sample_ipc(), "IPC cloud scan"),
-                ("csv", SAMPLE_CSV.to_vec(), "CSV cloud scan"),
+                ("csv", SAMPLE_CSV.to_vec(), "CSV, fetched whole"),
                 (
                     "tsv",
                     b"a\tb\n1\tx\n2\ty\n3\tz\n".to_vec(),
-                    "TSV cloud scan",
+                    "TSV, fetched whole",
                 ),
                 // A mis-sniff defaulting to comma yields one column, not the sample's two.
                 (
                     "csv",
                     b"a;b\n1;x\n2;y\n3;z\n".to_vec(),
-                    "semicolon-delimited .csv, sniffed from the S3 head sample",
+                    "semicolon-delimited .csv, fetched whole",
                 ),
                 ("jsonl", SAMPLE_JSONL.to_vec(), "JSONL cloud scan"),
                 (
@@ -2757,6 +2757,115 @@ pub(crate) mod tests {
             }
         }
 
+        /// A CSV reads from S3 as it does from a local file: fetched whole, from its first rows
+        /// when it is large and they hold the page read, and from a Polars scan of the store
+        /// otherwise.
+        #[tokio::test]
+        async fn test_read_s3_csv_matches_local() {
+            set_test_aws_env();
+            let (store, tmp, _server) = setup().await;
+            // Polars dials this endpoint, where nothing listens, and the store's client does not.
+            let unscannable: Arc<dyn VersionStore> = Arc::new(S3VersionStore::new_with_client(
+                store.client().await,
+                store.bucket.clone(),
+                store.region.clone(),
+                store.prefix.clone(),
+                Some("http://127.0.0.1:1".to_string()),
+            ));
+            let scannable: Arc<dyn VersionStore> = Arc::new(store);
+
+            // Each file runs past the first 4 MiB, which hold 10,000 rows with 1 MiB to spare.
+            // Nearly every byte is inside a quoted field, so those 4 MiB end inside one. `a` has a
+            // string near the end of the rows its type is inferred from.
+            let pad = "c".repeat(260);
+            let quoted: String = (0..16_000)
+                .map(|i| match i {
+                    9_990 => format!("x,{i},\"{pad}\"\n"),
+                    _ => format!("{i},{i},\"two\n{pad}\"\n"),
+                })
+                .collect();
+            // Polars counts the rows after an unescaped quote as one until the next quote, though
+            // it parses each, so the count reaches 10,000 only over shorter rows.
+            let pad = "c".repeat(90);
+            let stray: String = (0..45_000)
+                .map(|i| match i % 100 {
+                    0 => format!("{i},5\" pipe,{pad}\n"),
+                    _ => format!("{i},{i},{pad}\n"),
+                })
+                .collect();
+
+            // The first 4 MiB hold too few of these rows to infer the type of `a` from, though the
+            // blank lines above the header would make up the count.
+            let pad = "c".repeat(600);
+            let wide: String = (0..10_000)
+                .map(|i| match i {
+                    9_990 => format!("x,{i},{pad}\n"),
+                    _ => format!("{i},{i},{pad}\n"),
+                })
+                .collect();
+
+            let slice = |start, end| DFOpts {
+                slice: Some(SliceRange::new(start, end).unwrap()),
+                ..DFOpts::empty()
+            };
+            let selected = DFOpts {
+                columns: Some("b".to_string()),
+                ..slice(9_900, 10_000)
+            };
+            let sorted = DFOpts {
+                sort_by: Some("b".to_string()),
+                should_reverse: true,
+                ..slice(0, 100)
+            };
+            // Whether a large file's first rows answer each read.
+            let quoted_reads = vec![
+                ("the first page", slice(0, 100), true),
+                ("columns of the last page types come from", selected, true),
+                ("a page past those", slice(12_000, 12_100), false),
+                ("a sorted page", sorted, false),
+            ];
+            let stray_reads = vec![("a page", slice(5_000, 5_100), true)];
+            let wide_reads = vec![("the first page", slice(0, 100), false)];
+            for (name, header, rows, reads) in [
+                ("quoted.csv", "a,b,c\n".to_string(), quoted, quoted_reads),
+                ("stray.csv", "a,b,c\n".to_string(), stray, stray_reads),
+                (
+                    "wide.csv",
+                    "\n".repeat(11_000) + "a,b,c\n",
+                    wide,
+                    wide_reads,
+                ),
+            ] {
+                let bytes = (header + &rows).into_bytes();
+                let path = tmp.path().join(name);
+                fs::write(&path, &bytes).unwrap();
+                let stored = upload(&scannable, bytes).await;
+                // Read as though it were too large to fetch whole.
+                let large = (stored.0, u64::from(u32::MAX));
+                for (at, (case, opts, in_first_rows)) in reads.iter().enumerate() {
+                    let local = tabular::read_df(&path, opts.clone()).await.unwrap();
+                    let large_store = if *in_first_rows {
+                        &unscannable
+                    } else {
+                        &scannable
+                    };
+                    let mut stores = vec![(large_store, large)];
+                    // A file fetched whole is fetched the same way for every read.
+                    if at == 0 {
+                        stores.push((&unscannable, stored));
+                    }
+                    for (store, stored) in stores {
+                        let case = format!("{case} of {name}, {} bytes", stored.1);
+                        let df = read(store, stored, "csv", opts)
+                            .await
+                            .unwrap_or_else(|e| panic!("{case}: {e}"));
+                        assert_eq!(df.schema(), local.schema(), "{case}");
+                        assert!(df.equals_missing(&local), "{case}: {df} vs {local}");
+                    }
+                }
+            }
+        }
+
         /// What inspecting `bytes`, stored in `store` as the version file at `path`, gives.
         async fn inspect_uploaded(
             store: &Arc<dyn VersionStore>,
@@ -2817,8 +2926,8 @@ pub(crate) mod tests {
                 .expect("column_at over a Parquet scan");
             assert_eq!(df.get(0).unwrap()[0], AnyValue::String("z"));
 
-            // A filter resolves the schema, and the cloud-scan root differs per format. A CSV's
-            // dialect sample and a JSON array are fetched from the store, blocking on the runtime.
+            // A filter resolves the schema, and the scan's root differs per format. A CSV and a
+            // JSON array are fetched from the store whole.
             let filter = DFOpts {
                 filter: Some("a == 2".to_string()),
                 ..DFOpts::empty()
