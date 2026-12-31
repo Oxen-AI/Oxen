@@ -110,7 +110,11 @@ class Diff:
     @property
     def format(self) -> str:
         """
-        Returns the format of the diff. Ie. tabular, text, etc.
+        Returns the format of the diff: `tabular`, `text`, `undiffable` for
+        files that differ but have no row or line diff, such as images, or
+        `unchanged` for a file with no changes and for two identical files that
+        have no row or line diff. Two identical text or tabular files give an
+        empty `text` or `tabular` diff.
         """
         return self._py_diff.format
 
@@ -132,14 +136,29 @@ class Diff:
             return TextDiff(self._py_diff.text)
         return None
 
+    @property
+    def undiffable(self) -> Optional[str]:
+        """
+        Returns a message saying which files differ if they cannot be diffed.
+        """
+        if self.format == "undiffable":
+            return self._py_diff.undiffable
+        return None
+
     def get(self):
         """
-        Resolves the diff type and returns the appropriate diff object.
+        Resolves the diff type and returns the appropriate diff object, or the
+        `undiffable` message for files that cannot be diffed. Returns `None`
+        when the format is `unchanged`.
         """
         format = self._py_diff.format
         if "tabular" == format:
             return TabularDiff(self._py_diff.tabular)
         elif "text" == format:
             return TextDiff(self._py_diff.text)
+        elif "undiffable" == format:
+            return self._py_diff.undiffable
+        elif "unchanged" == format:
+            return None
         else:
             raise ValueError("The diff type is unknown.")

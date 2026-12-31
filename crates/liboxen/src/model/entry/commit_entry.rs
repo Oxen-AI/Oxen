@@ -1,4 +1,3 @@
-use crate::model::Commit;
 use crate::model::merkle_tree::node::{DirNode, EMerkleTreeNode, FileNode};
 
 use serde::{Deserialize, Serialize};
@@ -6,12 +5,6 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use utoipa::ToSchema;
-
-#[derive(Deserialize, Serialize, Debug, Clone)]
-pub struct CommitPath {
-    pub commit: Option<Commit>,
-    pub path: PathBuf,
-}
 
 /// Represents a file or directory entry at a specific commit.
 ///

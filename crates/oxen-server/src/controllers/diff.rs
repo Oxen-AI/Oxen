@@ -13,16 +13,17 @@ use liboxen::model::data_frame::DataFrameSchemaSize;
 use liboxen::model::diff::diff_entry_status::DiffEntryStatus;
 use liboxen::model::diff::dir_diff_summary::{DirDiffSummary, DirDiffSummaryImpl};
 use liboxen::model::diff::generic_diff_summary::GenericDiffSummary;
-use liboxen::model::merkle_tree::node::FileNode;
+use liboxen::model::diff::tabular_diff::TabularDiffParameters;
 use liboxen::model::{Commit, DataFrameSize, LocalRepository, Schema};
 use liboxen::opts::df_opts::DFOptsView;
 use liboxen::opts::{DFOpts, SliceRange};
+use liboxen::repositories::diffs::{DiffSide, diff_tables};
 use liboxen::repositories::revisions::parse_base_head;
 use liboxen::view::compare::{
     CommitSide, CompareCommit, CompareCommits, CompareCommitsResponse, CompareDupes,
     CompareEntries, CompareEntryResponse, CompareTabular, CompareTabularResponse,
+    TabularCompareBody, TabularCompareResourceBody, TabularCompareTargetBody,
 };
-use liboxen::view::compare::{TabularCompareBody, TabularCompareTargetBody};
 use liboxen::view::diff::{DirDiffStatus, DirDiffTreeSummary, DirTreeDiffResponse};
 use liboxen::view::json_data_frame_view::{DFResourceType, DerivedDFResource};
 use liboxen::view::message::OxenMessage;
@@ -419,51 +420,7 @@ pub async fn create_df_diff(
         }
     };
 
-    let resource_1 = PathBuf::from(data.left.path.clone());
-    let resource_2 = PathBuf::from(data.right.path.clone());
-    let keys = data.keys.clone();
-    let targets = data.compare.clone();
-    let display = data.display.clone();
-
-    let display_by_column = get_display_by_columns(display);
-
-    let compare_id = data.compare_id.clone();
-
-    let (node_1, node_2) = resolve_compared_files(
-        &repository,
-        (data.left.version, resource_1),
-        (data.right.version, resource_2),
-    )
-    .await?;
-
-    // TODO: Remove the next two lines when we want to allow mapping
-    // different keys and targets from left and right file.
-    let keys: Vec<String> = keys.iter().map(|k| k.left.clone()).collect();
-    let targets = get_targets_from_req(targets);
-
-    let diff_result = repositories::diffs::diff_tabular_file_nodes(
-        &repository,
-        Some(&node_1),
-        Some(&node_2),
-        keys,
-        targets,
-        display_by_column, // TODONOW: add display handling here
-    )
-    .await?;
-
-    // Cache the diff on the server
-    repositories::diffs::cache_tabular_diff(&repository, &compare_id, &diff_result).await?;
-
-    let mut messages: Vec<OxenMessage> = vec![];
-
-    let cdupes = CompareDupes::from_tabular_diff_dupes(&diff_result.summary.dupes);
-    messages.push(cdupes.to_message());
-
-    let view = CompareTabularResponse {
-        status: StatusMessage::resource_found(),
-        dfs: CompareTabular::from(diff_result),
-        messages,
-    };
+    let view = compare_data_frames(&repository, data).await?;
 
     Ok(HttpResponse::Ok().json(view))
 }
@@ -509,57 +466,8 @@ pub async fn update_df_diff(
         }
     };
 
-    let resource_1 = PathBuf::from(data.left.path);
-    let resource_2 = PathBuf::from(data.right.path);
-    let keys = data.keys;
-    let targets = data.compare;
-    let display = data.display;
-
-    log::debug!("display is {display:?}");
-
-    let display_by_column = get_display_by_columns(display);
-
-    log::debug!("display by col is {display_by_column:?}");
-
-    let (node_1, node_2) = resolve_compared_files(
-        &repository,
-        (data.left.version, resource_1),
-        (data.right.version, resource_2),
-    )
-    .await?;
-
-    // TODO: Remove the next two lines when we want to allow mapping
-    // different keys and targets from left and right file.
-    let keys = keys.iter().map(|k| k.left.clone()).collect();
-    let targets = get_targets_from_req(targets);
-
-    let diff_result = repositories::diffs::diff_tabular_file_nodes(
-        &repository,
-        Some(&node_1),
-        Some(&node_2),
-        keys,
-        targets,
-        display_by_column, // TODONOW: add display handling here
-    )
-    .await?;
-
-    // Cache the diff on the server
-    repositories::diffs::cache_tabular_diff(&repository, &compare_id, &diff_result).await?;
-
-    let mut messages: Vec<OxenMessage> = vec![];
-
-    if diff_result.summary.dupes.left > 0 || diff_result.summary.dupes.right > 0 {
-        let cdupes = CompareDupes::from_tabular_diff_dupes(&diff_result.summary.dupes);
-        messages.push(cdupes.to_message());
-    }
-
-    // Get rid of the mutable borrow after done writing stuff
-
-    let view = CompareTabularResponse {
-        status: StatusMessage::resource_found(),
-        dfs: CompareTabular::from(diff_result),
-        messages,
-    };
+    let data = TabularCompareBody { compare_id, ..data };
+    let view = compare_data_frames(&repository, data).await?;
     Ok(HttpResponse::Ok().json(view))
 }
 
@@ -767,23 +675,57 @@ async fn parse_base_head_resource(
     Ok((base_commit, head_commit, resource))
 }
 
-/// The file nodes a data frame comparison reads, each given as a revision and a path, resolved off
-/// the async worker.
+/// Diffs the two tabular files `data` gives by the columns it gives, and saves the diff under its
+/// `compare_id`.
+async fn compare_data_frames(
+    repository: &LocalRepository,
+    data: TabularCompareBody,
+) -> Result<CompareTabularResponse, OxenError> {
+    let (left, right) = resolve_compared_files(repository, data.left, data.right).await?;
+    let parameters = TabularDiffParameters {
+        // TODO: Take each side's own keys and targets when we want to allow mapping different ones
+        // from left and right file.
+        keys: data.keys.into_iter().map(|key| key.left).collect(),
+        targets: get_targets_from_req(data.compare),
+        display: get_display_by_columns(data.display),
+    };
+    let diff = diff_tables(Some(&left), Some(&right), parameters).await?;
+
+    // Cache the diff on the server
+    repositories::diffs::cache_tabular_diff(repository, &data.compare_id, &diff).await?;
+
+    let mut messages: Vec<OxenMessage> = vec![];
+    if diff.summary.dupes.left > 0 || diff.summary.dupes.right > 0 {
+        let cdupes = CompareDupes::from_tabular_diff_dupes(&diff.summary.dupes);
+        messages.push(cdupes.to_message());
+    }
+
+    Ok(CompareTabularResponse {
+        status: StatusMessage::resource_found(),
+        dfs: CompareTabular::from(diff),
+        messages,
+    })
+}
+
+/// The two files a data frame comparison reads, resolved off the async worker.
 async fn resolve_compared_files(
     repository: &LocalRepository,
-    left: (String, PathBuf),
-    right: (String, PathBuf),
-) -> Result<(FileNode, FileNode), OxenError> {
+    left: TabularCompareResourceBody,
+    right: TabularCompareResourceBody,
+) -> Result<(DiffSide, DiffSide), OxenError> {
     let repository = repository.clone();
     tasks::spawn_blocking(move || {
-        let file = |(revision, path): (String, PathBuf)| {
-            let commit = repositories::revisions::get(&repository, &revision)?
-                .ok_or_else(|| OxenError::RevisionNotFound(revision.into()))?;
-            repositories::entries::get_file(&repository, &commit, &path)?.ok_or_else(|| {
-                OxenError::ResourceNotFound(format!("{}@{}", path.display(), commit).into())
-            })
+        let side = |resource: TabularCompareResourceBody| {
+            let path = PathBuf::from(resource.path);
+            let commit = repositories::revisions::get(&repository, &resource.version)?
+                .ok_or_else(|| OxenError::RevisionNotFound(resource.version.into()))?;
+            let node =
+                repositories::entries::get_file(&repository, &commit, &path)?.ok_or_else(|| {
+                    OxenError::ResourceNotFound(format!("{}@{}", path.display(), commit).into())
+                })?;
+            Ok::<_, OxenError>(DiffSide::version(&repository, path, node))
         };
-        Ok((file(left)?, file(right)?))
+        Ok((side(left)?, side(right)?))
     })
     .await?
 }
@@ -883,7 +825,10 @@ mod tests {
     use liboxen::repositories::branches;
     use liboxen::test::write_txt_file_to_path;
     use liboxen::util::fs::write_to_path;
-    use liboxen::view::compare::CompareEntryResponse;
+    use liboxen::view::compare::{
+        CompareEntryResponse, CompareTabularResponse, TabularCompareBody, TabularCompareFieldBody,
+        TabularCompareResourceBody,
+    };
     use liboxen::view::{
         CompareEntriesResponse, ListSchemaResponse, PaginatedCommits,
         PaginatedEntryVersionsResponse, PathHistoryPage,
@@ -910,6 +855,7 @@ mod tests {
         let dotted_files = ["a...b.txt", "a..b.txt"];
         liboxen::test::write_txt_file_to_path(repo.path.join("file1.csv"), csv1)?;
         liboxen::test::write_txt_file_to_path(repo.path.join("file2.csv"), csv2)?;
+        write_txt_file_to_path(repo.path.join("duplicates.csv"), "a,d\n1,4\n2,4")?;
         for file in dotted_files {
             liboxen::test::write_txt_file_to_path(repo.path.join(file), csv1)?;
         }
@@ -979,6 +925,33 @@ mod tests {
         }
         repositories::add(&repo, &repo.path).await?;
         repositories::commit(&repo, "change the dotted files on feature")?;
+
+        // A new comparison warns of duplicate keys only when a file has them.
+        for (key, warnings) in [("a", 0), ("d", 1)] {
+            let side = |path: &str| TabularCompareResourceBody {
+                path: path.to_string(),
+                version: "main".to_string(),
+            };
+            let body = TabularCompareBody {
+                compare_id: format!("by-{key}"),
+                left: side("duplicates.csv"),
+                right: side("duplicates.csv"),
+                keys: vec![TabularCompareFieldBody {
+                    left: key.to_string(),
+                    right: key.to_string(),
+                    alias_as: None,
+                    compare_method: None,
+                }],
+                compare: vec![],
+                display: vec![],
+            };
+            let uri = format!("/api/repos/{namespace}/{repo_name}/compare/data_frames");
+            let req = TestRequest::post().uri(&uri).set_json(&body).to_request();
+            let resp = call_service(app, req).await;
+            assert_eq!(resp.status(), StatusCode::OK, "comparing by {key}");
+            let compare: CompareTabularResponse = serde_json::from_slice(&read_body(resp).await)?;
+            assert_eq!(compare.messages.len(), warnings, "comparing by {key}");
+        }
 
         // A file compare takes the longest revision in head, and the path after it is the file.
         let (status, _, uri) = get("compare/file/main..main/file1.csv").await;

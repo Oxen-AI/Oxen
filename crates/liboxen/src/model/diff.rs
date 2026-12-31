@@ -11,7 +11,7 @@ pub mod diff_entry_status;
 pub mod diff_file_node;
 
 pub mod diff_result;
-pub use diff_result::DiffResult;
+pub use diff_result::{DiffResult, MISSING_FILE_NAME, UndiffableFiles, UndiffableReason};
 
 pub mod generic_diff;
 pub mod generic_diff_summary;

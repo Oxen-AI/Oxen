@@ -65,7 +65,7 @@ fn add_lines_to_diff(result: &mut TextDiff, lines: &[&str], modification: Change
     }));
 }
 
-pub fn diff(
+pub(super) fn diff(
     original_data: Option<String>,
     version_file_1: Option<PathBuf>,
     compare_data: Option<String>,

@@ -2,12 +2,9 @@ use polars::prelude::DataFrame;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::core::df::tabular;
-use crate::error::OxenError;
+use crate::model::DataFrameSize;
 use crate::model::merkle_tree::node::FileNode;
 use crate::model::metadata::generic_metadata::GenericMetadata;
-use crate::model::{DataFrameSize, LocalRepository};
-use crate::opts::DFOpts;
 
 // THE DIFFERENCE BETWEEN WRAPPER AND SUMMARY IS JUST THE KEY NAME IN THE JSON RESPONSE
 #[derive(Deserialize, Serialize, Debug, Clone, ToSchema)]
@@ -39,120 +36,38 @@ impl TabularDiffSummary {
 }
 
 impl TabularDiffWrapper {
+    /// The rows and columns added and removed by the sizes recorded for each file, or `None` when
+    /// one has no size recorded, as when it did not parse as a table when it was added.
     pub fn from_file_nodes(
         base_entry: &Option<FileNode>,
         head_entry: &Option<FileNode>,
-    ) -> Result<TabularDiffWrapper, OxenError> {
-        match (base_entry, head_entry) {
-            (Some(base_entry), Some(head_entry)) => {
-                let base_size = match &base_entry.metadata() {
-                    Some(GenericMetadata::MetadataTabular(df_meta)) => DataFrameSize {
-                        height: df_meta.tabular.height,
-                        width: df_meta.tabular.width,
-                    },
-                    _ => return Err(OxenError::basic_str("Invalid metadata type")),
-                };
-
-                let head_size = match &head_entry.metadata() {
-                    Some(GenericMetadata::MetadataTabular(df_meta)) => DataFrameSize {
-                        height: df_meta.tabular.height,
-                        width: df_meta.tabular.width,
-                    },
-                    _ => return Err(OxenError::basic_str("Invalid metadata type")),
-                };
-
-                // TODO - this can be made less naive
-                let schema_has_changed = base_size.width != head_size.width;
-
-                let num_added_rows = head_size.height.saturating_sub(base_size.height);
-
-                let num_removed_rows = base_size.height.saturating_sub(head_size.height);
-
-                let num_added_cols = head_size.width.saturating_sub(base_size.width);
-
-                let num_removed_cols = base_size.width.saturating_sub(head_size.width);
-
-                Ok(TabularDiffWrapper {
-                    tabular: TabularDiffSummaryImpl {
-                        num_added_rows,
-                        num_added_cols,
-                        num_removed_rows,
-                        num_removed_cols,
-                        schema_has_changed,
-                    },
-                })
-            }
-            (Some(base_entry), None) => {
-                let base_size = match &base_entry.metadata() {
-                    Some(GenericMetadata::MetadataTabular(df_meta)) => DataFrameSize {
-                        height: df_meta.tabular.height,
-                        width: df_meta.tabular.width,
-                    },
-                    _ => return Err(OxenError::basic_str("Invalid metadata type")),
-                };
-
-                Ok(TabularDiffWrapper {
-                    tabular: TabularDiffSummaryImpl {
-                        num_added_rows: 0,
-                        num_added_cols: 0,
-                        num_removed_rows: base_size.height,
-                        num_removed_cols: base_size.width,
-                        schema_has_changed: false,
-                    },
-                })
-            }
-
-            (None, Some(head_entry)) => {
-                let head_size = match &head_entry.metadata() {
-                    Some(GenericMetadata::MetadataTabular(df_meta)) => DataFrameSize {
-                        height: df_meta.tabular.height,
-                        width: df_meta.tabular.width,
-                    },
-                    _ => return Err(OxenError::basic_str("Invalid metadata type")),
-                };
-
-                Ok(TabularDiffWrapper {
-                    tabular: TabularDiffSummaryImpl {
-                        num_added_rows: head_size.height,
-                        num_added_cols: head_size.width,
-                        num_removed_rows: 0,
-                        num_removed_cols: 0,
-                        schema_has_changed: false,
-                    },
-                })
-            }
-
-            (None, None) => Ok(TabularDiffWrapper {
-                tabular: TabularDiffSummaryImpl {
-                    num_added_rows: 0,
-                    num_added_cols: 0,
-                    num_removed_rows: 0,
-                    num_removed_cols: 0,
-                    schema_has_changed: false,
-                },
+    ) -> Option<TabularDiffWrapper> {
+        let size = |entry: &Option<FileNode>| match entry {
+            Some(node) => match node.metadata() {
+                Some(GenericMetadata::MetadataTabular(metadata)) => Some(DataFrameSize {
+                    height: metadata.tabular.height,
+                    width: metadata.tabular.width,
+                }),
+                _ => None,
+            },
+            None => Some(DataFrameSize {
+                height: 0,
+                width: 0,
             }),
-        }
-    }
-
-    pub async fn maybe_get_df_from_file_node(
-        repo: &LocalRepository,
-        node: &Option<FileNode>,
-    ) -> Option<DataFrame> {
-        match node {
-            Some(node) => {
-                let version_store = repo.version_store();
-                tabular::read_version_df(
-                    &version_store,
-                    *node.hash(),
-                    node.num_bytes(),
-                    node.extension(),
-                    &DFOpts::empty(),
-                )
-                .await
-                .ok()
-            }
-            None => None,
-        }
+        };
+        let (base_size, head_size) = (size(base_entry)?, size(head_entry)?);
+        Some(TabularDiffWrapper {
+            tabular: TabularDiffSummaryImpl {
+                num_added_rows: head_size.height.saturating_sub(base_size.height),
+                num_added_cols: head_size.width.saturating_sub(base_size.width),
+                num_removed_rows: base_size.height.saturating_sub(head_size.height),
+                num_removed_cols: base_size.width.saturating_sub(head_size.width),
+                // TODO - this can be made less naive
+                schema_has_changed: base_entry.is_some()
+                    && head_entry.is_some()
+                    && base_size.width != head_size.width,
+            },
+        })
     }
 
     pub fn maybe_get_size(df: &Option<DataFrame>) -> Option<DataFrameSize> {

@@ -1,13 +1,14 @@
 use polars::prelude::*;
 
 use serde::{Deserialize, Serialize};
+use tokio::join;
 use utoipa::ToSchema;
 
 use crate::error::OxenError;
-use crate::model::merkle_tree::node::FileNode;
-use crate::model::{LocalRepository, Schema};
+use crate::model::Schema;
 use crate::opts::DFOpts;
 use crate::repositories;
+use crate::repositories::diffs::DiffSide;
 use crate::tasks;
 use crate::view::{JsonDataFrame, JsonDataFrameView};
 
@@ -37,22 +38,34 @@ pub struct TabularDiffViewImpl {
     pub removed_cols_view: Option<JsonDataFrameView>,
 }
 
+/// The data frame of `side`, or `None` when there is no file or it cannot be read as one.
+async fn read_table_if_any(side: Option<&DiffSide>) -> Option<DataFrame> {
+    let side = side?;
+    side.read_table()
+        .await
+        .inspect_err(|err| {
+            tracing::warn!(
+                oxen.file_path = %side.name(),
+                exception.message = ?err,
+                "Could not read a file to compare as a data frame"
+            )
+        })
+        .ok()
+}
+
 impl TabularDiffView {
-    pub async fn from_file_nodes(
-        repo: &LocalRepository,
-        base_entry: &Option<FileNode>,
-        head_entry: &Option<FileNode>,
+    /// The rows and columns that differ between two tabular files. One that is missing or cannot be
+    /// read as a data frame counts as missing.
+    pub(crate) async fn from_sides(
+        base: Option<&DiffSide>,
+        head: Option<&DiffSide>,
         df_opts: DFOpts,
     ) -> Result<TabularDiffView, OxenError> {
-        let (base_df, head_df) = tokio::join!(
-            TabularDiffWrapper::maybe_get_df_from_file_node(repo, base_entry),
-            TabularDiffWrapper::maybe_get_df_from_file_node(repo, head_entry),
-        );
-
+        let (base_df, head_df) = join!(read_table_if_any(base), read_table_if_any(head));
         TabularDiffView::from_data_frames(base_df, head_df, df_opts).await
     }
 
-    pub async fn from_data_frames(
+    async fn from_data_frames(
         base_df: Option<DataFrame>,
         head_df: Option<DataFrame>,
         df_opts: DFOpts,

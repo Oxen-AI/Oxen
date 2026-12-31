@@ -781,11 +781,11 @@ mod tests {
     use crate::model::diff::DiffResult;
     use crate::model::metadata::generic_metadata::GenericMetadata;
     use crate::model::{NewCommitBody, ParsedResource, StagedEntryStatus};
-    use crate::opts::DFOpts;
+    use crate::opts::{DFOpts, DiffOpts};
     use crate::repositories;
     use crate::repositories::data_frames::get_slice;
     use crate::repositories::data_frames::schemas::get_staged_schema_with_staged_db_manager;
-    use crate::repositories::diffs::diff_files;
+    use crate::repositories::diffs::diff;
     use crate::repositories::workspaces;
     use crate::repositories::workspaces::{files, status};
     use crate::repositories::{branches, commits, entries, tree};
@@ -1671,10 +1671,14 @@ mod tests {
                         SystemTime::now(),
                     )
                     .await?;
-                match diff_files(file_1_csv, file_2_csv, vec![], vec![], vec![])
-                    .await?
-                {
-                    DiffResult::Tabular(tabular_diff) => {
+                let two_files = DiffOpts {
+                    repo_dir: Some(repo.path.clone()),
+                    path_1: file_1_csv,
+                    path_2: Some(file_2_csv),
+                    ..Default::default()
+                };
+                match diff(two_files).await?.as_slice() {
+                    [DiffResult::Tabular(tabular_diff)] => {
                         assert_eq!(tabular_diff.summary.modifications.row_counts.removed, 1);
                     }
                     _ => panic!("Expected tabular diff result"),

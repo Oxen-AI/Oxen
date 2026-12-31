@@ -11,7 +11,7 @@ use liboxen::core::df::pretty_print;
 use liboxen::core::df::tabular;
 use liboxen::error::OxenError;
 use liboxen::model::diff::tabular_diff::TabularDiffMods;
-use liboxen::model::diff::{ChangeType, DiffResult, TextDiff};
+use liboxen::model::diff::{ChangeType, DiffResult, MISSING_FILE_NAME, TextDiff};
 use liboxen::opts::DiffOpts;
 use liboxen::repositories;
 
@@ -21,10 +21,6 @@ pub struct DiffCmd;
 
 const NAME: &str = "diff";
 const DIFFSEP: &str = "..";
-
-fn write_to_pager(output: &mut Pager, text: &str) -> Result<(), anyhow::Error> {
-    write!(output, "{text}").context("Could not write to pager.")
-}
 
 fn writeln_to_pager(output: &mut Pager, text: &str) -> Result<(), anyhow::Error> {
     writeln!(output, "{text}").context("Could not write to pager.")
@@ -225,20 +221,16 @@ impl DiffCmd {
             match result {
                 DiffResult::Tabular(diff) => {
                     // println!("{:?}", ct.summary);
-                    writeln_to_pager(
-                        &mut p,
-                        &format!(
-                            "--- from file: {}\n+++ to file: {}",
-                            diff.filename1.as_ref().unwrap_or(&"".to_string()),
-                            diff.filename2.as_ref().unwrap_or(&"".to_string())
-                        ),
-                    )?;
+                    DiffCmd::print_file_names(&mut p, &diff.filename1, &diff.filename2)?;
                     DiffCmd::print_column_changes(&mut p, &diff.summary.modifications)?;
                     DiffCmd::print_row_changes(&mut p, &diff.summary.modifications)?;
                     writeln_to_pager(&mut p, pretty_print::df_to_str(&diff.contents).as_str())?;
                 }
                 DiffResult::Text(diff) => {
                     DiffCmd::print_text_diff(&mut p, diff)?;
+                }
+                DiffResult::Undiffable(files) => {
+                    writeln_to_pager(&mut p, &files.to_string())?;
                 }
             }
         }
@@ -287,7 +279,7 @@ impl DiffCmd {
     fn print_column_changes(p: &mut Pager, mods: &TabularDiffMods) -> Result<(), anyhow::Error> {
         let mut outputs: Vec<ColoredString> = vec![];
 
-        if !mods.col_changes.added.is_empty() || !mods.col_changes.added.is_empty() {
+        if !mods.col_changes.added.is_empty() || !mods.col_changes.removed.is_empty() {
             outputs.push("Column changes:\n".into());
         }
 
@@ -306,26 +298,27 @@ impl DiffCmd {
         Ok(())
     }
 
-    fn print_text_diff(p: &mut Pager, diff: &TextDiff) -> Result<(), anyhow::Error> {
-        let filename1 = diff.filename1.clone();
-        let filename2 = diff.filename2.clone();
-
-        //  TODO: Filename handle
-        write_to_pager(
+    fn print_file_names(
+        p: &mut Pager,
+        filename1: &Option<String>,
+        filename2: &Option<String>,
+    ) -> Result<(), anyhow::Error> {
+        let filename1 = filename1.as_deref().unwrap_or(MISSING_FILE_NAME);
+        let filename2 = filename2.as_deref().unwrap_or(MISSING_FILE_NAME);
+        writeln_to_pager(
             p,
-            &format!(
-                "--- from file: {}\n+++ to file: {}",
-                filename1.unwrap_or(String::from("")),
-                filename2.unwrap_or(String::from("")),
-            ),
-        )?;
+            &format!("--- from file: {filename1}\n+++ to file: {filename2}"),
+        )
+    }
+
+    fn print_text_diff(p: &mut Pager, diff: &TextDiff) -> Result<(), anyhow::Error> {
+        DiffCmd::print_file_names(p, &diff.filename1, &diff.filename2)?;
 
         for line in &diff.lines {
             match line.modification {
-                ChangeType::Unchanged => write_to_pager(p, &format!("\n{}", line.text))?,
-                ChangeType::Added => write_to_pager(p, &format!("\n+ {}", line.text.green()))?,
-                ChangeType::Removed => write_to_pager(p, &format!("\n- {}", line.text.red()))?,
-                ChangeType::Modified => write_to_pager(p, &format!("\n{}", line.text))?,
+                ChangeType::Unchanged | ChangeType::Modified => writeln_to_pager(p, &line.text)?,
+                ChangeType::Added => writeln_to_pager(p, &format!("+ {}", line.text.green()))?,
+                ChangeType::Removed => writeln_to_pager(p, &format!("- {}", line.text.red()))?,
             }
         }
         Ok(())
@@ -344,6 +337,9 @@ impl DiffCmd {
                     }
                     DiffResult::Text(_) => {
                         println!("Saving to disk not supported for text output");
+                    }
+                    DiffResult::Undiffable(files) => {
+                        println!("Nothing to save to disk: {files}");
                     }
                 }
             }

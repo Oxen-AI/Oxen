@@ -114,10 +114,6 @@ fn base_lazy_csv_reader(sources: ScanSources, dialect: CsvDialect) -> LazyCsvRea
         .with_encoding(CsvEncoding::LossyUtf8)
 }
 
-pub fn new_df() -> DataFrame {
-    DataFrame::empty()
-}
-
 fn lazy_jsonl_reader(sources: ScanSources) -> LazyJsonLineReader {
     LazyJsonLineReader::new_with_sources(sources)
         .with_infer_schema_length(Some(JSON_INFER_SCHEMA_LENGTH))
